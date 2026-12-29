@@ -143,3 +143,9 @@ def test_vtc_threshold_inplace(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_sigmoid_inplace(dtype):
     _check("sigmoid", dtype)
+
+
+@pytest.mark.silu
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_silu_inplace(dtype):
+    _check("silu", dtype)
