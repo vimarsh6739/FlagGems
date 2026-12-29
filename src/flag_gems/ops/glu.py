@@ -24,12 +24,11 @@ import vtc
 
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.triton_version_utils import HAS_TLE
 from flag_gems.utils.vtc import _BoundEntry, _reverse
 
 logger = logging.getLogger(__name__)
-exp = tl_extra_shim.exp
 
 IS_ASCEND = runtime_device.vendor_name == "ascend"
 
@@ -370,7 +369,7 @@ if HAS_TLE_EXTRACT_SLICE:
 )
 @triton.jit
 def glu_backward_kernel(grad_output, a, b):
-    sigmoid_b = 1 / (1 + exp(-b.to(tl.float32)))
+    sigmoid_b = 1 / (1 + tl.exp(-b.to(tl.float32)))
     da = grad_output * sigmoid_b
     db = grad_output.to(tl.float32) * a * sigmoid_b * (1.0 - sigmoid_b)
     return da, db
@@ -471,4 +470,24 @@ def glu_with_jvp(x, dx, dim=-1):
     tangent = torch.empty_like(out)
     if x.numel():
         _joint_jvp(glu_kernel, ab, dab, (out,), (tangent,))
+    return out, tangent
+
+
+def glu_backward_with_jvp(grad, x, dgrad, dx, dim=-1):
+    """Joint value and JVP of the upstream GLU backward kernel."""
+    assert x.shape == dx.shape and x.shape[dim] % 2 == 0
+    assert grad.dtype == x.dtype == dgrad.dtype == dx.dtype
+    ab = x.contiguous().chunk(2, dim=dim)
+    dab = dx.contiguous().chunk(2, dim=dim)
+    assert grad.shape == ab[0].shape
+    out = torch.empty_like(x, memory_format=torch.contiguous_format)
+    tangent = torch.empty_like(out)
+    if x.numel():
+        _joint_jvp(
+            glu_backward_kernel,
+            (grad.contiguous(), *ab),
+            (dgrad.expand_as(grad).contiguous(), *dab),
+            out.chunk(2, dim=dim),
+            tangent.chunk(2, dim=dim),
+        )
     return out, tangent

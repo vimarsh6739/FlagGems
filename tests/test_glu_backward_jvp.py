@@ -134,3 +134,26 @@ def test_glu_backward_jvp_broadcast_dgrad(shape, dim, dtype):
     res_out = flag_gems.glu_backward_jvp(*tensors, dim)
     atol = FP32_ATOL if dtype == torch.float32 else LOW_PRECISION_ATOL
     utils.gems_assert_close(res_out, ref_out, dtype, atol=atol)
+
+
+@pytest.mark.glu_backward_jvp
+@pytest.mark.parametrize("dim", [0, 1, -1])
+def test_joint_glu_backward_jvp(dim):
+    from flag_gems.ops.glu import glu_backward_with_jvp
+
+    def backward(grad, x):
+        _, pullback = torch.func.vjp(lambda z: torch.nn.functional.glu(z, dim), x)
+        return pullback(grad)[0]
+
+    x = torch.randn(14, 22, 6, device=flag_gems.device).transpose(0, 2)
+    dx = torch.randn_like(x)
+    grad = torch.randn_like(x.chunk(2, dim=dim)[0])
+    dgrad = torch.randn_like(grad.narrow(dim, 0, 1))
+    ref = torch.func.jvp(
+        backward,
+        (grad.cpu().double(), x.cpu().double()),
+        (dgrad.expand_as(grad).cpu().double(), dx.cpu().double()),
+    )
+    result = glu_backward_with_jvp(grad, x, dgrad, dx, dim)
+    for actual, expected in zip(result, ref):
+        torch.testing.assert_close(actual.cpu(), expected.float(), rtol=4e-6, atol=5e-7)
