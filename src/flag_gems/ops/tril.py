@@ -793,6 +793,8 @@ def _launch_tril_strided_out(
     block_n: int = 64,
     num_warps: int = 4,
     num_stages: int = 2,
+    *,
+    reverse=False,
 ):
     M, N = input.shape[-2:]
     if input.numel() == 0:
@@ -811,12 +813,7 @@ def _launch_tril_strided_out(
 
     grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n), batch)
     with torch_device_fn.device(input.device):
-        _tril_strided_out_tile_kernel[grid](
-            input_to_use,
-            out,
-            int(diagonal),
-            M,
-            N,
+        opts = dict(
             B0=batch_shape[0],
             B1=batch_shape[1],
             B2=batch_shape[2],
@@ -835,6 +832,22 @@ def _launch_tril_strided_out(
             BLOCK_N=block_n,
             num_warps=num_warps,
             num_stages=num_stages,
+        )
+        if reverse:
+            # The transposed view maps this contiguous backing tensor
+            # to exactly the storage offsets used by the forward stores.
+            return linear_vjp(
+                _tril_strided_out_tile_kernel,
+                grid,
+                out.transpose(-1, -2),
+                input_to_use,
+                int(diagonal),
+                M,
+                N,
+                **opts,
+            )
+        _tril_strided_out_tile_kernel[grid](
+            input_to_use, out, int(diagonal), M, N, **opts
         )
     return out
 
@@ -1106,3 +1119,16 @@ def tril_out(input: torch.Tensor, diagonal: int = 0, *, out: torch.Tensor = None
     _launch_tril(input, tmp, int(diagonal))
     out.copy_(tmp)
     return out
+
+
+def tril_transposed_out_vjp(seed, diagonal=0):
+    """VJP for a non-overlapping transpose output. The out API owns no autograd node."""
+    _check_input(seed)
+    if seed.ndim > 8:
+        raise ValueError("The strided out kernel supports up to six batch axes")
+    if not seed.numel():
+        return torch.empty_like(seed)
+    dy = seed.resolve_neg().transpose(-1, -2).contiguous().transpose(-1, -2)
+    return _launch_tril_strided_out(
+        seed.new_zeros(seed.shape), dy, diagonal, reverse=True
+    )

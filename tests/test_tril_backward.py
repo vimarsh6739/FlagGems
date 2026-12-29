@@ -328,3 +328,19 @@ def test_tril_vtc_variants(shape, diagonal):
         )
         torch.testing.assert_close(got.cpu(), expected.float(), atol=0, rtol=0)
         assert torch.equal(before, seed)
+
+
+@pytest.mark.tril_backward
+def test_tril_vtc_transposed_out():
+    from flag_gems.ops.tril import tril_out, tril_transposed_out_vjp
+
+    x = torch.randn((3, 37, 93), device=flag_gems.device)
+    out = x.new_empty((3, 93, 37)).transpose(-1, -2)
+    tril_out(x, 1, out=out)
+    ref = x.cpu().double().requires_grad_()
+    gold = torch.tril(ref, 1)
+    torch.testing.assert_close(out.cpu(), gold.float(), atol=0, rtol=0)
+    g = torch.randn_like(out)
+    grad = tril_transposed_out_vjp(g, 1)
+    (expected,) = torch.autograd.grad(gold, ref, g.cpu().double())
+    torch.testing.assert_close(grad.cpu(), expected.float(), atol=0, rtol=0)
