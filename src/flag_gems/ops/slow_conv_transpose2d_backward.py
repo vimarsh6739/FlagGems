@@ -14,7 +14,7 @@
 
 import logging
 
-import torch
+from flag_gems.ops.slow_conv_transpose2d import _transpose_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -29,79 +29,25 @@ def slow_conv_transpose2d_backward(
     output_padding=None,
     dilation=None,
 ):
-    """Backward of ``slow_conv_transpose2d`` (groups=1, 2-D transpose).
-
-    Composed from FlagGems primitives. Both gradients read the output gradient
-    at the positions the forward used: position ``(ih, iw)`` of the input maps
-    to ``(ih * sh - ph + kh * dh, iw * sw - pw + kw * dw)`` of the output, so
-    each kernel tap contributes a strided view of the output gradient.
-
-    * grad_input contracts the weight with those strided views.
-    * grad_weight correlates the input with them.
-    """
+    """Use the VTC reverse of the selected transpose kernel."""
     logger.debug("GEMS SLOW_CONV_TRANSPOSE2D_BACKWARD")
-    if stride is None:
-        stride = [1, 1]
-    if padding is None:
-        padding = [0, 0]
-    if dilation is None:
-        dilation = [1, 1]
-    kh, kw = kernel_size
-    sh, sw = stride
-    ph, pw = padding
-    dh, dw = dilation
-    n, ci, h, w = input.shape
-    co = grad_output.size(1)
-    ho, wo = grad_output.shape[2], grad_output.shape[3]
-
-    # Build the per-tap strided views of the output gradient. Positions that
-    # fall outside the output gradient contribute zero, so each view is taken
-    # from a zero-padded copy of grad_output.
-    # head padding covers the taps whose offset (i * dh - ph) is negative
-    # (the minimum is -ph); tail padding covers the taps that read past the
-    # output extent.
-    pad_h = ph
-    pad_w = pw
-    tail_h = max(0, (h - 1) * sh + kh * dh - ph - ho + 1)
-    tail_w = max(0, (w - 1) * sw + kw * dw - pw - wo + 1)
-    g_pad = torch.zeros(
-        n,
-        co,
-        pad_h + ho + tail_h,
-        pad_w + wo + tail_w,
-        dtype=grad_output.dtype,
-        device=grad_output.device,
+    st = (1, 1) if stride is None else stride
+    pd = (0, 0) if padding is None else padding
+    dl = (1, 1) if dilation is None else dilation
+    if tuple(weight.shape[-2:]) != tuple(kernel_size):
+        raise RuntimeError("slow_conv_transpose2d_backward: inconsistent kernel size")
+    unbatched = input.ndim == 3
+    x = input.unsqueeze(0) if unbatched else input
+    g = grad_output.unsqueeze(0) if unbatched else grad_output
+    if (
+        x.shape[0] != g.shape[0]
+        or x.shape[1] != weight.shape[0]
+        or g.shape[1] != weight.shape[1]
+    ):
+        raise RuntimeError(
+            "slow_conv_transpose2d_backward: inconsistent batch or channels"
+        )
+    dx, dw, _ = _transpose_vjp(
+        g, x, weight, st, pd, dl, *kernel_size, (True, True, False)
     )
-    g_pad[:, :, pad_h : pad_h + ho, pad_w : pad_w + wo] = grad_output
-
-    acc_dtype = (
-        torch.float32
-        if grad_output.dtype in (torch.float16, torch.bfloat16)
-        else grad_output.dtype
-    )
-    gi = torch.zeros(n, ci, h, w, dtype=acc_dtype, device=grad_output.device)
-    gw5 = torch.zeros(n, ci, kh, kw, co, dtype=acc_dtype, device=grad_output.device)
-
-    x_flat = input.reshape(n, ci, h * w).to(acc_dtype)
-
-    for i in range(kh):
-        for j in range(kw):
-            # tap (i, j) reads g at (ih * sh - ph + i * dh, iw * sw - pw + j * dw),
-            # i.e. g_pad offset (ih * sh + i * dh - ph + pad_h)
-            h0 = i * dh - ph + pad_h
-            w0 = j * dw - pw + pad_w
-            gtap = g_pad[
-                :, :, h0 : h0 + (h - 1) * sh + 1 : sh, w0 : w0 + (w - 1) * sw + 1 : sw
-            ]
-            # gtap: (n, co, h, w) — the output gradient sampled at the
-            # positions this tap reads.
-            gtap_f = gtap.reshape(n, co, h * w).to(acc_dtype)
-            # grad_input: sum over (co, kh, kw) of w[ci, co, kh, kw] * gtap
-            w_slice = weight[:, :, i, j].to(acc_dtype)  # (ci, co)
-            gi += (w_slice.unsqueeze(0).expand(n, ci, co) @ gtap_f).view(n, ci, h, w)
-            # grad_weight: sum over (n, ih, iw) of x[ci, ih, iw] * gtap[co, ih, iw]
-            # (n, ci, h*w) @ (n, h*w, co) -> (n, ci, co)
-            gw5[:, :, i, j] = (x_flat @ gtap_f.transpose(1, 2)).sum(0)
-
-    gw = gw5.sum(0).permute(0, 3, 1, 2).contiguous()
-    return gi.to(grad_output.dtype), gw.to(weight.dtype)
+    return dx.squeeze(0) if unbatched else dx, dw

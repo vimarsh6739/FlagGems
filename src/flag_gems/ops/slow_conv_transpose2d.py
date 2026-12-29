@@ -233,180 +233,6 @@ def _sct2d_fma(
 
 
 # ---------------------------------------------------------------------------
-# backward kernels
-# ---------------------------------------------------------------------------
-@triton.jit
-def _sct2d_grad_bias(
-    g_ptr,
-    o_ptr,
-    Cout,
-    Hout,
-    Wout,
-    N,
-    gs0,
-    gs1,
-    gs2,
-    gs3,
-    os0,
-    BLOCK_CO: tl.constexpr,
-    BLOCK_HW: tl.constexpr,
-    ACC64: tl.constexpr,
-):
-    co = tl.program_id(0) * BLOCK_CO + tl.arange(0, BLOCK_CO)
-    vco = co < Cout
-    hwtotal = Hout * Wout
-    if ACC64:
-        acc = tl.zeros((BLOCK_CO,), dtype=tl.float64)
-    else:
-        acc = tl.zeros((BLOCK_CO,), dtype=tl.float32)
-    for n in range(0, N):
-        gbase = g_ptr + n * gs0 + co[:, None] * gs1
-        for hw0 in range(0, hwtotal, BLOCK_HW):
-            hw = hw0 + tl.arange(0, BLOCK_HW)
-            oh = hw // Wout
-            ow = hw - oh * Wout
-            v = vco[:, None] & (hw < hwtotal)[None, :]
-            gv = tl.load(
-                gbase + oh[None, :] * gs2 + ow[None, :] * gs3, mask=v, other=0.0
-            )
-            if ACC64:
-                acc += tl.sum(gv.to(tl.float64), axis=1)
-            else:
-                acc += tl.sum(gv.to(tl.float32), axis=1)
-    tl.store(o_ptr + co * os0, acc.to(o_ptr.dtype.element_ty), mask=vco)
-
-
-@triton.jit
-def _sct2d_grad_weight(
-    g_ptr,
-    x_ptr,
-    o_ptr,
-    Cin,
-    Hin,
-    Win,
-    Cout,
-    Hout,
-    Wout,
-    N,
-    gs0,
-    gs1,
-    gs2,
-    gs3,
-    xs0,
-    xs1,
-    xs2,
-    xs3,
-    sh,
-    sw,
-    ph,
-    pw,
-    dh,
-    dw,
-    KH: tl.constexpr,
-    KW: tl.constexpr,
-    BLOCK: tl.constexpr,
-    ACC64: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    kk = tl.program_id(1)
-    kh = kk // KW
-    kw = kk - kh * KW
-
-    cc = pid * BLOCK + tl.arange(0, BLOCK)
-    vcc = cc < Cin * Cout
-    ci = cc // Cout
-    co = cc - ci * Cout
-    xbase = x_ptr + ci * xs1
-    gbase = g_ptr + co * gs1
-
-    if ACC64:
-        acc = tl.zeros((BLOCK,), dtype=tl.float64)
-    else:
-        acc = tl.zeros((BLOCK,), dtype=tl.float32)
-    for n in range(0, N):
-        for ih in range(0, Hin):
-            oh = ih * sh - ph + kh * dh
-            vh = (oh >= 0) & (oh < Hout)
-            for iw in range(0, Win):
-                ow = iw * sw - pw + kw * dw
-                v = vcc & vh & (ow >= 0) & (ow < Wout)
-                xv = tl.load(xbase + n * xs0 + ih * xs2 + iw * xs3, mask=vcc, other=0.0)
-                gv = tl.load(gbase + n * gs0 + oh * gs2 + ow * gs3, mask=v, other=0.0)
-                if ACC64:
-                    acc = acc + xv.to(tl.float64) * gv.to(tl.float64)
-                else:
-                    acc = acc + xv.to(tl.float32) * gv.to(tl.float32)
-    # o_ptr is the contiguous (Cin, Cout, KH, KW) gradient buffer.
-    tl.store(
-        o_ptr + (ci * Cout + co) * KH * KW + kh * KW + kw,
-        acc.to(o_ptr.dtype.element_ty),
-        mask=vcc,
-    )
-
-
-@triton.jit
-def _sct2d_grad_input(
-    g_ptr,
-    w_ptr,
-    o_ptr,
-    Cin,
-    Hin,
-    Win,
-    Cout,
-    Hout,
-    Wout,
-    N,
-    gs0,
-    gs1,
-    gs2,
-    gs3,
-    ws0,
-    ws1,
-    ws2,
-    ws3,
-    sh,
-    sw,
-    ph,
-    pw,
-    dh,
-    dw,
-    KH: tl.constexpr,
-    KW: tl.constexpr,
-    BLOCK: tl.constexpr,
-    ACC64: tl.constexpr,
-):
-    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    valid = idx < N * Cin * Hin * Win
-    iw = idx % Win
-    t = idx // Win
-    ih = t % Hin
-    s = t // Hin
-    ci = s % Cin
-    n = s // Cin
-
-    if ACC64:
-        acc = tl.zeros((BLOCK,), dtype=tl.float64)
-    else:
-        acc = tl.zeros((BLOCK,), dtype=tl.float32)
-    for co in range(0, Cout):
-        gbase = g_ptr + n * gs0 + co * gs1
-        wbase = w_ptr + ci * ws0 + co * ws1
-        for kh in tl.static_range(KH):
-            oh = ih * sh - ph + kh * dh
-            vh = (oh >= 0) & (oh < Hout)
-            for kw in tl.static_range(KW):
-                ow = iw * sw - pw + kw * dw
-                v = valid & vh & (ow >= 0) & (ow < Wout)
-                gv = tl.load(gbase + oh * gs2 + ow * gs3, mask=v, other=0.0)
-                wv = tl.load(wbase + kh * ws2 + kw * ws3, mask=valid, other=0.0)
-                if ACC64:
-                    acc = acc + gv.to(tl.float64) * wv.to(tl.float64)
-                else:
-                    acc = acc + gv.to(tl.float32) * wv.to(tl.float32)
-    tl.store(o_ptr + idx, acc.to(o_ptr.dtype.element_ty), mask=valid)
-
-
-# ---------------------------------------------------------------------------
 # host side
 # ---------------------------------------------------------------------------
 def _pow2(value):
@@ -558,8 +384,15 @@ def _forward(
     bk = _pow2(min(cin, 64))
     bm, bco, warps, stages = _fwd_tile(x.dtype, cout, mtotal)
     bco = min(bco, _pow2(max(cout, 16)))
+    if needs is not None:
+        # Reversing both dot operands at 256 x 32 requires 160 KiB
+        # of shared memory, beyond the Blackwell client limit.
+        bm, bco = min(bm, 64), min(bco, 32)
     grid = (triton.cdiv(mtotal, bm), triton.cdiv(cout, bco), n)
-    _sct2d_dot[grid](
+    return conv_launch(
+        _sct2d_dot,
+        grid,
+        needs,
         x,
         weight,
         b_ptr,
@@ -599,113 +432,6 @@ def _forward(
         num_warps=warps,
         num_stages=stages,
     )
-    return out
-
-
-def _backward(g, x, weight, st, pd, dl, kh, kw):
-    """Return (grad_input, grad_weight) computed by the Triton kernels."""
-    cin, hin, win = x.shape[1], x.shape[2], x.shape[3]
-    cout = weight.shape[1]
-    n = x.shape[0]
-    hout, wout = g.shape[2], g.shape[3]
-    acc64 = x.dtype == torch.float64
-    gs0, gs1, gs2, gs3 = g.stride()
-    xs0, xs1, xs2, xs3 = x.stride()
-    ws0, ws1, ws2, ws3 = weight.stride()
-
-    gi = torch.empty_like(x)
-    block = 128
-    _sct2d_grad_input[(triton.cdiv(x.numel(), block),)](
-        g,
-        weight,
-        gi,
-        cin,
-        hin,
-        win,
-        cout,
-        hout,
-        wout,
-        n,
-        gs0,
-        gs1,
-        gs2,
-        gs3,
-        ws0,
-        ws1,
-        ws2,
-        ws3,
-        st[0],
-        st[1],
-        pd[0],
-        pd[1],
-        dl[0],
-        dl[1],
-        KH=kh,
-        KW=kw,
-        BLOCK=block,
-        ACC64=acc64,
-        num_warps=4,
-    )
-
-    gw = torch.empty((cin, cout, kh, kw), device=x.device, dtype=x.dtype)
-    cc = min(_pow2(cin * cout), 256)
-    nc = max(1, triton.cdiv(cin * cout, cc))
-    _sct2d_grad_weight[(nc, kh * kw)](
-        g,
-        x,
-        gw,
-        cin,
-        hin,
-        win,
-        cout,
-        hout,
-        wout,
-        n,
-        gs0,
-        gs1,
-        gs2,
-        gs3,
-        xs0,
-        xs1,
-        xs2,
-        xs3,
-        st[0],
-        st[1],
-        pd[0],
-        pd[1],
-        dl[0],
-        dl[1],
-        KH=kh,
-        KW=kw,
-        BLOCK=cc,
-        ACC64=acc64,
-        num_warps=4,
-    )
-    return gi, gw
-
-
-def _grad_bias(g, cout):
-    gs0, gs1, gs2, gs3 = g.stride()
-    gb = torch.empty((cout,), device=g.device, dtype=g.dtype)
-    bco = min(_pow2(max(cout, 16)), 128)
-    _sct2d_grad_bias[(triton.cdiv(cout, bco),)](
-        g,
-        gb,
-        cout,
-        g.shape[2],
-        g.shape[3],
-        g.shape[0],
-        gs0,
-        gs1,
-        gs2,
-        gs3,
-        gb.stride(0),
-        BLOCK_CO=bco,
-        BLOCK_HW=128,
-        ACC64=(g.dtype == torch.float64),
-        num_warps=4,
-    )
-    return gb
 
 
 def _transpose_vjp(g, x, weight, st, pd, dl, kh, kw, needs):
@@ -780,19 +506,9 @@ class _SlowConvTranspose2d(torch.autograd.Function):
     def backward(ctx, grad_out):
         x, weight = ctx.saved_tensors
         st, pd, dl, kh, kw = ctx.params
-        if (
-            x.device.type != "cuda"
-            or x.dtype == torch.float64
-            or x.shape[1] < 16
-            or ctx.cout < 16
-            or grad_out.shape[2] * grad_out.shape[3] < 16
-        ):
-            gi, gw, gb = _transpose_vjp(
-                grad_out, x, weight, st, pd, dl, kh, kw, ctx.needs_input_grad[:3]
-            )
-        else:
-            gi, gw = _backward(grad_out, x, weight, st, pd, dl, kh, kw)
-            gb = _grad_bias(grad_out, ctx.cout) if ctx.has_bias else None
+        gi, gw, gb = _transpose_vjp(
+            grad_out, x, weight, st, pd, dl, kh, kw, ctx.needs_input_grad[:3]
+        )
         return gi, gw, gb, None, None, None, None, None, None, None
 
 

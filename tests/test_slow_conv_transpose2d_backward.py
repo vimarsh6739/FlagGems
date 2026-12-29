@@ -92,7 +92,10 @@ def test_slow_conv_transpose2d_backward(
 
 
 @pytest.mark.slow_conv_transpose2d_backward
-@pytest.mark.parametrize("dtype,ci,co", [(torch.float32, 3, 7), (torch.float64, 5, 3)])
+@pytest.mark.parametrize(
+    "dtype,ci,co",
+    [(torch.float32, 3, 7), (torch.float64, 5, 3), (torch.float32, 17, 19)],
+)
 @pytest.mark.parametrize("active", [(0,), (1,), (2,), (0, 1), (0, 1, 2)])
 def test_vtc_slow_transpose(dtype, ci, co, active):
     x = torch.randn(2, ci, 7, 6, dtype=dtype, device=flag_gems.device).transpose(-1, -2)
@@ -122,3 +125,10 @@ def test_vtc_slow_transpose(dtype, ci, co, active):
         for val, point in zip(args, points):
             if val is not None:
                 assert torch.equal(val.cpu().double(), point)
+
+    if active == (0, 1):
+        dx, dw = flag_gems.slow_conv_transpose2d_backward(
+            g, x, w, k, st, pad, extra, dl
+        )
+        for r, e in zip((dx, dw), expect):
+            torch.testing.assert_close(r.cpu().double(), e, rtol=tol, atol=tol)
