@@ -4,57 +4,17 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
+from flag_gems.ops.logit import logit_kernel
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
 
-@triton.jit
-def logit_backward_kernel(
-    grad_out_ptr,
-    self_ptr,
-    y_ptr,
-    n_elements,
-    eps,
-    HAS_EPS: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-    OUT_DTYPE: tl.constexpr,
-):
-    pid = tl.program_id(axis=0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-
-    grad_out = tl.load(grad_out_ptr + offsets, mask=mask, other=0)
-    self_vals = tl.load(self_ptr + offsets, mask=mask, other=0)
-    self_f32 = self_vals.to(tl.float32)
-
-    if HAS_EPS:
-        lo = eps
-        hi = 1.0 - eps
-        # Clamp self to [eps, 1-eps] for numerical stability
-        self_clamped = tl.minimum(tl.maximum(self_f32, lo), hi)
-        # If original value was out of range, gradient is 0
-        # Otherwise compute gradient using clamped value
-        in_range = (self_f32 >= lo) & (self_f32 <= hi)
-        grad_input = tl.where(
-            in_range,
-            grad_out.to(tl.float32) / (self_clamped * (1.0 - self_clamped)),
-            0.0,
-        )
-    else:
-        grad_input = grad_out.to(tl.float32) / (self_f32 * (1.0 - self_f32))
-    tl.store(y_ptr + offsets, grad_input.to(OUT_DTYPE), mask=mask)
-
-
-def _to_triton_dtype(dtype):
-    if dtype == torch.float32:
-        return tl.float32
-    if dtype == torch.float16:
-        return tl.float16
-    if dtype == torch.bfloat16:
-        return tl.bfloat16
-    return None
+_reverse = vtc.autodiff(
+    logit_kernel, fast_math=True, strong_zero=True, zeroed_grad_args=("x_ptr",)
+)
 
 
 def _logit_backward_impl(grad_output: torch.Tensor, self: torch.Tensor, eps=None):
@@ -70,43 +30,21 @@ def _logit_backward_impl(grad_output: torch.Tensor, self: torch.Tensor, eps=None
         if not (0.0 <= eps <= 0.5):
             raise ValueError("eps must be in the range [0.0, 0.5].")
 
-    grad_contig = grad_output.contiguous()
-    self_contig = self.contiguous()
-
-    in_supported = _to_triton_dtype(grad_contig.dtype) is not None
-    grad_kernel = grad_contig if in_supported else grad_contig.to(torch.float32)
-    self_kernel = self_contig if in_supported else self_contig.to(torch.float32)
-
-    desired_dtype = self.dtype
-    desired_supported = _to_triton_dtype(desired_dtype) is not None
-    if desired_supported:
-        result = torch.empty_like(self, dtype=desired_dtype)
-        work_out = result
-    else:
-        work_out = torch.empty_like(self, dtype=torch.float32)
-
-    n_elements = grad_kernel.numel()
-    # A fixed 1024-element tile matches the pointwise kernel's one-value-per-element work pattern.
-    BLOCK_SIZE = 1024
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
-
-    triton_dtype = _to_triton_dtype(work_out.dtype)
-    with torch_device_fn.device(self.device):
-        logit_backward_kernel[grid](
-            grad_kernel,
-            self_kernel,
-            work_out,
-            n_elements,
-            eps if eps is not None else 0.0,
-            HAS_EPS=(eps is not None),
-            BLOCK_SIZE=BLOCK_SIZE,
-            OUT_DTYPE=triton_dtype,
-        )
-
-    if desired_supported:
-        return work_out
-    else:
-        return work_out.to(desired_dtype)
+    point = self.contiguous().float()
+    seed = grad_output.contiguous().float()
+    dx = torch.zeros_like(point)
+    if point.numel():
+        with torch_device_fn.device(point.device):
+            _reverse[(triton.cdiv(point.numel(), 1024),)](
+                vtc.Duplicated(point, dx),
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                point.numel(),
+                eps if eps is not None else 0.0,
+                HAS_EPS=eps is not None,
+                BLOCK_SIZE=1024,
+                OUT_DTYPE=tl.float32,
+            )
+    return dx.to(self.dtype)
 
 
 def logit_backward(grad_output, self, eps=None):

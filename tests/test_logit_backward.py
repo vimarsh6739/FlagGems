@@ -39,3 +39,16 @@ def test_logit_backward_eps(shape, dtype, eps):
     res_out = flag_gems.logit_backward(res_grad, res_inp, eps)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.logit_backward
+@pytest.mark.parametrize("eps", [None, 0.125, 0.5])
+def test_logit_vjp_endpoints(eps):
+    x = torch.tensor(
+        [0.0, 0.0625, 0.125, 0.5, 0.875, 0.9375, 1.0], device=flag_gems.device
+    )
+    ref = x.cpu().double().requires_grad_()
+    g = torch.arange(1.0, 8.0, device=x.device)
+    gold = torch.autograd.grad(torch.logit(ref, eps), ref, g.cpu().double())[0]
+    dx = flag_gems.logit_backward(g, x, eps)
+    torch.testing.assert_close(dx.cpu(), gold.float())

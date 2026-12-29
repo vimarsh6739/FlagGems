@@ -44,9 +44,11 @@ def logit_kernel(
     if HAS_EPS:
         lo = eps
         hi = 1.0 - eps
-        x_f32 = tl.minimum(tl.maximum(x_f32, lo), hi)
+        # Both endpoints belong to the differentiable interval in ATen.
+        x_f32 = tl.where(x_f32 < lo, lo, tl.where(x_f32 > hi, hi, x_f32))
 
-    y = tl.log(x_f32 / (1.0 - x_f32))
+    # Separate logs avoid an intermediate infinite ratio at the upper end.
+    y = tl.log(x_f32) - tl.log(1.0 - x_f32)
     tl.store(y_ptr + offsets, y.to(OUT_DTYPE), mask=mask)
 
 
