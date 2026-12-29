@@ -7,6 +7,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.utils import libentry
 from flag_gems.utils.limits import get_dtype_min
+from flag_gems.utils.vtc_pool_indices import pool_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,7 @@ def fractional_max_pool2d_forward_kernel(
     # Tiling meta-parameters
     BLOCK_H: tl.constexpr,
     BLOCK_W: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     """Forward kernel for fractional max pool 2d.
 
@@ -65,58 +67,58 @@ def fractional_max_pool2d_forward_kernel(
 
     input_base_ptr = input_ptr + n_idx * in_stride_n + c_idx * in_stride_c
 
-    # Load random samples for this (n, c) plane
-    # random_samples layout: [N*C, 2] contiguous
-    sample_h = tl.load(random_samples_ptr + pid_nc * 2).to(tl.float32)
-    sample_w = tl.load(random_samples_ptr + pid_nc * 2 + 1).to(tl.float32)
-
     h_mask = h_out_offsets < out_h
     w_mask = w_out_offsets < out_w
+    if not REUSE_INDEX:
+        # Load random samples for this (n, c) plane
+        # random_samples layout: [N*C, 2] contiguous
+        sample_h = tl.load(random_samples_ptr + pid_nc * 2).to(tl.float32)
+        sample_w = tl.load(random_samples_ptr + pid_nc * 2 + 1).to(tl.float32)
 
-    # Compute start positions inline
-    sample_alpha_h = (sample_h * alpha_h).to(tl.int32)
-    sample_alpha_w = (sample_w * alpha_w).to(tl.int32)
+        # Compute start positions inline
+        sample_alpha_h = (sample_h * alpha_h).to(tl.int32)
+        sample_alpha_w = (sample_w * alpha_w).to(tl.int32)
 
-    h_starts = ((h_out_offsets.to(tl.float32) + sample_h) * alpha_h).to(
-        tl.int32
-    ) - sample_alpha_h
-    w_starts = ((w_out_offsets.to(tl.float32) + sample_w) * alpha_w).to(
-        tl.int32
-    ) - sample_alpha_w
+        h_starts = ((h_out_offsets.to(tl.float32) + sample_h) * alpha_h).to(
+            tl.int32
+        ) - sample_alpha_h
+        w_starts = ((w_out_offsets.to(tl.float32) + sample_w) * alpha_w).to(
+            tl.int32
+        ) - sample_alpha_w
 
-    # Override last position: start[output_size - 1] = input_size - pool_size
-    h_starts = tl.where(h_out_offsets == out_h - 1, in_h - kernel_h, h_starts)
-    w_starts = tl.where(w_out_offsets == out_w - 1, in_w - kernel_w, w_starts)
+        # Override last position: start[output_size - 1] = input_size - pool_size
+        h_starts = tl.where(h_out_offsets == out_h - 1, in_h - kernel_h, h_starts)
+        w_starts = tl.where(w_out_offsets == out_w - 1, in_w - kernel_w, w_starts)
 
-    max_val_acc = tl.full((BLOCK_H, BLOCK_W), min_val, dtype=dtype)
-    max_idx_acc = tl.full((BLOCK_H, BLOCK_W), -1, dtype=tl.int64)
+        max_val_acc = tl.full((BLOCK_H, BLOCK_W), min_val, dtype=dtype)
+        max_idx_acc = tl.full((BLOCK_H, BLOCK_W), -1, dtype=tl.int64)
 
-    h_base = h_starts[:, None]
-    w_base = w_starts[None, :]
+        h_base = h_starts[:, None]
+        w_base = w_starts[None, :]
 
-    for kh in range(kernel_h):
-        for kw in range(kernel_w):
-            h_in = h_base + kh
-            w_in = w_base + kw
+        for kh in range(kernel_h):
+            for kw in range(kernel_w):
+                h_in = h_base + kh
+                w_in = w_base + kw
 
-            in_mask = (
-                h_mask[:, None]
-                & w_mask[None, :]
-                & (h_in >= 0)
-                & (h_in < in_h)
-                & (w_in >= 0)
-                & (w_in < in_w)
-            )
+                in_mask = (
+                    h_mask[:, None]
+                    & w_mask[None, :]
+                    & (h_in >= 0)
+                    & (h_in < in_h)
+                    & (w_in >= 0)
+                    & (w_in < in_w)
+                )
 
-            input_offset = h_in * in_stride_h + w_in * in_stride_w
-            current_val = tl.load(
-                input_base_ptr + input_offset, mask=in_mask, other=min_val
-            )
-            current_idx = h_in * in_w + w_in
+                input_offset = h_in * in_stride_h + w_in * in_stride_w
+                current_val = tl.load(
+                    input_base_ptr + input_offset, mask=in_mask, other=min_val
+                )
+                current_idx = h_in * in_w + w_in
 
-            update_mask = current_val > max_val_acc
-            max_val_acc = tl.where(update_mask, current_val, max_val_acc)
-            max_idx_acc = tl.where(update_mask, current_idx, max_idx_acc)
+                update_mask = current_val > max_val_acc
+                max_val_acc = tl.where(update_mask, current_val, max_val_acc)
+                max_idx_acc = tl.where(update_mask, current_idx, max_idx_acc)
 
     # Write output and indices
     out_nc_offset = pid_nc * out_h * out_w
@@ -124,73 +126,15 @@ def fractional_max_pool2d_forward_kernel(
         out_nc_offset + h_out_offsets[:, None] * out_w + w_out_offsets[None, :]
     )
     out_mask = h_mask[:, None] & w_mask[None, :]
-    tl.store(output_ptr + out_offsets, max_val_acc, mask=out_mask)
-    tl.store(indices_ptr + out_offsets, max_idx_acc, mask=out_mask)
-
-
-@libentry()
-@triton.autotune(
-    configs=runtime.get_tuned_config("fractional_max_pool2d_backward"),
-    key=["out_h", "out_w"],
-    reset_to_zero=["grad_input_ptr"],
-)
-@triton.jit
-def fractional_max_pool2d_backward_kernel(
-    grad_output_ptr,
-    indices_ptr,
-    grad_input_ptr,
-    # Shapes
-    in_n,
-    in_c,
-    in_h,
-    in_w,
-    out_h,
-    out_w,
-    # Output strides (element-based, contiguous)
-    out_stride_nc,
-    out_stride_h,
-    out_stride_w,
-    # Tiling meta-parameters
-    BLOCK_H: tl.constexpr,
-    BLOCK_W: tl.constexpr,
-):
-    """Backward kernel for fractional max pool 2d.
-
-    Scatters gradients back to input positions using the indices from forward.
-    Uses atomic_add since multiple output positions may map to the same input.
-    """
-    pid_nc = tl.program_id(0)
-    pid_hw = tl.program_id(1)
-    num_w_blocks = tl.cdiv(out_w, BLOCK_W)
-    h_block_idx = pid_hw // num_w_blocks
-    w_block_idx = pid_hw % num_w_blocks
-
-    h_out_offsets = h_block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
-    w_out_offsets = w_block_idx * BLOCK_W + tl.arange(0, BLOCK_W)
-
-    h_mask = h_out_offsets < out_h
-    w_mask = w_out_offsets < out_w
-    out_mask = h_mask[:, None] & w_mask[None, :]
-
-    # Load grad_output and indices for this tile
-    out_base = pid_nc * out_stride_nc
-    out_offsets = (
-        out_base
-        + h_out_offsets[:, None] * out_stride_h
-        + w_out_offsets[None, :] * out_stride_w
-    )
-
-    grad_vals = tl.load(grad_output_ptr + out_offsets, mask=out_mask, other=0.0)
-    idx_vals = tl.load(indices_ptr + out_offsets, mask=out_mask, other=-1)
-
-    # Scatter gradients to input using indices
-    in_nc_offset = pid_nc * in_h * in_w
-    in_offsets = in_nc_offset + idx_vals
-
-    valid_mask = out_mask & (idx_vals >= 0)
-    tl.atomic_add(
-        grad_input_ptr + in_offsets, grad_vals.to(tl.float32), mask=valid_mask
-    )
+    if REUSE_INDEX:
+        # The selected spatial positions determine the output values.
+        # No random draws or interval generation are needed on this path.
+        max_idx_acc = tl.load(indices_ptr + out_offsets, out_mask, other=-1)
+    else:
+        tl.store(indices_ptr + out_offsets, max_idx_acc, mask=out_mask)
+    valid = out_mask & (max_idx_acc >= 0) & (max_idx_acc < in_h * in_w)
+    selected = tl.load(input_base_ptr + max_idx_acc, valid, other=min_val)
+    tl.store(output_ptr + out_offsets, selected, mask=out_mask)
 
 
 def fractional_max_pool2d(
@@ -327,38 +271,17 @@ def fractional_max_pool2d_backward(
     else:
         out_h, out_w = output_size
 
-    in_n, in_c, in_h, in_w = input.shape
-
-    grad_output = grad_output.contiguous()
-    indices = indices.contiguous()
-
-    grad_input = torch.zeros_like(input, dtype=torch.float32)
-
-    if grad_input.numel() == 0:
-        return grad_input.to(grad_output.dtype)
-
-    grid = lambda meta: (
-        in_n * in_c,
-        triton.cdiv(out_h, meta["BLOCK_H"]) * triton.cdiv(out_w, meta["BLOCK_W"]),
+    kernels = (kernel_h, kernel_w)
+    outs = (out_h, out_w)
+    scales = tuple(
+        (n - k) / (o - 1) if o > 1 else 0.0
+        for n, k, o in zip(input.shape[2:], kernels, outs)
     )
-
-    out_stride_nc = out_h * out_w
-    out_stride_h = out_w
-    out_stride_w = 1
-
-    fractional_max_pool2d_backward_kernel[grid](
-        grad_output,
+    return pool_vjp(
+        fractional_max_pool2d_forward_kernel,
+        input,
         indices,
-        grad_input,
-        in_n,
-        in_c,
-        in_h,
-        in_w,
-        out_h,
-        out_w,
-        out_stride_nc,
-        out_stride_h,
-        out_stride_w,
+        grad_output,
+        scales + kernels,
+        samples=(None,),
     )
-
-    return grad_input.to(grad_output.dtype)
