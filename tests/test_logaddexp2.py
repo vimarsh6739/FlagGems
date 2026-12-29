@@ -362,3 +362,48 @@ def test_logaddexp2_backward_rejects_complex():
         flag_gems.logaddexp2(y, x)
     with pytest.raises(NotImplementedError, match="complex"):
         flag_gems.logaddexp2_backward(y, x, y)
+
+
+@pytest.mark.logaddexp2_backward
+@pytest.mark.parametrize("active", [(0,), (1,), (0, 1)])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+def test_logaddexp2_vtc_ties_and_broadcast(active, dtype):
+    x = torch.tensor(
+        [[-100.0, 0.0, 1.0, 2.0, 100.0], [2.0, 1.0, 0.0, -1.0, -2.0]],
+        device=flag_gems.device,
+        dtype=dtype,
+    )
+    y = x[0].clone()
+    xs = [x, y]
+    for i in active:
+        xs[i].requires_grad_()
+    points = [a.detach().cpu().double().requires_grad_(a.requires_grad) for a in xs]
+    out = flag_gems.logaddexp2(*xs)
+    gold = torch.logaddexp2(*points)
+    torch.testing.assert_close(out.cpu(), gold.to(dtype))
+    seed = torch.linspace(-1.3, 1.7, x.numel(), device=x.device, dtype=x.dtype).reshape(
+        x.shape
+    )
+    for g in (seed, torch.zeros_like(seed), seed):
+        dx = torch.autograd.grad(out, [xs[i] for i in active], g, retain_graph=True)
+        reference = torch.autograd.grad(
+            gold, [points[i] for i in active], g.cpu().double(), retain_graph=True
+        )
+        for got, want in zip(dx, reference):
+            torch.testing.assert_close(got.cpu(), want.to(dtype))
+
+
+@pytest.mark.logaddexp2_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_logaddexp2_vtc_broadcast_accuracy(dtype):
+    torch.manual_seed(332)
+    x = torch.randn((4, 1, 8), device=flag_gems.device, dtype=dtype)
+    y = torch.randn((1, 6, 8), device=flag_gems.device, dtype=dtype)
+    dy = torch.randn((4, 6, 8), device=flag_gems.device, dtype=dtype)
+    ref = [z.cpu().double().requires_grad_() for z in (x, y)]
+    expected = torch.autograd.grad(torch.logaddexp2(*ref), ref, dy.cpu().double())
+    actual = flag_gems.logaddexp2_backward(dy, x, y)
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got.cpu(), want.to(dtype))
