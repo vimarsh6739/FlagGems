@@ -18,7 +18,9 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -46,12 +48,13 @@ def batch_norm_elemt_kernel(
     mean_ptr,
     invstd_ptr,
     output_ptr,
-    N,
-    C,
-    HW,
+    N: tl.constexpr,
+    C: tl.constexpr,
+    HW: tl.constexpr,
     stride_n,
     stride_c,
     stride_hw,
+    GRID: tl.constexpr,
     BLOCK_HW: tl.constexpr,
 ):
     """Fused batch_norm_elemt kernel: output = (input - mean) * invstd * weight + bias
@@ -65,30 +68,33 @@ def batch_norm_elemt_kernel(
     # site. For grids that fit, the loop body runs exactly once.
     pid = tl.program_id(0)
     num_programs = tl.num_programs(0)
-    for pair in range(pid, N * C, num_programs):
-        n = pair // C
-        c = pair % C
+    # Bound the grid-stride loop for the generated reverse.
+    for step in range(tl.cdiv(N * C, GRID)):
+        pair = pid + step * num_programs
+        if pair < N * C:
+            n = pair // C
+            c = pair % C
 
-        # Load per-channel parameters in fp32 for numerical stability
-        mean_val = tl.load(mean_ptr + c).to(tl.float32)
-        invstd_val = tl.load(invstd_ptr + c).to(tl.float32)
-        weight_val = tl.load(weight_ptr + c).to(tl.float32)
-        bias_val = tl.load(bias_ptr + c).to(tl.float32)
+            # Load per-channel parameters in fp32 for numerical stability
+            mean_val = tl.load(mean_ptr + c).to(tl.float32)
+            invstd_val = tl.load(invstd_ptr + c).to(tl.float32)
+            weight_val = tl.load(weight_ptr + c).to(tl.float32)
+            bias_val = tl.load(bias_ptr + c).to(tl.float32)
 
-        base_offset = n * stride_n + c * stride_c
+            base_offset = n * stride_n + c * stride_c
 
-        # Tiled loop over the spatial (HW) dimension
-        for hw_offset in range(0, HW, BLOCK_HW):
-            hw_idx = hw_offset + tl.arange(0, BLOCK_HW)
-            mask = hw_idx < HW
+            # Tiled loop over the spatial (HW) dimension
+            for hw_offset in range(0, HW, BLOCK_HW):
+                hw_idx = hw_offset + tl.arange(0, BLOCK_HW)
+                mask = hw_idx < HW
 
-            offset = base_offset + hw_idx * stride_hw
-            x = tl.load(input_ptr + offset, mask=mask).to(tl.float32)
+                offset = base_offset + hw_idx * stride_hw
+                x = tl.load(input_ptr + offset, mask=mask).to(tl.float32)
 
-            # Fused computation in fp32: (x - mean) * invstd * weight + bias
-            out = (x - mean_val) * invstd_val * weight_val + bias_val
+                # Fused computation in fp32: (x - mean) * invstd * weight + bias
+                out = (x - mean_val) * invstd_val * weight_val + bias_val
 
-            tl.store(output_ptr + offset, out, mask=mask)
+                tl.store(output_ptr + offset, out, mask=mask)
 
 
 def batch_norm_elemt(input, weight, bias, mean, invstd, eps=0.0):
@@ -105,6 +111,10 @@ def batch_norm_elemt(input, weight, bias, mean, invstd, eps=0.0):
     Returns:
         Tensor of same shape as input.
     """
+    return _elemental(input, weight, bias, mean, invstd)[0]
+
+
+def _elemental(input, weight, bias, mean, invstd):
     logger.debug("GEMS BATCH_NORM_ELEMT")
     # The kernel is platform-agnostic, so check that every operand lives on the
     # same device rather than asserting a specific backend.
@@ -139,7 +149,7 @@ def batch_norm_elemt(input, weight, bias, mean, invstd, eps=0.0):
 
     # `grid.x` is capped by the backend (65535 here); the kernel grid-strides.
     grid = (min(N * C, 65535),)
-    batch_norm_elemt_kernel[grid](
+    _, metadata = batch_norm_elemt_kernel[grid](
         input_flat,
         weight,
         bias,
@@ -152,5 +162,61 @@ def batch_norm_elemt(input, weight, bias, mean, invstd, eps=0.0):
         stride_n,
         stride_c,
         stride_hw,
+        grid[0],
     )
-    return output.view(original_shape)
+    return output.view(original_shape), metadata
+
+
+class _ElementalVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w, b, m, r):
+        y, ctx.launch_meta = _elemental(x, w, b, m, r)
+        ctx.save_for_backward(x, w, m, r)
+        ctx.bias_dtype = b.dtype
+        return y
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, w, m, r = ctx.saved_tensors
+        b = torch.zeros_like(w, dtype=ctx.bias_dtype)
+        values = (x, w, b, m, r)
+
+        def wide(a):
+            a = a.contiguous()
+            return a.float() if a.dtype in (torch.float16, torch.bfloat16) else a
+
+        points = tuple(map(wide, values))
+        grads = tuple(
+            torch.zeros_like(t) if need else None
+            for t, need in zip(points, ctx.needs_input_grad)
+        )
+        n, c = x.shape[:2]
+        if x.numel():
+            stride = points[0].view(n, c, -1).stride()
+            count = x.numel() // (n * c)
+            grid = (min(n * c, 65535),)
+            fn = batch_norm_elemt_kernel.jit_function
+            zeros = tuple(k for k, g in zip(fn.arg_names, grads) if g is not None)
+            reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=zeros)
+            with torch_device_fn.device(x.device):
+                reverse[grid](
+                    *(
+                        vtc.Duplicated(a, g) if g is not None else vtc.Const(a)
+                        for a, g in zip(points, grads)
+                    ),
+                    vtc.DuplicatedNoNeed.from_seed(wide(grad)),
+                    n,
+                    c,
+                    count,
+                    *stride,
+                    grid[0],
+                    **ctx.launch_meta,
+                )
+        return tuple(
+            g.to(a.dtype) if g is not None else None for a, g in zip(values, grads)
+        )
+
+
+def batch_norm_elemt_vtc(input, weight, bias, mean, invstd, eps=0.0):
+    """Use independent activities for the data, affine parameters and statistics."""
+    return _ElementalVTC.apply(input, weight, bias, mean, invstd)

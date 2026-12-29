@@ -64,3 +64,33 @@ def test_batch_norm_elemt(shape, dtype):
     res_out = flag_gems.batch_norm_elemt(inp, weight, bias, mean, invstd, 0.0)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.parametrize("need", [(0,), (1, 2), (0, 1, 2), (0, 1, 2, 3, 4)])
+def test_vtc_batch_norm_elemt(need):
+    from flag_gems.ops.batch_norm_elemt import batch_norm_elemt_vtc
+
+    torch.manual_seed(897)
+    x = torch.randn(3, 7, 29, device=flag_gems.device)
+    args = (x, *(torch.randn(7, device=x.device) for _ in range(4)))
+    before = [v.clone() for v in args]
+    ref = [v.cpu().double().requires_grad_() for v in args]
+    a, w, b, m, r = [v if i == 0 else v[None, :, None] for i, v in enumerate(ref)]
+    z = (a - m) * r * w + b
+    active = [args[i].requires_grad_() for i in need]
+    y = batch_norm_elemt_vtc(*args)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=1e-5, atol=2e-6)
+    seed = torch.randn_like(y)
+    old = seed.clone()
+    want = torch.autograd.grad(z, [ref[i] for i in need], seed.cpu().double())
+    for g in (seed, torch.zeros_like(seed), seed):
+        grads = torch.autograd.grad(y, active, g, retain_graph=True)
+        for v, r in zip(grads, want):
+            if g is seed:
+                d = v.cpu().double() - r
+                assert d.norm() <= 3e-6 * r.norm()
+                assert d.abs().max() <= 1e-5 * r.abs().max()
+            else:
+                assert not torch.count_nonzero(v)
+    assert torch.equal(seed, old)
+    assert all(torch.equal(a, b) for a, b in zip(args, before))
