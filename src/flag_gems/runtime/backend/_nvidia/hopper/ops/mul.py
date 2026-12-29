@@ -601,20 +601,6 @@ def try_head_mul(x, y):
     return z
 
 
-@triton.jit
-def _heads_grad(X, W, G, DX, DW, H: tl.constexpr, D: tl.constexpr, XS, XH, GS, GH, GD):
-    i = tl.program_id(0)
-    h = tl.arange(0, H)[:, None]
-    d = tl.arange(0, D)
-    g = tl.load(G + i.to(tl.int64) * GS + h * GH + d[None, :] * GD)
-    if DX is not None:
-        w = tl.load(W + i * D + d)
-        tl.store(DX + i * XS + h * XH + d[None, :], g * w[None, :])
-    if DW is not None:
-        x = tl.load(X + i * XS + h * XH + d[None, :])
-        tl.store(DW + i * D + d, tl.sum(g * x, 0))
-
-
 class _Heads(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, w):
@@ -651,30 +637,20 @@ class _Heads(torch.autograd.Function):
                     d,
                     num_warps=4,
                 )
-        dx = torch.empty_like(x) if ctx.needs_input_grad[0] else None
-        dw = torch.empty_like(w) if ctx.needs_input_grad[1] else None
 
-        def launch():
-            _heads_grad[(m,)](
+            # _plane_mul addresses a physical H,M,D layout. Pass the
+            # cotangent in this order and preserve the point's strides.
+            return product_launch(
+                _plane_mul,
+                ((m + 7) // 8, h),
+                ctx.needs_input_grad,
                 x,
                 w,
-                g,
-                dx,
-                dw,
-                h,
+                g.transpose(0, 1).contiguous(),
+                m,
                 d,
-                x.stride(0),
-                x.stride(1),
-                *g.stride(),
-                num_warps=4,
+                num_warps=2,
             )
-
-        if torch_device_fn.current_device() == x.device.index:
-            launch()
-        else:
-            with torch_device_fn.device(x.device):
-                launch()
-        return dx, dw
 
 
 def try_train_head_mul(x, w):

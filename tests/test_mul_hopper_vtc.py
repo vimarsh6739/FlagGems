@@ -10,7 +10,14 @@ import flag_gems
 @pytest.mark.mul_backward
 @pytest.mark.parametrize(
     "kind,needs",
-    [("head", (True, True)), ("head", (True, False)), ("head", (False, True))],
+    [
+        ("head", (True, True)),
+        ("head", (True, False)),
+        ("head", (False, True)),
+        ("plane", (True, True)),
+        ("plane", (True, False)),
+        ("plane", (False, True)),
+    ],
 )
 def test_mul_vtc_hopper(kind, needs):
     # Invoke the portable JIT bodies directly without depending on the
