@@ -3460,13 +3460,26 @@ def _rnn_grad(x, use):
     return torch.zeros_like(x) if use else None
 
 
+def _batch_first_vjp(point, seed):
+    from flag_gems.utils.vtc_linear import linear_vjp
+
+    return linear_vjp(
+        rnn_tanh_batch_first_copy_kernel.jit_function,
+        (triton.cdiv(point.numel(), 256),),
+        seed,
+        point,
+        *point.shape,
+        BLOCK=256,
+    )
+
+
 def _dense_vjp(ctx, go, gh, input, hx, params, layers):
     # Reuse the original inputs of each layer. No new activation history.
     directions = 2 if ctx.bidirectional else 1
     width = 4 if ctx.has_biases else 2
     if ctx.batch_first:
         input = input.transpose(0, 1)
-        go = go.transpose(0, 1)
+        go = _batch_first_vjp(layers[-1], go)
     t, b, _ = input.shape
     h = hx.shape[2]
     hx = _rnn_point(hx)

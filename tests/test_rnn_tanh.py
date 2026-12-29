@@ -795,3 +795,20 @@ def test_vtc_packed_recurrence(i, h, layers, directions, transposed, drop, dtype
                 assert torch.equal(a, e)
             for a, e in zip(args, points):
                 assert torch.equal(a.cpu().double(), e)
+
+
+@pytest.mark.rnn_tanh
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_vtc_sequence_layout(dtype):
+    from flag_gems.ops.rnn_tanh import _batch_first_vjp
+
+    torch.manual_seed(42)
+    x = torch.randn(7, 3, 19, device=flag_gems.device, dtype=dtype)
+    a = x.cpu().double().requires_grad_()
+    seed = torch.randn_like(x).transpose(0, 1)
+    old = seed.clone()
+    (ref,) = torch.autograd.grad(a.transpose(0, 1), a, seed.cpu().double())
+    actual = _batch_first_vjp(x, seed)
+    assert torch.equal(actual.cpu().double(), ref)
+    assert torch.equal(x.cpu().double(), a)
+    assert torch.equal(seed, old)
