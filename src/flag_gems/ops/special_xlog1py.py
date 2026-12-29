@@ -21,25 +21,45 @@ import triton.language as tl
 
 from flag_gems.ops.log1p import log1p_func
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
 
 @triton.jit
-def _xlog1py_compute(x, y):
+def _xlog1py_compute(x, y, RAW: tl.constexpr = False):
     # xlog1py(x, y) = x * log1p(y), with ATen's zero/NaN behavior.
     x_f32 = tl.cast(x, tl.float32)
     y_f32 = tl.cast(y, tl.float32)
     y_is_nan = y_f32 != y_f32
     x_is_zero = x_f32 == 0.0
     log1p_y = tl.log(1.0 + y_f32)
+    # On the regular domain the product has the correct value at
+    # x == 0, including its slope with respect to x. The final where
+    # supplies ATen's exceptional output convention only. Differentiate
+    # the product itself, including at singular arguments.
+    if RAW:
+        return x_f32 * log1p_y
     return tl.where(x_is_zero & ~y_is_nan, 0.0, x_f32 * log1p_y)
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "INT_TO_FLOAT")])
+def _public(fn):
+    def wrapped(a, b, **kwargs):
+        return fn(a, b, False, **kwargs)
+
+    wrapped.materialize = fn.materialize
+    return wrapped
+
+
+@_public
+@pointwise_dynamic(
+    is_tensor=[True, True, False],
+    dtypes=[None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "INT_TO_FLOAT")],
+)
 @triton.jit
-def xlog1py_func(x, y):
-    return _xlog1py_compute(x, y)
+def xlog1py_func(x, y, raw: tl.constexpr):
+    return _xlog1py_compute(x, y, raw)
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
@@ -65,8 +85,7 @@ def _xlog1py_forward(A, B):
 
 
 class _SpecialXlog1Py(torch.autograd.Function):
-    """xlog1py backward: d/dA = grad * log1p(B), d/dB = grad * A / (1 + B),
-    matching ATen's SpecialXlog1PyBackward."""
+    """Remember the original inputs and scalar overload, as in ATen."""
 
     @staticmethod
     def forward(ctx, A, B):
@@ -82,6 +101,15 @@ class _SpecialXlog1Py(torch.autograd.Function):
         saved = iter(ctx.saved_tensors)
         A = next(saved) if ctx.A_is_tensor else ctx.A_scalar
         B = next(saved) if ctx.B_is_tensor else ctx.B_scalar
+
+        fn = None
+        if ctx.A_is_tensor and ctx.B_is_tensor:
+            fn = xlog1py_func
+        if fn is not None:
+            active = tuple(i for i, use in enumerate(ctx.needs_input_grad) if use)
+            partials = pointwise_vjp(fn, grad_output, A, B, True, active=active)
+            result = dict(zip(active, partials))
+            return result.get(0), result.get(1)
         grad_A = grad_B = None
         if ctx.needs_input_grad[0]:
             if ctx.B_is_tensor:
