@@ -24,6 +24,7 @@ from flag_gems.ops.mul import (
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils.device_info import get_sm_count
+from flag_gems.utils.vtc_outer import product_launch
 
 from .._layout import _eligible
 
@@ -632,6 +633,24 @@ class _Heads(torch.autograd.Function):
         x, w = ctx.saved_tensors
         m, h, d = x.shape
         g = g.resolve_neg()
+        if not g.numel():
+            return tuple(
+                torch.zeros_like(v) if need else None
+                for v, need in zip((x, w), ctx.needs_input_grad)
+            )
+        with torch_device_fn.device(x.device):
+            if x.is_contiguous():
+                return product_launch(
+                    _head_mul,
+                    (m,),
+                    ctx.needs_input_grad,
+                    x,
+                    w,
+                    g.contiguous(),
+                    h,
+                    d,
+                    num_warps=4,
+                )
         dx = torch.empty_like(x) if ctx.needs_input_grad[0] else None
         dw = torch.empty_like(w) if ctx.needs_input_grad[1] else None
 
