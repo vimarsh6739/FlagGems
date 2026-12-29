@@ -498,7 +498,9 @@ def _sum_dim_comm(ctx, inp, dim, keepdim, *, dtype, out=None):
                     launch_reduction(ctx, sum_dim_kernel_inner, (M,), work, inp, M, N)
                 else:
                     grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]))
-                    sum_dim_kernel_non_inner[grid](work, inp, M, N, K)
+                    launch_reduction(
+                        ctx, sum_dim_kernel_non_inner, grid, work, inp, M, N, K
+                    )
             else:
                 inp = compress_dims(inp, dims)
                 M = work.numel()
