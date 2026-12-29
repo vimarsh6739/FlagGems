@@ -652,8 +652,14 @@ def nansum_dim(inp, dim=None, keepdim=False, *, dtype=None, _ctx=None):
                 grid = (triton.cdiv(inp.numel(), NANZERO_BLOCK),)
                 out = torch.empty_like(inp, dtype=dtype)
                 with torch_device_fn.device(inp.device):
-                    _nan_to_zero_kernel[grid](
-                        inp, out, inp.numel(), BLOCK_SIZE=NANZERO_BLOCK
+                    launch_reduction(
+                        _ctx,
+                        _nan_to_zero_kernel,
+                        grid,
+                        inp,
+                        out,
+                        inp.numel(),
+                        BLOCK_SIZE=NANZERO_BLOCK,
                     )
             out = out.reshape(out_shape)
             return out if keepdim else _squeeze_dims(out, dims)
@@ -698,8 +704,14 @@ def nansum_dim(inp, dim=None, keepdim=False, *, dtype=None, _ctx=None):
             grid = (triton.cdiv(inp.numel(), NANZERO_BLOCK),)
             out = torch.empty_like(inp, dtype=dtype)
             with torch_device_fn.device(inp.device):
-                _nan_to_zero_kernel[grid](
-                    inp, out, inp.numel(), BLOCK_SIZE=NANZERO_BLOCK
+                launch_reduction(
+                    _ctx,
+                    _nan_to_zero_kernel,
+                    grid,
+                    inp,
+                    out,
+                    inp.numel(),
+                    BLOCK_SIZE=NANZERO_BLOCK,
                 )
         out = out.reshape(shape)
         return out if keepdim else _squeeze_dims(out, dims)

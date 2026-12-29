@@ -471,7 +471,7 @@ def _restore_registrar_state():
 
 @pytest.mark.nansum_backward
 @pytest.mark.parametrize(
-    "shape,dim", [((7, 23), -1), ((3, 17, 5), 1), ((13, 7, 9), (0, 2))]
+    "shape,dim", [((7, 23), -1), ((3, 17, 5), 1), ((13, 7, 9), (0, 2)), ((3, 1, 7), 1)]
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_nansum_vtc(shape, dim, dtype):
