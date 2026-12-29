@@ -19,6 +19,7 @@ import torch
 import triton
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import view_copy_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -60,3 +61,13 @@ def diagonal_copy(
     overload(diag_view, out0=output)
 
     return output
+
+
+def diagonal_copy_vjp(grad, input_shape, offset=0, dim1=0, dim2=1):
+    """Pull back the actual strided read into a zeroed base tensor."""
+
+    def view(t):
+        return torch.diagonal(t, offset, dim1, dim2)
+
+    point = grad.new_zeros(input_shape)
+    return view_copy_vjp(copy_func, point, grad, input_view=view)

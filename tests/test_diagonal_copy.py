@@ -374,3 +374,28 @@ def test_diagonal_copy_ascend_grid_stride(shape, args):
     assert actual.stride() == ref.stride()
     assert actual.untyped_storage().data_ptr() != inp.untyped_storage().data_ptr()
     utils.gems_assert_equal(actual, ref)
+
+
+@pytest.mark.parametrize("k,d1,d2", [(4, 0, 2), (-3, 2, 0), (1, -1, -2)])
+def test_vtc_diagonal_copy(k, d1, d2):
+    from flag_gems.ops.diagonal_copy import diagonal_copy, diagonal_copy_vjp
+
+    torch.manual_seed(915)
+    x = torch.randn(41, 7, 35, device=flag_gems.device)
+    original = x.clone()
+    a = x.cpu().double().requires_grad_()
+    ref = torch.diagonal(a, k, d1, d2)
+    y = diagonal_copy(x, k, d1, d2)
+    torch.testing.assert_close(y.cpu(), ref.float(), rtol=0, atol=0)
+    seed = torch.randn_like(y)
+    old = seed.clone()
+    (want,) = torch.autograd.grad(ref, a, seed.cpu().double())
+    for g in (seed, torch.zeros_like(seed), seed):
+        dx = diagonal_copy_vjp(g, x.shape, k, d1, d2)
+        torch.testing.assert_close(
+            dx.cpu(),
+            want.float() if g is seed else torch.zeros_like(want, dtype=x.dtype),
+            rtol=0,
+            atol=0,
+        )
+    assert torch.equal(x, original) and torch.equal(seed, old)
