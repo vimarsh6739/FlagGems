@@ -173,3 +173,30 @@ def test_clamp_backward_integer_bounds(dtype, bounds):
         utils.to_reference(grad),
     )
     utils.gems_assert_close(dx, ref_dx, dtype)
+
+
+@pytest.mark.clamp_backward
+@pytest.mark.parametrize(
+    "op,bounds", [("clamp", (-0.5, 0.5)), ("clamp", (0.0, 0.0)), ("clamp", (0.5, -0.5))]
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+def test_clamp_vtc_endpoints(op, bounds, dtype):
+    x = torch.tensor(
+        [-1.0, -0.5, -0.25, 0.0, 0.125, 0.5, 1.0, float("nan")],
+        device=flag_gems.device,
+        dtype=dtype,
+        requires_grad=True,
+    )
+    a = x.detach().cpu().double().requires_grad_()
+    out = getattr(flag_gems, op)(x, *bounds)
+    ref = getattr(torch, op)(a, *bounds)
+    torch.testing.assert_close(out.cpu(), ref.to(dtype), equal_nan=True)
+    g = torch.linspace(-1.5, 2.0, x.numel(), device=x.device, dtype=dtype)
+    for grad in (g, torch.zeros_like(g), g):
+        (actual,) = torch.autograd.grad(out, x, grad, retain_graph=True)
+        (expected,) = torch.autograd.grad(
+            ref, a, grad.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(actual.cpu(), expected.to(dtype), equal_nan=True)

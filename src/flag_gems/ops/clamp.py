@@ -30,6 +30,7 @@ from flag_gems.utils.scalar_promotion import (
     promoted_dtypes,
     scalar_payload,
 )
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,15 @@ def clamp_func(
 ):
     low = cast_operand(mini, DTYPE, MIN_BITS)
     high = cast_operand(maxi, DTYPE, MAX_BITS)
+    if x.dtype.is_floating():
+        # Resolve each tie in favor of the input, including equal
+        # lower and upper endpoints. NaNs still propagate to the value.
+        a = x.to(DTYPE)
+        bounded = tl.where(a >= low, a, low)
+        y = tl.where(bounded <= high, bounded, high)
+        return tl.where((a != a) | (low != low) | (high != high), float("nan"), y).to(
+            DTYPE
+        )
     return tl.minimum(
         high,
         tl.maximum(low, x.to(DTYPE), propagate_nan=tl.PropagateNan.ALL),
@@ -227,6 +237,13 @@ def clamp_min_(A, mini):
     return _clamp_impl(A, mini=mini, out=A, one_bound_op=True)
 
 
+def _interval_vjp(seed, x, lo, hi):
+    _, dtype = promoted_dtypes(x, lo, hi, allow_fp8_storage=True)
+    low, lb = scalar_payload(checked_clamp_scalar(lo, dtype), dtype)
+    high, hb = scalar_payload(checked_clamp_scalar(hi, dtype), dtype)
+    return pointwise_vjp(clamp_func, seed, x, low, high, kernel_dtype(dtype), lb, hb)[0]
+
+
 class ClampFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, A, mini, maxi):
@@ -247,6 +264,8 @@ class ClampFunction(torch.autograd.Function):
                 None,
                 None,
             )
+        if ctx.mini is not None and ctx.maxi is not None:
+            return _interval_vjp(grad_output, A, ctx.mini, ctx.maxi), None, None
         from flag_gems.ops.clamp_backward import clamp_backward
 
         return clamp_backward(grad_output, A, ctx.mini, ctx.maxi), None, None
