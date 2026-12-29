@@ -75,7 +75,7 @@ def test_mse_loss_backward_scalar_grad(shape, dtype, reduction):
 
 
 @pytest.mark.mse_loss_backward
-@pytest.mark.parametrize("mode", ["none"])
+@pytest.mark.parametrize("mode", ["none", "mean", "sum"])
 def test_mse_loss_vjp(mode):
     x = torch.randn(13, 79, device=flag_gems.device)
     target = torch.randn_like(x)
