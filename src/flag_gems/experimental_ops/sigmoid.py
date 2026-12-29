@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import unary_vjp
+
 
 @triton.jit
 def sigmoid_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
@@ -82,3 +84,8 @@ def sigmoid(self: torch.Tensor):
 
 def sigmoid_out(self: torch.Tensor, out: torch.Tensor):
     return _sigmoid_common(self, out=out)
+
+
+def primal_vjp(grad, x, result):
+    """Use the actual saved sigmoid output and the matching input point."""
+    return unary_vjp(sigmoid_kernel, grad, x, saved=result)
