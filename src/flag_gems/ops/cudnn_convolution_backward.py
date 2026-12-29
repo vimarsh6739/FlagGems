@@ -39,21 +39,24 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.conv2d import conv2d_forward_kernel
 from flag_gems.ops.cudnn_convolution import (
     _depthwise_conv,
     _direct_conv,
     _direct_conv3d,
     _pointwise_conv,
     _select_conv,
+    conv2d,
 )
 from flag_gems.utils.reduction_helpers import contiguous_cast
-from flag_gems.utils.vtc_conv import conv_operand
+from flag_gems.utils.vtc_conv import conv_operand, im2col_vjp
 
 _REVERSED = (
     _depthwise_conv,
     _pointwise_conv,
     _direct_conv,
     _direct_conv3d,
+    conv2d,
 )
 
 logger = logging.getLogger(__name__)
@@ -634,5 +637,29 @@ def cudnn_convolution_backward(
             dx = path(x, w, pad, strd, dil, groups, ndim, seed=g)
         elif path is _direct_conv3d:
             dx = path(x, w, pad, strd, dil, groups, seed=g)
+        elif path is conv2d:
+            if ndim == 1:
+                x, w, g = (t.unsqueeze(-1) for t in (x, w, g))
+                strd, pad, dil = (*strd, 1), (*pad, 0), (*dil, 1)
+            dx = im2col_vjp(
+                conv2d_forward_kernel,
+                g,
+                x,
+                w,
+                None,
+                strd,
+                pad,
+                dil,
+                groups,
+                (True, False, False),
+                BLOCK_NI_HO_WO=32,
+                BLOCK_CO=32,
+                BLOCK_CI=32,
+                ACCUM_DTYPE=tl.float64 if x.dtype == torch.float64 else tl.float32,
+                num_warps=4,
+                num_stages=1,
+            )[0]
+            if ndim == 1:
+                dx = dx.squeeze(-1)
         return contiguous_cast(dx, input.dtype)
     return _grad_input(grad_output, input, weight, pad, strd, dil, groups)
