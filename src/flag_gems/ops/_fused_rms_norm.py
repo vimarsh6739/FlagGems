@@ -20,6 +20,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -456,6 +457,40 @@ def _fused_rms_norm_backward(
     return dx, dw
 
 
+_unweighted_reverse = vtc.autodiff(
+    _fused_rms_norm_kernel_no_weight.jit_function,
+    fast_math=True,
+    zeroed_grad_args=("in_ptr",),
+    saved_output_args=("INV_RMS",),
+)
+
+
+def _fused_rms_norm_vjp(dy, x, normalized_shape, inv_rms, eps):
+    """Pull back the matching forward. The ATen backward can also be called
+    with independent statistics and without the original epsilon.
+    """
+    rows = inv_rms.numel()
+    cols = math.prod(normalized_shape)
+    x = resolve_norm_operand(x).contiguous()
+    dx = torch.zeros_like(x)
+    if rows and cols:
+        seed = resolve_norm_operand(dy).contiguous()
+        with torch_device_fn.device(x.device):
+            _unweighted_reverse[(rows,)](
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                vtc.Const(inv_rms),
+                vtc.Duplicated(x, dx),
+                cols,
+                1,
+                cols,
+                1,
+                cols,
+                eps,
+                triton.next_power_of_2(cols),
+            )
+    return dx
+
+
 class _FusedRmsNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, normalized_shape, weight, eps=1e-5):
@@ -469,6 +504,10 @@ class _FusedRmsNorm(torch.autograd.Function):
     def backward(ctx, dy, d_inv_rms):
         x, inv_rms, weight = ctx.saved_tensors
         normalized_shape = ctx.normalized_shape
+
+        if weight is None:
+            dx = _fused_rms_norm_vjp(dy, x, normalized_shape, inv_rms, ctx.eps)
+            return dx, None, None, None
 
         dx, dw = _fused_rms_norm_backward(
             dy, x, normalized_shape, inv_rms, weight, (True, weight is not None)

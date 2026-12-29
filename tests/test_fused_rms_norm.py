@@ -322,3 +322,27 @@ def test_fused_rms_norm_backward_no_weight(shape, dtype):
     assert res_dx.dtype == dtype
     assert res_dx.shape == inp.shape
     utils.gems_assert_close(res_dx, ref_dx, dtype)
+
+
+@pytest.mark.fused_rms_norm
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_fused_rms_norm_reuse_statistics(dtype):
+    # A non-default epsilon and zero row expose stale or recomputed statistics.
+    eps = 0.017
+    x = torch.randn(31, 5, 7, dtype=dtype, device=flag_gems.device).transpose(1, 2)
+    x[0].zero_()
+    x.requires_grad_()
+    dy = torch.randn_like(x)
+    before = [t.clone() for t in (x, dy)]
+    y, rstd = flag_gems._fused_rms_norm(x, [7, 5], None, eps)
+    saved = rstd.clone()
+    ref = x.detach().cpu().double().requires_grad_()
+    expected = torch.nn.functional.rms_norm(ref, (7, 5), eps=eps)
+    for seed in (dy, torch.zeros_like(dy), dy):
+        (actual,) = torch.autograd.grad(y, x, seed, retain_graph=True)
+        (gold,) = torch.autograd.grad(
+            expected, ref, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(actual.cpu(), gold.to(dtype))
+    for value, unchanged in zip((x, dy, rstd), (*before, saved)):
+        torch.testing.assert_close(value, unchanged, rtol=0, atol=0)
