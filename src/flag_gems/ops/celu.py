@@ -23,6 +23,7 @@ from torch.autograd.graph import increment_version
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import pointwise_vjp
 
 
 @triton.jit
@@ -150,10 +151,12 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def celu_forward_kernel(x, alpha):
+    # Avoid overflow in the unselected exponential.
+    small = tl.where(x > 0, 0.0, x)
     return tl.where(
         x > 0,
         x,
-        alpha * (tl.exp(x / alpha) - 1),
+        alpha * (tl.exp(small / alpha) - 1),
     )
 
 
@@ -193,6 +196,18 @@ def celu_(A, alpha=1.0):
 
 
 def _make_celu_gradient(shape, dtype, device, n, alpha, use_result):
+    if not use_result:
+        # Only the out-of-place operator saves the original input. The
+        # independent in-place rule has already overwritten that storage.
+        def input_vjp(x, grad):
+            with torch_device_fn.device(x.device):
+                (dx,) = pointwise_vjp(
+                    celu_forward_kernel, grad.float(), x.float(), alpha
+                )
+                return dx.to(dtype)
+
+        return input_vjp
+
     block = 1024 if n >= 65536 else 256
     grid = (triton.cdiv(n, block), 1, 1)
     prefix = (device, dtype, n, alpha, use_result, block)
