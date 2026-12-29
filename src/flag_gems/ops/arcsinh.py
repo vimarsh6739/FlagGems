@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 import flag_gems
+from flag_gems.utils.vtc_experimental import unary_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -34,12 +35,16 @@ def arcsinh_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     x = tl.load(x_ptr + offsets, mask=mask, other=0)
 
     # Compute asinh using: asinh(x) = log(x + sqrt(x*x + 1))
-    x_f32 = x.to(tl.float32)
-    tmp = x_f32 * x_f32 + 1.0
-    sqrt_term = tl.sqrt(tmp)
-    y_f32 = tl.log(x_f32 + sqrt_term)
-
-    # Store result; will cast to out dtype as needed
+    # Use the odd symmetry before evaluating the original log formula.
+    # For large negative x, x + sqrt(1+x*x) can round to zero.
+    z = x.to(tl.float32)
+    a = tl.where(z < 0.0, -z, z)
+    big = a > 1.0e10
+    safe = tl.where(big, 1.0, a)
+    mag = tl.log(safe + tl.sqrt(safe * safe + 1.0))
+    mag = tl.where(big, tl.log(tl.where(big, a, 1.0)) + 0.6931471805599453, mag)
+    signed = tl.where(z < 0.0, -mag, mag)
+    y_f32 = tl.where(a < 1.0e-4, z, signed)
     tl.store(out_ptr + offsets, y_f32, mask=mask)
 
 
@@ -105,3 +110,8 @@ def arcsinh(input_tensor: torch.Tensor):
 def arcsinh_out(input_tensor: torch.Tensor, out: torch.Tensor):
     logger.debug("GEMS ARCSINH_OUT")
     return _arcsinh_impl(input_tensor, out)
+
+
+def primal_vjp(grad, x):
+    """Differentiate the logarithmic core at the original point."""
+    return unary_vjp(arcsinh_kernel, grad, x)
