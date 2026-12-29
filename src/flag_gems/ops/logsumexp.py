@@ -669,7 +669,19 @@ def logsumexp_primal_vjp(grad, inp, saved, dim, keepdim=False):
     if not axes:
         return grad.clone()
     if len(axes) > 1:
-        raise NotImplementedError("Expected one axis")
+        # The primal reduces the axes in reverse order. Recompute
+        # each prefix locally, without retaining any extra forward state.
+        with torch.no_grad():
+            start = inp.contiguous()
+            for i, axis in enumerate(axes):
+                x = (
+                    logsumexp(start, axes[i + 1 :], True)
+                    if i + 1 < len(axes)
+                    else start
+                )
+                grad = _logsumexp_axis_vjp(grad, x, saved, axis)
+                saved = x
+        return grad
     return _logsumexp_axis_vjp(grad, inp, saved, axes[0])
 
 

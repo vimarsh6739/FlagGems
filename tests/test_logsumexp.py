@@ -311,7 +311,14 @@ def test_logsumexp_backward_high_rank_and_duplicate_dims():
 @pytest.mark.logsumexp_backward
 @pytest.mark.parametrize(
     "shape,dim",
-    [((67, 73), -1), ((3, 4097), 1), ((7, 1), 1), ((7, 13, 41), 1), ((550, 5, 3), 1)],
+    [
+        ((67, 73), -1),
+        ((3, 4097), 1),
+        ((7, 1), 1),
+        ((7, 13, 41), 1),
+        ((550, 5, 3), 1),
+        ((5, 13, 41), (0, 2)),
+    ],
 )
 def test_logsumexp_vtc(shape, dim):
     from flag_gems.ops.logsumexp import logsumexp_primal_vjp, logsumexp_vtc
