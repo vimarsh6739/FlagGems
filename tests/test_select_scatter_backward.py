@@ -539,3 +539,48 @@ def test_select_plan_cache_is_bounded(monkeypatch):
     y = flag_gems.select_scatter(x, src, 1, 0)
     torch.autograd.grad(y, (x, src), torch.ones_like(y))
     assert len(cache) == module._MAX_CACHED_SELECT_PLANS
+
+
+@pytest.mark.parametrize("layout", ["dense"])
+@pytest.mark.parametrize("active", [(0,), (1,), (0, 1)])
+def test_vtc_select_scatter(layout, active):
+    from flag_gems.ops.select_scatter import select_scatter_vtc
+
+    torch.manual_seed(546)
+    x = torch.randn(5, 7, 31, device=flag_gems.device)
+    if layout == "expanded":
+        x = x[:1].expand_as(x)
+    if layout == "transpose":
+        x = x.transpose(0, 1)
+    if layout == "offset":
+        x = x[:, 1:6:2]
+    if layout == "irregular":
+        x = x.as_strided((2, 3, 31), (3, 2, 8))
+    spec = (-2, -2)
+    shape = x.select(*spec).shape
+    src = torch.randn(*reversed(shape), device=x.device).permute(
+        *reversed(range(len(shape)))
+    )
+    args = (x, src)
+    old = [a.clone() for a in args]
+    ref = [a.cpu().double().requires_grad_() for a in args]
+    z = torch.select_scatter(*ref, *spec)
+    points = [args[i].requires_grad_() for i in active]
+    y = select_scatter_vtc(*args, *spec)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=0, atol=0)
+    seed = torch.randn(*reversed(y.shape), device=x.device).permute(
+        *reversed(range(y.ndim))
+    )
+    copy = seed.clone()
+    want = torch.autograd.grad(z, [ref[i] for i in active], seed.cpu().double())
+    for g in (seed, torch.zeros_like(seed), seed):
+        grads = torch.autograd.grad(y, points, g, retain_graph=True)
+        for a, b in zip(grads, want):
+            torch.testing.assert_close(
+                a.cpu(),
+                b.float() if g is seed else torch.zeros_like(b, dtype=a.dtype),
+                rtol=0,
+                atol=0,
+            )
+    assert torch.equal(seed, copy)
+    assert all(torch.equal(a, b) for a, b in zip(args, old))

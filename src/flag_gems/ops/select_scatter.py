@@ -23,6 +23,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.indexing import contiguous_strides
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
+from flag_gems.utils.vtc_outer import product_launch
 
 
 @triton.jit
@@ -325,3 +326,54 @@ def select_scatter(inp, src, dim, index):
 
 
 __all__ = ["select_scatter", "select_scatter_backward"]
+
+
+class _SelectScatterVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, src, dim, index):
+        out = _select_forward(inp, src, dim, index)
+        dim %= inp.ndim
+        ctx.geometry = (src.shape, dim, index % inp.shape[dim])
+        dense = (
+            inp.is_contiguous()
+            and inp.storage_offset() == 0
+            and tuple(inp.stride()) == contiguous_strides(inp.shape)
+            and inp.untyped_storage().nbytes() == inp.numel() * inp.element_size()
+        )
+        if not dense:
+            raise NotImplementedError("Expected dense select")
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        shape, dim, index = ctx.geometry
+        # The indexing map is linear. A zero source with logical contiguous
+        # strides also handles views sharing addresses in the original input.
+        source = grad.new_zeros(shape)
+        needs = ctx.needs_input_grad[:2]
+        n = grad.numel()
+        with torch_device_fn.device(grad.device):
+
+            grid = (triton.cdiv(n, 1024),)
+            dx, ds = product_launch(
+                _dense_select_forward,
+                grid,
+                needs,
+                torch.zeros_like(grad, memory_format=torch.contiguous_format),
+                source,
+                grad.resolve_neg(),
+                n,
+                grad.shape[dim],
+                math.prod(grad.shape[dim + 1 :]),
+                index,
+                tuple(shape),
+                source.stride(),
+                1024,
+            )
+            return dx, ds, None, None
+
+
+def select_scatter_vtc(inp, src, dim, index):
+    if not inp.is_floating_point() or inp.dtype != src.dtype:
+        raise TypeError("Expected matching real floating inputs")
+    return _SelectScatterVTC.apply(inp, src, dim, index)
