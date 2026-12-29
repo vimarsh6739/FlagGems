@@ -938,11 +938,11 @@ def _launch_lastdim_broadcast_kernel(input, other, output, *, needs=None):
     grid = (triton.cdiv(num_vectors, block_size),)
     with torch_device_fn.device(output.device):
         if output.is_complex():
-            if needs is not None:
-                raise NotImplementedError(
-                    "Unintegrated complex_lastdim_broadcast specialization"
-                )
-            _linalg_cross_complex_lastdim_broadcast_kernel[grid](
+            return _cross_launch(
+                _linalg_cross_complex_lastdim_broadcast_kernel,
+                grid,
+                needs,
+                True,
                 torch.view_as_real(input),
                 torch.view_as_real(other),
                 torch.view_as_real(output),
