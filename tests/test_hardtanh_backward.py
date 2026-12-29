@@ -39,3 +39,14 @@ def test_hardtanh_backward(shape, dtype, min_val, max_val):
     res_out = flag_gems.hardtanh_backward(grad_output, inp, min_val, max_val)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.hardtanh_backward
+def test_hardtanh_boundary_vjp():
+    x = torch.tensor([[-1.0, 0.0, 1.0], [2.5, -5.0, 0.5]], device=flag_gems.device).T
+    seed = torch.linspace(-2, 3, 6, device=x.device).view_as(x)
+    ref = x.cpu().double().requires_grad_()
+    value = torch.nn.functional.hardtanh(ref)
+    (expected,) = torch.autograd.grad(value, ref, seed.cpu().double())
+    grad = flag_gems.hardtanh_backward(seed, x, -1.0, 1.0)
+    torch.testing.assert_close(grad.cpu(), expected.float(), atol=2e-7, rtol=1e-6)

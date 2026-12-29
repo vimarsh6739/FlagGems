@@ -34,13 +34,10 @@ def hardtanh_kernel(
     mask = offsets < n_elements
 
     x = tl.load(x_ptr + offsets, mask=mask)
-    # hardtanh is a pure clamp with no precision-losing arithmetic, so operate in
-    # the input dtype directly; upcasting fp16/bf16 to float32 only wastes
-    # registers/bandwidth (cf. relu, which also stays native).
-    y = tl.minimum(tl.maximum(x, min_val), max_val)
-    # tl.minimum/tl.maximum drop NaN (IEEE minNum/maxNum), but PyTorch hardtanh
-    # propagates NaN. Restore that: x != x is True only for NaN.
-    y = tl.where(x != x, x, y)
+    # Give both boundaries to the saturated branch, including equal bounds.
+    y = tl.where(x <= min_val, min_val, x)
+    y = tl.where(y >= max_val, max_val, y)
+    y = tl.where(x != x, float("nan"), y)
 
     tl.store(out_ptr + offsets, y, mask=mask)
 
