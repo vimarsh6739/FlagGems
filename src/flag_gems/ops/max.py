@@ -33,6 +33,7 @@ from flag_gems.utils.vtc_extrema import (
     full_vjp,
     global_storage,
 )
+from flag_gems.utils.vtc_selection import select_launch, selection_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -270,6 +271,7 @@ def _dense_extreme_rows(
     BM: tl.constexpr,
     BN: tl.constexpr,
     WIDE: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     if WIDE:
@@ -287,11 +289,18 @@ def _dense_extreme_rows(
     reduced, index = tl.reduce(
         (values, tl.broadcast_to(col[None, :], (BM, BN))), 1, _select_extreme
     )
+    # Use the selected input as the primal value. The discrete joint
+    # reduction determines its address, including first-index ties.
+    if REUSE_INDEX:
+        index = tl.load(Indices + row, row < M, other=0)
+    if X.dtype.element_ty.is_floating():
+        reduced = tl.load(X + row * N + index, row < M, other=0.0)
     tl.store(Values + row, reduced, row < M)
-    tl.store(Indices + row, index, row < M)
+    if not REUSE_INDEX:
+        tl.store(Indices + row, index, row < M)
 
 
-def max_dim(inp, dim=None, keepdim=False):
+def max_dim(inp, dim=None, keepdim=False, *, _ctx=None):
     if torch.is_grad_enabled() and inp.requires_grad:
         values, indices = MaxDimFunction.apply(inp, dim, keepdim)
         return MaxOut(values, indices)
@@ -318,7 +327,10 @@ def max_dim(inp, dim=None, keepdim=False):
                 if inner == 1 and n <= 8192:
                     bn = triton.next_power_of_2(n)
                     bm = builtins.max(1, builtins.min(32, 1024 // bn))
-                    _dense_extreme_rows[(triton.cdiv(outer, bm),)](
+                    select_launch(
+                        _ctx,
+                        _dense_extreme_rows,
+                        (triton.cdiv(outer, bm),),
                         inp,
                         values,
                         indices,
@@ -442,7 +454,7 @@ class MaxDimFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, dim, keepdim):
         inp = inp.contiguous()
-        values, indices = max_dim(inp, dim, keepdim)
+        values, indices = max_dim(inp, dim, keepdim, _ctx=ctx)
         ctx.save_for_backward(inp, values, indices)
         ctx.dim = dim % inp.ndim
         ctx.mark_non_differentiable(indices)
@@ -453,7 +465,11 @@ class MaxDimFunction(torch.autograd.Function):
         if not ctx.needs_input_grad[0]:
             return None, None, None
         inp, values, indices = ctx.saved_tensors
-        return max_backward(grad_values, inp, values, indices, ctx.dim), None, None
+        return (
+            max_backward(grad_values, inp, values, indices, ctx.dim, _ctx=ctx),
+            None,
+            None,
+        )
 
 
 # Tiling used by the gradient of ``torch.max(input, dim)``: one program owns a
@@ -731,7 +747,7 @@ def _backward_geometry(inp, dim):
     return outer, reduction, inner
 
 
-def max_backward(grad_output, self, result, indices=None, dim=None):
+def max_backward(grad_output, self, result, indices=None, dim=None, *, _ctx=None):
     """Gradient of torch.max, with saved indices for the dim overload.
 
     ``grad_output`` holds the upstream gradient of the values output (already
@@ -748,6 +764,8 @@ def max_backward(grad_output, self, result, indices=None, dim=None):
         return evenly_distribute_backward(grad_output, self, result, _maximum=True)
     if indices is None:
         raise ValueError("max_backward requires indices when dim is specified")
+    if hasattr(_ctx, "selection"):
+        return selection_vjp(_ctx, self, result, indices, grad_output, dim)
     logger.debug("GEMS MAX_BACKWARD")
     outer, reduction, inner = _backward_geometry(self, dim)
     dim = dim + self.ndim if dim < 0 else dim
