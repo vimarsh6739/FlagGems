@@ -20,10 +20,12 @@ from dataclasses import replace
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.codegen_config_utils import get_codegen_config
+from flag_gems.utils.vtc import pack_operand, pointwise_vjp
 
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
@@ -540,20 +542,74 @@ def _polygamma_raw(n, A):
     return polygamma_zeta_func(A, s, scale)
 
 
+def _reverse_spec(x, order, inplace):
+    if order == 0:
+        if not _raw_ok(x, None):
+            return None
+        if inplace or x.numel() <= _SMALL_N_THRESHOLD:
+            block = _SMALL_BLOCK if x.numel() <= _SMALL_N_THRESHOLD else 1024
+            return digamma_kernel_small, dict(BLOCK=block, num_warps=8), ()
+    return None
+
+
+def _reverse(spec, grad, x):
+    # The low-precision API rounds the diagonal Jacobian before
+    # applying the user's weight. In particular a small incoming
+    # gradient cannot rescue a half derivative that overflowed.
+    # Generate the diagonal by AD with a unit cotangent.
+    if x.dtype in (torch.float16, torch.bfloat16):
+        from flag_gems.ops.mul import mul
+
+        diagonal = _vjp(spec, grad.new_ones(grad.shape), x)
+        return mul(diagonal, pack_operand(grad))
+    return _vjp(spec, grad, x)
+
+
+def _vjp(spec, grad, x):
+    kernel, meta, params = spec
+    x = pack_operand(x)
+    g = pack_operand(grad)
+    if g.data_ptr() & 15:
+        g = copy_tensor(g)
+    if meta is None:
+        return pointwise_vjp(kernel, g, x, *params, strong_zero=True)[0]
+    dx = x.new_zeros(x.shape)
+    count = x.numel()
+    if count:
+        rev = vtc.autodiff(
+            kernel, fast_math=True, strong_zero=True, zeroed_grad_args=("x_ptr",)
+        )
+        with torch_device_fn.device(x.device):
+            rev[(triton.cdiv(count, meta["BLOCK"]),)](
+                vtc.Duplicated(x, dx), vtc.DuplicatedNoNeed.from_seed(g), count, **meta
+            )
+    return dx
+
+
 class _PolygammaFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, n, value, inplace):
         if n < 0:
             raise RuntimeError("polygamma(n, x) does not support negative n.")
-        ctx.poly_plan = make_polygamma_plan(value, n)
+        ctx.spec = _reverse_spec(value, n, inplace)
+        if ctx.spec is None:
+            ctx.poly_plan = make_polygamma_plan(value, n)
         ctx.save_for_backward(copy_tensor(value) if inplace else value)
         if inplace:
             ctx.mark_dirty(value)
             return _polygamma_inplace_raw(value, n)
-        return _polygamma_raw(n, value)
+        result = _polygamma_raw(n, value)
+        # Capture the actual forward tuning decision. Do not depend
+        # on which shape ran most recently when backward is called.
+        if ctx.spec is not None and ctx.spec[1] == "auto" and value.numel():
+            tuner = ctx.spec[0]
+            ctx.spec = (tuner.fn, tuner.best_config.all_kwargs(), ())
+        return result
 
     @staticmethod
     def backward(ctx, grad):
         (value,) = ctx.saved_tensors
-        return (None, ctx.poly_plan(grad, value), None)
+        if ctx.spec is None:
+            return (None, ctx.poly_plan(grad, value), None)
+        return None, _reverse(ctx.spec, grad, value), None

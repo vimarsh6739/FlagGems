@@ -479,3 +479,26 @@ def test_higher_order_index_uses_compact_derivative_loop(dtype, order, strided):
     utils.gems_assert_close(
         actual, utils.to_reference(reference), dtype, equal_nan=True
     )
+
+
+@pytest.mark.polygamma_backward
+@pytest.mark.parametrize("order,layout", [(0, "small")])
+def test_vtc_polygamma(order, layout):
+    count = 65611 if layout == "tuned" else 257
+    x = torch.linspace(0.25, 8.0, count, device=flag_gems.device)
+    if layout == "pointwise":
+        x = torch.stack([x, x], 1)[:, 1]
+    x.requires_grad_()
+    before = x.detach().clone()
+    ref = x.detach().cpu().double().requires_grad_()
+    value = flag_gems.polygamma(order, x)
+    want = torch.polygamma(order, ref)
+    torch.testing.assert_close(value.cpu(), want.float(), rtol=3e-6, atol=2e-6)
+    g = torch.cos(x.detach() * 3.7) + 0.3
+    for seed in (g, torch.zeros_like(g), -g, g):
+        saved = seed.clone()
+        (got,) = torch.autograd.grad(value, x, seed, retain_graph=True)
+        (dx,) = torch.autograd.grad(want, ref, seed.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(got.cpu(), dx.float(), rtol=3e-6, atol=2e-6)
+        assert torch.equal(x, before)
+        assert torch.equal(seed, saved)
