@@ -288,6 +288,14 @@ class _Sub(torch.autograd.Function):
                 *_sub_complex_vjp(sub_complex_func, seed, ctx.alpha, ctx.kinds, needs),
                 None,
             )
+
+        if ctx.kinds[0]:
+            return (
+                *_sub_complex_vjp(
+                    sub_complex_real_b_func, seed, ctx.alpha, ctx.kinds, needs
+                ),
+                None,
+            )
         grad_A = grad_B = None
         if ctx.a_is_tensor and ctx.needs_input_grad[0]:
             grad_A = _reduce_to_shape(grad_output, ctx.a_shape).to(ctx.a_dtype)

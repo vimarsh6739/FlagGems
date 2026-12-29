@@ -331,7 +331,7 @@ def test_sub_backward_cpu_isolation_while_enabled(monkeypatch):
 
 
 @pytest.mark.sub_backward
-@pytest.mark.parametrize("kind", ["rr", "sr", "rs", "cc"])
+@pytest.mark.parametrize("kind", ["rr", "sr", "rs", "cc", "cr"])
 @pytest.mark.parametrize("activity", ["both", "only"])
 def test_vtc_sub(kind, activity):
     torch.manual_seed(488)
