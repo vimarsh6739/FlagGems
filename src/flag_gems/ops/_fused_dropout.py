@@ -18,6 +18,7 @@ import threading
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 import flag_gems
 from flag_gems.runtime import torch_device_fn
@@ -135,6 +136,7 @@ def _fused_dropout_kernel(
     FLAT: tl.constexpr,
     BLOCK: tl.constexpr,
     LEGACY_CONSTEXPR: tl.constexpr = False,
+    USE_MASK: tl.constexpr = False,
 ):
     group = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     # Generator offsets count uint32 words, whereas a Philox counter produces
@@ -180,13 +182,18 @@ def _fused_dropout_kernel(
         tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
     )
     probability = tl.full((), P, compute_type)
-    keep = random.to(compute_type) < probability
+    if USE_MASK:
+        # Reuse the existing byte mask in the standalone backward ABI.
+        keep = tl.load(M + y_index, valid, other=0)
+    else:
+        keep = random.to(compute_type) < probability
     scale = 1.0 / probability
     x = tl.load(X + x_index, valid, other=0).to(compute_type)
     # Multiplication (rather than where) preserves NaN/Inf and p=0 semantics.
     y = x * keep.to(compute_type) * scale
     tl.store(Y + y_index, y, valid)
-    tl.store(M + y_index, keep.to(tl.uint8), valid)
+    if not USE_MASK:
+        tl.store(M + y_index, keep.to(tl.uint8), valid)
 
 
 # Kunlunxin XPU miscompiles the (BLOCK, 4) broadcast/select above: the stored
@@ -385,3 +392,50 @@ def _fused_dropout(self, p, generator=None):
             **kernel_options,
         )
     return output, mask
+
+
+def saved_mask_vjp(grad, x, mask, p, seed, offset):
+    """Pull back a matching dense Philox launch without advancing its generator."""
+    return _fused_vjp(_fused_dropout_kernel, grad, x, mask, p, seed, offset)
+
+
+def _fused_vjp(kernel, grad, x, mask, p, seed, offset, *, reuse=False):
+    if (
+        mask.shape != grad.shape
+        or x.shape != grad.shape
+        or x.device != grad.device
+        or mask.device != grad.device
+        or x.dtype != grad.dtype
+    ):
+        raise ValueError("Expected matching point, mask and seed")
+    g = grad.resolve_neg().contiguous()
+    dx = torch.zeros_like(g)
+    if g.numel():
+        # An existing standalone mask has no associated seed or offset.
+        # It is then a read-only input. Only claim a saved output for
+        # a matching forward launch, with its actual scalar inputs.
+        options = dict(USE_MASK=True) if reuse else {}
+        with torch_device_fn.device(g.device):
+            reverse = vtc.autodiff(
+                kernel,
+                fast_math=True,
+                zeroed_grad_args=("X",),
+                saved_output_args=() if reuse else ("M",),
+            )
+            reverse[(triton.cdiv(g.numel(), 1024),)](
+                vtc.Duplicated(x.resolve_neg().contiguous(), dx),
+                vtc.DuplicatedNoNeed.from_seed(g),
+                vtc.Const(mask.contiguous()),
+                g.numel(),
+                seed,
+                offset,
+                p,
+                (),
+                (),
+                (),
+                True,
+                BLOCK=256,
+                enable_fp_fusion=False,
+                **options,
+            )
+    return dx
