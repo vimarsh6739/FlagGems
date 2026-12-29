@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import binary_vjp
+
 
 @triton.jit
 def xlogy_inplace_tensor_kernel(x_ptr, y_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
@@ -32,7 +34,9 @@ def xlogy_inplace_tensor_kernel(x_ptr, y_ptr, n_elements, BLOCK_SIZE: tl.constex
 
     logy = tl.log(y_f32)
     res = x_f32 * logy
-    res = tl.where(x_f32 == 0.0, 0.0, res)
+    # Keep the product at x=0 for finite positive logarithm arguments.
+    regular = (y_f32 > 0.0) & (y_f32 < float("inf"))
+    res = tl.where((x_f32 == 0.0) & ~regular, 0.0, res)
 
     tl.store(x_ptr + offsets, res.to(x.dtype), mask=mask)
 
@@ -131,3 +135,12 @@ def xlogy__Scalar_Other(*args, **kwargs):
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     xlogy_inplace_scalar_kernel[grid](x, y_scalar, n_elements, BLOCK_SIZE=1024)
     return x
+
+
+def tensor_vjp(grad, x, y, needs=(True, True)):
+    """Reverse the read/write kernel using the original point."""
+    if x.shape != y.shape or y.numel() == 1:
+        raise ValueError(
+            "Expected the tensor specialization with a matching nonscalar y"
+        )
+    return binary_vjp(xlogy_inplace_tensor_kernel, grad, x, y, needs, overwrite=True)
