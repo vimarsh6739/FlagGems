@@ -18,6 +18,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -138,3 +139,44 @@ def feature_alpha_dropout_(input, p=0.5, train=True):
     if working_input is not input:
         input.copy_(working_input)
     return input
+
+
+def apply_vjp(grad, x, mask, p):
+    """Pull back the feature application at a fixed channel mask."""
+    if (
+        grad.shape != x.shape
+        or grad.dtype != x.dtype
+        or grad.device != x.device
+        or x.ndim < 2
+        or not x.is_floating_point()
+    ):
+        raise ValueError("Expected a matching channel-wise point and cotangent")
+    rows = x.shape[0] * x.shape[1]
+    if mask.numel() != rows or mask.dtype != torch.bool or mask.device != x.device:
+        raise ValueError("Expected one boolean keep decision per batch and channel")
+    if not 0.0 < p < 1.0:
+        raise ValueError("Expected a training probability between zero and one")
+    n = x.numel()
+    dx = grad.resolve_neg().clone(memory_format=torch.contiguous_format)
+    if n:
+        point = x.resolve_neg().clone(memory_format=torch.contiguous_format)
+        scale = 1.0 / math.sqrt((_ALPHA * _ALPHA * p + 1.0) * (1.0 - p))
+        shift = _ALPHA * scale * p
+        dropped = _ALPHA * scale * (p - 1.0)
+        with torch_device_fn.device(x.device):
+            reverse = vtc.autodiff(
+                feature_alpha_dropout_inplace_apply_kernel.jit_function,
+                fast_math=True,
+                zeroed_grad_args=(),
+            )
+            reverse[(triton.cdiv(n, 1024),)](
+                vtc.Duplicated(point, dx),
+                vtc.Const(mask.contiguous()),
+                n,
+                n // rows,
+                scale,
+                shift,
+                dropped,
+                BLOCK_SIZE=1024,
+            )
+    return dx
