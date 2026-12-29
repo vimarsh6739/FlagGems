@@ -634,6 +634,8 @@ def _launch_exact_diag0_tile(
     block_n: int,
     num_warps: int = 4,
     num_stages: int = 2,
+    *,
+    ctx=None,
 ):
     M, N = input.shape[-2:]
     total = input.numel()
@@ -643,7 +645,10 @@ def _launch_exact_diag0_tile(
     batch = total // (M * N)
     grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n), batch)
     with torch_device_fn.device(input.device):
-        _tril_exact_diag0_tile_kernel[grid](
+        _apply_tril(
+            ctx,
+            _tril_exact_diag0_tile_kernel,
+            grid,
             input,
             out,
             M,
@@ -866,6 +871,7 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int, *, ctx=N
             block_m=32,
             block_n=64,
             num_warps=4,
+            ctx=ctx,
         )
     if batch >= 1 and M == 512 and N == 512 and diagonal == 0:
         return _launch_exact_diag0_tile(
@@ -874,6 +880,7 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int, *, ctx=N
             block_m=16,
             block_n=128,
             num_warps=4,
+            ctx=ctx,
         )
     if _use_tiny_batched_tile(M, N, batch):
         return _launch_tile(
@@ -978,9 +985,24 @@ class TrilFunction(torch.autograd.Function):
         if ctx.plan is not None:
             kernel, grid, sizes, opts = ctx.plan
             return linear_vjp(kernel, grid, grad_output, point, *sizes, **opts), None
-        from flag_gems.ops.tril_backward import tril_backward
-
-        return tril_backward(grad_output, None, ctx.diagonal), None
+        # For empty inputs and extreme diagonals the forward only
+        # initializes or copies. The flat primal also represents both maps.
+        m, n = grad_output.shape[-2:]
+        total = grad_output.numel()
+        return (
+            linear_vjp(
+                _tril_flat_kernel,
+                (triton.cdiv(total, 1024),),
+                grad_output,
+                point,
+                total,
+                max(-m, min(ctx.diagonal, n)),
+                m,
+                n,
+                BLOCK_SIZE=1024,
+            ),
+            None,
+        )
 
 
 def _tril_impl(input: torch.Tensor, diagonal: int):
