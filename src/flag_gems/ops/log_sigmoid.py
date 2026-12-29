@@ -25,7 +25,10 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(is_tensor=[True], promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def log_sigmoid_forward(x):
-    return tl.minimum(x, 0.0) - tl.log(1.0 + tl.exp(-tl.abs(x).to(tl.float32)))
+    # Select the same stable branch in both terms at zero.
+    negative = x < 0
+    small = tl.where(negative, x, -x).to(tl.float32)
+    return tl.where(negative, x, 0.0) - tl.log(1.0 + tl.exp(small))
 
 
 def log_sigmoid(x):
