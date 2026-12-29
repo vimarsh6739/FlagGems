@@ -86,3 +86,23 @@ def test_i0_backward(shape, dtype):
     # The public backward primitive must agree with the autograd path.
     res_direct = flag_gems.i0_backward(out_grad, inp)
     utils.gems_assert_close(res_direct, ref_in_grad, dtype)
+
+
+@pytest.mark.i0
+def test_vtc_i0():
+    x = torch.linspace(-5.0, 5.0, 257, device=flag_gems.device, requires_grad=True)
+    r = x.detach().cpu().double().requires_grad_()
+    y = flag_gems.i0(x)
+    ref = torch.special.i0(r)
+    torch.testing.assert_close(y.cpu(), ref.float(), rtol=3e-6, atol=2e-6)
+    seed = torch.randn_like(x)
+    original = x.detach().clone()
+    saved = y.detach().clone()
+    for g in (seed, torch.zeros_like(seed), -seed, seed):
+        before = g.clone()
+        (dx,) = torch.autograd.grad(y, x, g, retain_graph=True)
+        (want,) = torch.autograd.grad(ref, r, g.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(dx.cpu(), want.float(), rtol=3e-6, atol=3e-6)
+        assert torch.equal(before, g)
+        assert torch.equal(x, original)
+        assert torch.equal(y, saved)
