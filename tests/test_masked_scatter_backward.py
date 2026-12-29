@@ -110,3 +110,44 @@ def test_accuracy_masked_scatter_backward_persistent(numel, density, extra_tail,
     ref_out = torch.ops.aten.masked_scatter_backward(ref_grad, ref_mask, sizes)
     res_out = flag_gems.masked_scatter_backward(grad_output, mask, sizes)
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.parametrize("n,full", [(731, True), (5593, True)])
+def test_vtc_masked_scatter(n, full):
+    from flag_gems.ops.masked_scatter import masked_scatter, masked_scatter_vjp
+
+    if flag_gems.vendor_name != "nvidia":
+        pytest.skip("NVIDIA mask dispatch")
+    torch.manual_seed(553)
+    x = torch.randn(n, device=flag_gems.device)
+    mask = torch.rand_like(x) > 0.66
+    src = torch.randn(n if full else n // 2, device=x.device)
+    before = [t.clone() for t in (x, mask, src)]
+    y = masked_scatter(x, mask, src)
+    a, b = [t.cpu().double().requires_grad_() for t in (x, src)]
+    z = torch.masked_scatter(a, mask.cpu(), b)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=0, atol=0)
+    seed = torch.randn(n, 2, device=x.device)[:, 1]
+    old = seed.clone()
+    want = torch.autograd.grad(z, (a, b), seed.cpu().double())
+    for needs in (
+        [(False, True), (True, False), (True, True)] if full else [(False, True)]
+    ):
+        for g in (seed, torch.zeros_like(seed), seed):
+            got = masked_scatter_vjp(g, x, mask, src, needs)
+            for on, value, target in zip(needs, got, want):
+                if on:
+                    torch.testing.assert_close(
+                        value.cpu(),
+                        (
+                            target.float()
+                            if g is seed
+                            else torch.zeros_like(target, dtype=x.dtype)
+                        ),
+                        rtol=0,
+                        atol=0,
+                    )
+                else:
+                    assert value is None
+    assert torch.equal(old, seed)
+    assert all(torch.equal(a, b) for a, b in zip((x, mask, src), before))

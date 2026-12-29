@@ -18,6 +18,7 @@ from contextlib import nullcontext
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops.resolve_neg import resolve_neg
 from flag_gems.runtime import device, torch_device_fn
@@ -330,3 +331,76 @@ def masked_scatter(inp, mask, source):
 def masked_scatter_(inp, mask, source):
     logger.debug("GEMS MASKED_SCATTER_")
     return _masked_scatter_inplace_impl(inp, mask, source, None)
+
+
+def masked_scatter_vjp(grad, inp, mask, source, needs=(True, True)):
+    """Differentiate the selected NVIDIA primal for a valid source length.
+
+    Produce the logical expanded input gradient before any broadcast reduction.
+    Only mask data and shapes affect the Jacobian.
+    """
+    if not _NVIDIA or not inp.is_floating_point():
+        raise NotImplementedError("Expected NVIDIA floating-point operands")
+    shape = _validate(inp, mask, source)
+    n = grad.numel()
+    dense = (
+        inp.shape == mask.shape == shape
+        and inp.is_contiguous()
+        and mask.is_contiguous()
+        and source.is_contiguous()
+        and source.numel() >= n
+    )
+    nx, ns = needs
+    if not n or not any(needs):
+        return (
+            inp.new_zeros(shape) if nx else None,
+            torch.zeros_like(source) if ns else None,
+        )
+    if not dense:
+        raise NotImplementedError("Expected dense source coverage")
+    x = inp.new_zeros(shape)
+    src = source.new_zeros(source.shape)
+    ds = torch.zeros_like(src) if ns else None
+    binding = vtc.Duplicated(src, ds) if ns else vtc.Const(src)
+    mask = mask.expand(shape).contiguous()
+    block = triton.next_power_of_2(n) if n <= 4096 else 1024
+    tiles = triton.cdiv(n, block)
+    grid = (tiles,)
+    with torch_device_fn.device(grad.device):
+        # These are passive integer computations. Reproduce the prefix
+        # without adding a saved tensor to the primal.
+        if tiles > 1:
+            counts = torch.empty(
+                tiles,
+                dtype=torch.int32 if n < 2**31 else torch.int64,
+                device=grad.device,
+            )
+            _masked_scatter_tile_counts[grid](mask, counts, n, BLOCK=block)
+            prefix = _tile_prefix(counts)
+        else:
+            prefix = mask
+        output = vtc.DuplicatedNoNeed.from_seed(grad.resolve_neg())
+        active = ("source",) if ns else ()
+        if dense:
+            dx = torch.zeros_like(x) if nx else None
+            point = vtc.Duplicated(x, dx) if nx else vtc.Const(x)
+            names = ("inp",) + active if nx else active
+            reverse = vtc.autodiff(
+                _masked_scatter_dense_out.jit_function,
+                fast_math=True,
+                zeroed_grad_args=names,
+            )
+            reverse[grid](
+                point,
+                output,
+                vtc.Const(mask),
+                binding,
+                vtc.Const(prefix),
+                n,
+                src.numel(),
+                block,
+                tiles > 1,
+                False,
+            )
+            return dx, ds
+        raise AssertionError("Unexpected sparse update")
