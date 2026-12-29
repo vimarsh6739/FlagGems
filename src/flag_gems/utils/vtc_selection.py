@@ -16,9 +16,11 @@
 """Reverse indexed reductions without differentiating discrete outputs."""
 
 import torch
+import triton
 import vtc
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import dim_compress
 
 
 def select_launch(ctx, kernel, grid, inp, values, indices, *sizes, **options):
@@ -45,9 +47,25 @@ def _bindings(fn, values, indices, seed, *, inputs=1):
     return reverse, y, vtc.Const(indices.contiguous())
 
 
-def selection_vjp(ctx, inp, values, indices, seed, dim):
-    kernel, grid, sizes, options = ctx.selection
+def selection_vjp(ctx, inp, values, indices, seed, dim, generic=None):
+    if not inp.numel():
+        return inp.new_empty(inp.shape)
+    dim = dim % inp.ndim
+    if ctx is None:
+        # The standalone public backward carries the indices but no
+        # dispatch metadata. Reuse them in the generic value selection.
+        n = inp.shape[dim]
+        rows = inp.numel() // n
+        kernel = generic.jit_function
+        grid = (triton.cdiv(rows, 32),)
+        sizes = (rows, n)
+        options = dict(BLOCK_M=32, BLOCK_N=32)
+    else:
+        kernel, grid, sizes, options = ctx.selection
+    compressed = kernel.arg_names[0] == "inp"
     x = inp.resolve_neg()
+    if compressed:
+        x = dim_compress(x, dim)
     dx = torch.zeros_like(x)
     with torch_device_fn.device(x.device):
         if hasattr(ctx, "merge"):
@@ -60,6 +78,8 @@ def selection_vjp(ctx, inp, values, indices, seed, dim):
             *sizes,
             **{**options, "REUSE_INDEX": True},
         )
+    if compressed:
+        return dx.movedim(-1, dim).contiguous()
     return dx
 
 

@@ -124,6 +124,7 @@ def max_kernel(
     N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     # set offset
     pid_m = ext.program_id(0)
@@ -150,8 +151,19 @@ def max_kernel(
     out_value_ptrs = out_value + offset_index
     out_index_ptrs = out_index + offset_index
 
-    tl.store(out_value_ptrs, result_value, mask=mask1)
-    tl.store(out_index_ptrs, result_index, mask=mask1)
+    if REUSE_INDEX:
+        result_index = tl.load(out_index_ptrs, mask1, other=0)
+    else:
+        tl.store(out_index_ptrs, result_index, mask=mask1)
+    if dtype.is_floating():
+        selected = tl.load(inp + m_offset * N + result_index, mask1, other=0.0)
+        # The original generic loop can leave its neutral initial value
+        # for an unordered row. Preserve that behavior on the full route.
+        if not REUSE_INDEX:
+            selected = tl.where(selected != selected, result_value, selected)
+        tl.store(out_value_ptrs, selected, mask=mask1)
+    else:
+        tl.store(out_value_ptrs, result_value, mask=mask1)
 
 
 def max(inp):
@@ -426,7 +438,9 @@ def max_dim(inp, dim=None, keepdim=False, *, _ctx=None):
 
     grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
     with torch_device_fn.device(inp.device):
-        max_kernel[grid](inp, out_value, out_index, M, N)
+        _, meta = max_kernel[grid](inp, out_value, out_index, M, N)
+        if _ctx is not None:
+            _ctx.selection = (max_kernel.jit_function, grid(meta), (M, N), meta)
     Max_out = namedtuple("max", ["values", "indices"])
     out = Max_out(values=out_value, indices=out_index)
     return out
@@ -495,92 +509,10 @@ class MaxDimFunction(torch.autograd.Function):
         )
 
 
-# Tiling used by the gradient of ``torch.max(input, dim)``: one program owns a
-# ``_TILE_COLUMNS_MAX``-wide column tile of the contiguously written output slab
-# and up to ``_TILE_LANES // _TILE_COLUMNS_MAX`` rows of the reduced axis. The
-# split of the reduced axis is capped so the grid stays near
-# ``_BACKWARD_TARGET_PROGRAMS`` programs, which is enough to fill the device
-# without turning large cases into one-program-per-element launches.
-_TILE_COLUMNS_MAX = 1024
-_TILE_LANES = 1024
-_BACKWARD_TARGET_PROGRAMS = 528
-
 # The two-launch full-reduction path reduces all per-block counts inside one
 # tile in the second kernel; beyond this many blocks it switches to the atomic
 # count counter so the per-program partial load never becomes quadratic.
 _MAX_PARTIALS = 4096
-
-
-@libentry()
-@triton.jit
-def max_backward_lastdim_kernel(
-    grad_ptr,
-    index_ptr,
-    out_ptr,
-    rows,
-    N,
-    BLOCK: tl.constexpr,
-):
-    """Write the whole gradient slab for a reduction over the innermost dim.
-
-    Program ``(o, pid)`` owns the ``BLOCK``-long slice ``[pid*BLOCK, pid*BLOCK +
-    BLOCK)`` of row ``o`` and writes ``grad[o]`` at ``indices[o]`` and zero
-    elsewhere, so the output is produced in a single pass: no zero-fill launch
-    followed by a scatter. A grid-strided loop over ``rows`` keeps ``grid[0]``
-    within 65535 for backends such as Ascend NPU.
-    """
-    offsets = ext.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = offsets < N
-    num_p = ext.num_programs(0)
-    for row in range(ext.program_id(0), rows, num_p):
-        grad = tl.load(grad_ptr + row)
-        index = tl.load(index_ptr + row)
-        value = tl.where(offsets.to(tl.int64) == index, grad, tl.zeros_like(grad))
-        tl.store(out_ptr + row.to(tl.int64) * N + offsets, value, mask=mask)
-
-
-@libentry()
-@triton.jit
-def max_backward_tile_kernel(
-    grad_ptr,
-    index_ptr,
-    out_ptr,
-    reduction,
-    inner,
-    chunk,
-    BJ: tl.constexpr,
-    BR: tl.constexpr,
-):
-    """Write the whole gradient slab when the reduced dim is interior.
-
-    One program owns ``BJ`` columns of the ``outer`` plane and the ``chunk``-long
-    slice of the reduced axis starting at ``pid_r * chunk``. The int64 argmax
-    index and the upstream gradient are loaded once and reused across the loop,
-    so index traffic stays at ``outer * inner`` elements instead of being re-read
-    for every reduction step. The plane index is the first grid axis so it is not
-    limited to the 65535 entries of a CUDA y dimension.
-    """
-    outer = ext.program_id(0)
-    pid_j = ext.program_id(1)
-    pid_r = ext.program_id(2)
-    column = pid_j * BJ + tl.arange(0, BJ)
-    column_mask = column < inner
-    flat = outer.to(tl.int64) * inner + column
-    index = tl.load(index_ptr + flat, mask=column_mask, other=-1)
-    grad = tl.load(grad_ptr + flat, mask=column_mask, other=0.0)
-    zero = tl.zeros_like(grad)
-    base = out_ptr + outer.to(tl.int64) * (reduction * inner) + column
-    start = pid_r.to(tl.int64) * chunk
-    for offset_r in range(start, start + chunk, BR):
-        rows = offset_r.to(tl.int64) + tl.arange(0, BR)
-        row_mask = rows < reduction
-        hit = (rows.to(tl.int64)[:, None] == index[None, :]) & row_mask[:, None]
-        value = tl.where(hit, grad[None, :], zero[None, :])
-        tl.store(
-            base + rows[:, None] * inner,
-            value,
-            mask=row_mask[:, None] & column_mask[None, :],
-        )
 
 
 @libentry()
@@ -753,82 +685,15 @@ def _device_context(device):
     return nullcontext() if lookup() == index else torch_device_fn.device(device)
 
 
-def _bit_length(value):
-    """``int.bit_length`` for a non-negative value, without the builtin name."""
-    return value.bit_length() if value > 0 else 0
-
-
-def _backward_geometry(inp, dim):
-    """Return ``(outer, reduction, inner)`` of ``dim`` in ``inp``'s layout."""
-    ndim = inp.ndim
-    dim = dim + ndim if dim < 0 else dim
-    assert 0 <= dim < ndim, f"Invalid dim {dim} for a {ndim}-D tensor"
-    shape = inp.shape
-    outer = math.prod(shape[:dim])
-    reduction = shape[dim]
-    inner = math.prod(shape[dim + 1 :])
-    return outer, reduction, inner
-
-
 def max_backward(grad_output, self, result, indices=None, dim=None, *, _ctx=None):
-    """Gradient of torch.max, with saved indices for the dim overload.
-
-    ``grad_output`` holds the upstream gradient of the values output (already
-    squeezed when the forward used ``keepdim=True``) and ``indices`` holds the
-    int64 argmax positions saved by the forward pass. The whole gradient slab is
-    written by one kernel, which is exactly ATen's
-    ``zeros_like(self).scatter_(dim, indices, grad_output)``: ties follow the
-    single index the forward selected, negative ``dim`` is normalized, and
-    ``result`` belongs to the ATen signature but the backward math never needs
-    it. Non-contiguous ``self`` is fine because only its geometry is used and the
-    result is freshly allocated in the standard layout.
-    """
+    """Reverse the selected max primal, using the supplied positions for dim."""
     if dim is None:
         return evenly_distribute_backward(grad_output, self, result, _maximum=True)
     if indices is None:
         raise ValueError("max_backward requires indices when dim is specified")
-    if hasattr(_ctx, "selection"):
-        return selection_vjp(_ctx, self, result, indices, grad_output, dim)
-    logger.debug("GEMS MAX_BACKWARD")
-    outer, reduction, inner = _backward_geometry(self, dim)
-    dim = dim + self.ndim if dim < 0 else dim
-    grad = grad_output.contiguous()
-    index = indices.contiguous()
-    out = torch.empty(self.shape, dtype=self.dtype, device=self.device)
-    if out.numel() == 0:
-        return out
-    with _device_context(self.device):
-        if inner == 1:
-            rows = outer * inner
-            block = triton.next_power_of_2(reduction)
-            if block > 1024:
-                block = 1024
-            grid = (min(rows, 65535), triton.cdiv(reduction, block))
-            max_backward_lastdim_kernel[grid](grad, index, out, rows, reduction, block)
-        else:
-            columns = 1 << _bit_length(inner - 1)
-            if columns > _TILE_COLUMNS_MAX:
-                columns = _TILE_COLUMNS_MAX
-            lanes = _TILE_LANES // columns
-            lanes = lanes if lanes > 1 else 1
-            tiles = triton.cdiv(inner, columns)
-            budget = _BACKWARD_TARGET_PROGRAMS // (tiles * outer)
-            budget = budget if budget > 1 else 1
-            splits = triton.cdiv(reduction, lanes)
-            splits = splits if splits < budget else budget
-            chunk = triton.cdiv(reduction, splits)
-            splits = triton.cdiv(reduction, chunk)
-            max_backward_tile_kernel[(outer, tiles, splits)](
-                grad,
-                index,
-                out,
-                reduction,
-                inner,
-                chunk,
-                columns,
-                lanes,
-            )
-    return out
+    if dim < -self.ndim or dim >= self.ndim:
+        raise AssertionError(f"Invalid dim {dim} for a {self.ndim}-D tensor")
+    return selection_vjp(_ctx, self, result, indices, grad_output, dim, max_kernel)
 
 
 def evenly_distribute_backward(grad_output, self, result, *, _maximum=False):
