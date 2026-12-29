@@ -244,3 +244,37 @@ def test_as_strided_scatter_backward_single_kernel():
     ]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.parametrize("size,stride,offset", [((3, 81), (81, 1), 0)])
+@pytest.mark.parametrize("active", [(0,), (1,), (0, 1)])
+def test_vtc_as_strided_scatter(size, stride, offset, active):
+    from flag_gems.ops.as_strided_scatter import as_strided_scatter_vtc
+
+    torch.manual_seed(548)
+    x = torch.randn(3, 81, device=flag_gems.device)
+    src = torch.randn(size, device=x.device)
+    args = (x, src)
+    before = [a.clone() for a in args]
+    r, s = [a.cpu().double().requires_grad_() for a in args]
+    # ATen as_strided_scatter backward in this build reverses the mask
+    # for the base input. Use the differentiable defining operation.
+    z = r.clone()
+    z.as_strided(size, stride, offset).copy_(s)
+    points = [args[i].requires_grad_() for i in active]
+    y = as_strided_scatter_vtc(x, src, size, stride, offset)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=0, atol=0)
+    seed = torch.randn_like(y)
+    orig = seed.clone()
+    want = torch.autograd.grad(z, [(r, s)[i] for i in active], seed.cpu().double())
+    for g in (seed, torch.zeros_like(seed), seed):
+        got = torch.autograd.grad(y, points, g, retain_graph=True)
+        for a, b in zip(got, want):
+            torch.testing.assert_close(
+                a.cpu(),
+                b.float() if g is seed else torch.zeros_like(b, dtype=a.dtype),
+                rtol=0,
+                atol=0,
+            )
+    assert torch.equal(seed, orig)
+    assert all(torch.equal(a, b) for a, b in zip(args, before))

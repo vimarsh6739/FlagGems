@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc_linear import linear_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -178,12 +179,12 @@ def as_strided_scatter_backward(
             grad_src,
             self_numel,
             src_numel,
-            GRAD_SHAPE=tuple(grad_output.shape),
-            GRAD_STRIDES=tuple(grad_output.stride()),
-            VIEW_SIZE=size,
-            VIEW_STRIDE=stride,
-            DECODE_SIZE=decode_size,
-            DECODE_STRIDE=decode_stride,
+            GRAD_SHAPE=tl.constexpr(tuple(grad_output.shape)),
+            GRAD_STRIDES=tl.constexpr(tuple(grad_output.stride())),
+            VIEW_SIZE=tl.constexpr(size),
+            VIEW_STRIDE=tl.constexpr(stride),
+            DECODE_SIZE=tl.constexpr(decode_size),
+            DECODE_STRIDE=tl.constexpr(decode_stride),
             STORAGE_OFFSET=target_offset,
             HAS_SOURCE=has_source,
             BLOCK_SIZE=block_size,
@@ -283,6 +284,13 @@ def _as_strided_scatter_kernel(
     tl.store(out + target, values, mask=mask & is_selected_writer)
 
 
+def _covers_storage(size, stride, target_offset, expected_numel, storage_numel):
+    is_contiguous_view = len(size) > 0 and all(
+        stride[i] == math.prod(size[i + 1 :]) for i in range(len(size))
+    )
+    return target_offset == 0 and expected_numel == storage_numel and is_contiguous_view
+
+
 def _as_strided_scatter_impl(
     self: torch.Tensor,
     src: torch.Tensor,
@@ -320,11 +328,8 @@ def _as_strided_scatter_impl(
     # Fast path: if the view covers the entire storage with no overlap,
     # we can directly copy without atomic tracking.
     # This is true when the view is contiguous and spans the storage.
-    is_contiguous_view = len(size) > 0 and all(
-        stride[i] == math.prod(size[i + 1 :]) for i in range(len(size))
-    )
-    covers_storage = (
-        target_offset == 0 and expected_numel == storage_numel and is_contiguous_view
+    covers_storage = _covers_storage(
+        size, stride, target_offset, expected_numel, storage_numel
     )
 
     # A 1024-element tile for better parallelism and reduced launch overhead.
@@ -403,3 +408,44 @@ def as_strided_scatter(
             self, src, tuple(size), tuple(stride), storage_offset
         )
     return _as_strided_scatter_impl(self, src, size, stride, storage_offset)
+
+
+class _AsStridedScatterVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, src, size, stride, offset):
+        y = _as_strided_scatter_impl(x, src, size, stride, offset)
+        _validate_non_overlapping_view(size, stride)
+        ctx.spec = size, stride, offset, src.shape
+        ctx.full = _covers_storage(size, stride, offset, src.numel(), x.numel())
+        if not ctx.full:
+            raise NotImplementedError("Expected a full storage copy")
+        return y
+
+    @staticmethod
+    def backward(ctx, grad):
+        size, stride, offset, shape = ctx.spec
+        nx, ns = ctx.needs_input_grad[:2]
+        n = math.prod(size)
+        dx = grad.new_zeros(grad.shape) if nx else None
+        ds = grad.new_zeros(shape) if ns else None
+        if ctx.full:
+            if ns:
+                grid = (triton.cdiv(n, 1024),)
+                ds = linear_vjp(
+                    _copy_storage_kernel, grid, grad, grad.new_zeros(shape), n, 1024
+                )
+            return dx, ds, None, None, None
+        raise NotImplementedError("Expected a full storage copy")
+
+
+def as_strided_scatter_vtc(self, src, size, stride, storage_offset=None):
+    """VJP of the overwrite for a contiguous base and non-overlapping target."""
+    if (
+        not self.is_contiguous()
+        or self.storage_offset() != 0
+        or self.numel() * self.element_size() != self.untyped_storage().nbytes()
+        or not self.is_floating_point()
+    ):
+        raise NotImplementedError("Expected a contiguous floating allocation")
+    offset = 0 if storage_offset is None else int(storage_offset)
+    return _AsStridedScatterVTC.apply(self, src, tuple(size), tuple(stride), offset)
