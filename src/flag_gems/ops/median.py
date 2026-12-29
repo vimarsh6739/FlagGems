@@ -669,67 +669,72 @@ def median_f16_key_select_kernel(
     indices,
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
+    GLOBAL: tl.constexpr = False,
+    saved=None,
 ):
     row = tl.program_id(0)
-    cols = tl.arange(0, BLOCK)
-    valid = cols < WIDTH
     base = row_data + row * WIDTH
-    data = tl.load(base + cols, mask=valid, other=0.0)
+    if saved is not None:
+        value = tl.load(saved + row)
+    elif REUSE_INDEX:
+        first_match = tl.load(indices + row)
+        value = tl.load(base + first_match)
+    else:
+        cols = tl.arange(0, BLOCK)
+        valid = cols < WIDTH
+        data = tl.load(base + cols, mask=valid, other=0.0)
 
-    nan_mask = valid & (data != data)
-    nan_i32 = nan_mask.to(tl.int32)
-    has_nan = tl.max(nan_i32, axis=0) != 0
-    first_nan = tl.argmax(nan_i32, axis=0)
-    nan_value = tl.load(base + first_nan, mask=has_nan, other=0.0)
+        nan_mask = valid & (data != data)
+        nan_i32 = nan_mask.to(tl.int32)
+        has_nan = tl.max(nan_i32, axis=0) != 0
+        first_nan = tl.argmax(nan_i32, axis=0)
 
-    finite = valid & ~nan_mask
-    neg_inf_mask = finite & (data == -float("inf"))
-    pos_inf_mask = finite & (data == float("inf"))
-    real_finite = finite & ~(neg_inf_mask | pos_inf_mask)
-    neg_inf_count = tl.sum(neg_inf_mask.to(tl.int32), axis=0)
-    real_finite_count = tl.sum(real_finite.to(tl.int32), axis=0)
+        finite = valid & ~nan_mask
+        neg_inf_mask = finite & (data == -float("inf"))
+        pos_inf_mask = finite & (data == float("inf"))
+        real_finite = finite & ~(neg_inf_mask | pos_inf_mask)
+        neg_inf_count = tl.sum(neg_inf_mask.to(tl.int32), axis=0)
+        real_finite_count = tl.sum(real_finite.to(tl.int32), axis=0)
 
-    rank = (WIDTH - 1) // 2
-    search_rank = rank - neg_inf_count
-    take_neg_inf = rank < neg_inf_count
-    take_pos_inf = search_rank >= real_finite_count
+        rank = (WIDTH - 1) // 2
+        search_rank = rank - neg_inf_count
+        take_neg_inf = rank < neg_inf_count
+        take_pos_inf = search_rank >= real_finite_count
 
-    keys = _f16_order_key(data).to(tl.uint32)
-    key_min_fill = tl.full((), 0xFFFF, dtype=tl.uint32)
-    key_max_fill = tl.full((), 0, dtype=tl.uint32)
-    row_min = tl.min(tl.where(real_finite, keys, key_min_fill), axis=0)
-    row_max = tl.max(tl.where(real_finite, keys, key_max_fill), axis=0)
-    has_real_finite = real_finite_count != 0
-    row_min = tl.where(has_real_finite, row_min, 0)
-    row_max = tl.where(has_real_finite, row_max, 0)
+        keys = _f16_order_key(data).to(tl.uint32)
+        key_min_fill = tl.full((), 0xFFFF, dtype=tl.uint32)
+        key_max_fill = tl.full((), 0, dtype=tl.uint32)
+        row_min = tl.min(tl.where(real_finite, keys, key_min_fill), axis=0)
+        row_max = tl.max(tl.where(real_finite, keys, key_max_fill), axis=0)
+        has_real_finite = real_finite_count != 0
+        row_min = tl.where(has_real_finite, row_min, 0)
+        row_max = tl.where(has_real_finite, row_max, 0)
 
-    lo = row_min
-    hi = row_max
-    for _ in tl.static_range(0, 16):
-        mid = lo + ((hi - lo) >> 1)
-        le_count = tl.sum((real_finite & (keys <= mid)).to(tl.int32), axis=0)
-        take_left = le_count > search_rank
-        hi = tl.where(take_left, mid, hi)
-        lo = tl.where(take_left, lo, mid + 1)
+        lo = row_min
+        hi = row_max
+        for _ in tl.static_range(0, 16):
+            mid = lo + ((hi - lo) >> 1)
+            le_count = tl.sum((real_finite & (keys <= mid)).to(tl.int32), axis=0)
+            take_left = le_count > search_rank
+            hi = tl.where(take_left, mid, hi)
+            lo = tl.where(take_left, lo, mid + 1)
 
-    selected_key = lo
-    key_match = real_finite & (keys == selected_key)
-    selected_key_first = tl.argmax(key_match.to(tl.int32), axis=0)
-    selected_value = tl.load(base + selected_key_first)
+        selected_key = lo
+        key_match = real_finite & (keys == selected_key)
+        selected_key_first = tl.argmax(key_match.to(tl.int32), axis=0)
 
-    first_neg_inf = tl.argmax(neg_inf_mask.to(tl.int32), axis=0)
-    neg_inf_value = tl.load(base + first_neg_inf, mask=take_neg_inf, other=0.0)
-    first_pos_inf = tl.argmax(pos_inf_mask.to(tl.int32), axis=0)
-    pos_inf_value = tl.load(base + first_pos_inf, mask=take_pos_inf, other=0.0)
-    selected_value = tl.where(take_neg_inf, neg_inf_value, selected_value)
-    selected_value = tl.where(take_pos_inf, pos_inf_value, selected_value)
-    selected_key_first = tl.where(take_neg_inf, first_neg_inf, selected_key_first)
-    selected_key_first = tl.where(take_pos_inf, first_pos_inf, selected_key_first)
+        first_neg_inf = tl.argmax(neg_inf_mask.to(tl.int32), axis=0)
+        first_pos_inf = tl.argmax(pos_inf_mask.to(tl.int32), axis=0)
+        selected_key_first = tl.where(take_neg_inf, first_neg_inf, selected_key_first)
+        selected_key_first = tl.where(take_pos_inf, first_pos_inf, selected_key_first)
 
-    selected_value = tl.where(has_nan, nan_value, selected_value)
-    first_match = tl.where(has_nan, first_nan, selected_key_first)
-    tl.store(values + row, selected_value)
-    tl.store(indices + row, first_match.to(tl.int64))
+        first_match = tl.where(has_nan, first_nan, selected_key_first)
+        tl.store(indices + row, first_match.to(tl.int64))
+        value = tl.load(base + first_match)
+    if GLOBAL:
+        value = _median_representative(base, value, WIDTH, BLOCK)
+    tl.store(values + row, value)
 
 
 @libentry()
@@ -1332,6 +1337,7 @@ def _median_f16_key_select(row_data, output_shape):
             indices.reshape(rows),
             WIDTH=width,
             BLOCK=block,
+            GLOBAL=not output_shape,
             num_warps=num_warps,
         )
     return values, indices
@@ -1587,6 +1593,8 @@ def _median_entry(x, dim):
         return median_fp32_strided_key_select_kernel
     if _use_fp32_key_select(x.dtype, width):
         return median_fp32_key_select_kernel
+    if _use_f16_key_select(x.dtype, width):
+        return median_f16_key_select_kernel
     if _use_lastdim_sort(x.dtype, width) and width > _DIRECT_REDUCTION_LIMIT:
         return median_lastdim_sort_kernel
     return median_small_dim_kernel
@@ -1655,6 +1663,8 @@ def _global_median_entry(x):
     n = x.numel()
     if _use_fp32_key_select(x.dtype, n):
         return median_fp32_key_select_kernel
+    if _use_f16_key_select(x.dtype, n):
+        return median_f16_key_select_kernel
 
     raise NotImplementedError("Expected a single-program floating median")
 
