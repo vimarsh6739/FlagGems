@@ -21,6 +21,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.utils import libentry
 from flag_gems.utils.device_info import is_amd_radeon
+from flag_gems.utils.vtc_transpose import transpose_apply
 
 logger = logging.getLogger(__name__)
 
@@ -248,6 +249,14 @@ def conv_transpose1d(
     Returns:
         Output tensor of shape (N, out_channels, L_out)
     """
+    return transpose_apply(
+        _forward, input, weight, bias, stride, padding, output_padding, groups, dilation
+    )
+
+
+def _forward(
+    input, weight, bias, stride, padding, output_padding, groups, dilation, *, ctx=None
+):
     logger.debug("GEMS CONV_TRANSPOSE1D")
 
     assert input.ndim == 3, f"Input must be 3D, received shape {input.shape}"
@@ -324,7 +333,7 @@ def conv_transpose1d(
             out_channels, device=input.device, dtype=output_dtype
         )
     else:
-        bias_pointer = bias
+        bias_pointer = bias.contiguous()
 
     # Ensure contiguous tensors
     input_contig = input.contiguous()
@@ -332,7 +341,7 @@ def conv_transpose1d(
 
     in_channels_per_group = in_channels // groups
 
-    conv_transpose1d_forward_kernel[grid](
+    _, selected = conv_transpose1d_forward_kernel[grid](
         input_contig,
         weight_contig,
         output,
@@ -352,4 +361,13 @@ def conv_transpose1d(
         groups=groups,
     )
 
+    if ctx is not None:
+        ctx.params = (
+            conv_transpose1d_forward_kernel,
+            selected,
+            (stride_width,),
+            (padding_width,),
+            (dilation_width,),
+            groups,
+        )
     return output
