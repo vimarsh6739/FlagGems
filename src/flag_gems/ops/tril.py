@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -661,6 +662,16 @@ def _launch_exact_diag0_tile(
     return out
 
 
+def _inplace_entry(kernel, grid, point, seed, *dims, **opts):
+    if seed is None:
+        kernel[grid](point, *dims, **opts)
+    else:
+        # Overwriting a strict subset of a seeded buffer. The untouched
+        # entries of the shadow carry the identity through the update.
+        reverse = vtc.autodiff(kernel, fast_math=True)
+        reverse[grid](vtc.Duplicated(point, seed), *dims, **opts)
+
+
 def _launch_tril_inplace_contiguous(
     input: torch.Tensor,
     diagonal: int,
@@ -668,6 +679,8 @@ def _launch_tril_inplace_contiguous(
     block_n: int = 64,
     num_warps: int = 4,
     num_stages: int = 2,
+    *,
+    seed=None,
 ):
     M, N = input.shape[-2:]
     if input.numel() == 0:
@@ -680,8 +693,11 @@ def _launch_tril_inplace_contiguous(
     batch = input.numel() // (M * N)
     grid = (triton.cdiv(active_rows, block_m), triton.cdiv(N, block_n), batch)
     with torch_device_fn.device(input.device):
-        _tril_inplace_zero_tile_kernel[grid](
+        _inplace_entry(
+            _tril_inplace_zero_tile_kernel,
+            grid,
             input,
+            seed,
             int(diagonal),
             M,
             N,
@@ -1132,3 +1148,30 @@ def tril_transposed_out_vjp(seed, diagonal=0):
     return _launch_tril_strided_out(
         seed.new_zeros(seed.shape), dy, diagonal, reverse=True
     )
+
+
+def inplace_vjp(grad, point, diagonal=0, *, layout="tile"):
+    """Reverse a partial zeroing launch without mutating the input or seed."""
+    if (
+        grad.shape != point.shape
+        or grad.device != point.device
+        or grad.dtype != point.dtype
+    ):
+        raise ValueError("Expected a cotangent matching the input")
+    if (
+        not point.is_floating_point()
+        or point.ndim < 2
+        or not torch.ops.aten.is_non_overlapping_and_dense(point)
+    ):
+        raise ValueError("Expected a non-overlapping dense floating matrix or batch")
+    if layout not in ("tile",):
+        raise ValueError("Unsupported in-place tril specialization")
+    # The primal only stores constants. Reconstruct its exact address
+    # map on private storage without reading or saving any primal values.
+    scratch = torch.empty_like(point)
+    seed = torch.empty_like(scratch).copy_(grad)
+    if layout == "tile":
+        if not point.is_contiguous():
+            raise ValueError("Expected a contiguous point")
+        _launch_tril_inplace_contiguous(scratch, int(diagonal), seed=seed)
+    return seed
