@@ -42,3 +42,24 @@ def test_soft_margin_loss_backward(shape, dtype, reduction):
     )
     res_out = flag_gems.soft_margin_loss_backward(grad_output, inp, target, reduction)
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.soft_margin_loss_backward
+@pytest.mark.parametrize("mode", ["none"])
+def test_soft_margin_loss_vjp(mode):
+    x = torch.randn(13, 79, device=flag_gems.device)
+    target = torch.randn_like(x)
+    x[0].zero_()
+    target[0, 0] = 0
+    reduction = ("none", "mean", "sum").index(mode)
+    xr = x.cpu().double().requires_grad_()
+    oracle = torch.nn.functional.soft_margin_loss(
+        xr, target.cpu().double(), reduction=mode
+    )
+    dy = torch.randn_like(oracle, dtype=x.dtype, device=x.device)
+    for seed in (dy, torch.zeros_like(dy), dy):
+        gold = torch.autograd.grad(oracle, xr, seed.cpu().double(), retain_graph=True)[
+            0
+        ]
+        got = flag_gems.soft_margin_loss_backward(seed, x, target, reduction)
+        torch.testing.assert_close(got.cpu(), gold.float(), rtol=3e-6, atol=2e-7)

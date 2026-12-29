@@ -26,7 +26,12 @@ logger = logging.getLogger(__name__)
 
 @triton.jit
 def _soft_margin_loss_elementwise_kernel(
-    x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr
+    x_ptr,
+    y_ptr,
+    out_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+    MEAN: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
     block_start = pid * BLOCK_SIZE
@@ -39,8 +44,12 @@ def _soft_margin_loss_elementwise_kernel(
     xf = x.to(tl.float32)
     yf = y.to(tl.float32)
     z = -xf * yf
-    absz = tl.abs(z)
-    vals = tl.maximum(z, 0.0) + tl.log(1.0 + tl.exp(-absz))
+    # Use a consistent branch in both terms at z=0.
+    positive = z > 0.0
+    small = tl.where(positive, -z, z)
+    vals = tl.where(positive, z, 0.0) + tl.log(1.0 + tl.exp(small))
+    if MEAN:
+        vals = vals / n_elements
 
     tl.store(out_ptr + offsets, vals, mask=mask)
 
