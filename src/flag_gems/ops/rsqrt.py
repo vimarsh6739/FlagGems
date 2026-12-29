@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import saved_pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -68,3 +69,8 @@ def rsqrt(A):
 def rsqrt_(A):
     logger.debug("GEMS RSQRT_")
     return rsqrt_func(A, out0=A)
+
+
+def rsqrt_primal_vjp(grad_output, x, result):
+    """Differentiate rsqrt_func given its actual input and saved result."""
+    return saved_pointwise_vjp(rsqrt_func, grad_output, x, result)
