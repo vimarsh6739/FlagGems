@@ -97,13 +97,14 @@ def upsample_nearest3d_kernel(
     src_nc_stride = nc_stride * (ID * IH * IW)
     dst_nc_stride = nc_stride * (OD * OH * OW)
 
-    while nc_iter < NC:
+    # The grid assigns at most 4 planes per program. State the
+    # existing bound explicitly so reverse AD can size the loop scratch.
+    for _ in range(tl.minimum(tl.cdiv(NC - nc_iter, nc_stride), 4)):
         data = tl.load(ptr_i + offset_i, mask=mask)
         tl.store(ptr_o + offset_o, data, mask=mask)
 
         offset_i += src_nc_stride
         offset_o += dst_nc_stride
-        nc_iter += nc_stride
 
 
 def upsample_nearest3d(
