@@ -19,8 +19,10 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
-from flag_gems.runtime import device
+from flag_gems.runtime import device, torch_device_fn
+from flag_gems.utils.vtc_conv import conv_operand, conv_results
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +163,7 @@ def _conv_tbc_boundary(
     BLOCK_K: tl.constexpr,
     MASK_K: tl.constexpr,
     MASK_N: tl.constexpr,
+    TRIPS: tl.constexpr = None,
 ):
     """Blocks that touch the padding or the tails of M / N."""
     pid = tl.program_id(0)
@@ -180,7 +183,8 @@ def _conv_tbc_boundary(
     n_mask = offs_n < N
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for kk in range(0, K * n_k):
+    count = K * n_k if TRIPS is None else TRIPS
+    for kk in range(0, count):
         k = kk // n_k
         ki = kk - k * n_k
         in_row = offs_m + (k - PAD) * B
@@ -223,6 +227,91 @@ def _conv_tbc_boundary(
     )
 
 
+def _interior(pad, B, K, M, ROWS, block_m):
+    # Interior blocks: row0 >= pad*B (first tap in range) and
+    # row0 + block_m - 1 + (K-1-pad)*B < ROWS (last tap in range) and
+    # row0 + block_m <= M (full row block).
+    lo = triton.cdiv(pad * B, block_m) if pad > 0 else 0
+    lim = min(M, ROWS - (K - 1 - pad) * B)
+    hi = lim // block_m
+    if hi < lo:
+        hi = lo
+
+    return lo, hi
+
+
+def conv_tbc_vjp(grad_output, input, weight, bias, pad, *, needs=(True, True, True)):
+    """Differentiate the active operands of time-major convolution."""
+    T, B, Cin = input.shape
+    K, ci, Cout = weight.shape
+    Tout = T + 2 * pad - K + 1
+    if grad_output.shape != (Tout, B, Cout) or Cin != ci or len(needs) != 3:
+        raise ValueError("Inconsistent conv_tbc inputs")
+    if not any(needs):
+        return (None,) * 3
+    if not grad_output.numel():
+        return tuple(
+            torch.zeros_like(x) if use else None
+            for x, use in zip((input, weight, bias), needs)
+        )
+    dtype = input.dtype
+    x, w, b, g = (conv_operand(x, dtype) for x in (input, weight, bias, grad_output))
+    seen = set()
+    operands = []
+    for a in (x, w, b, g):
+        ptr = a.untyped_storage().data_ptr()
+        operands.append(a.clone() if ptr in seen else a)
+        seen.add(ptr)
+    g = operands.pop()
+    grads = tuple(
+        torch.zeros_like(x) if use else None for x, use in zip(operands, needs)
+    )
+    bound = tuple(
+        vtc.Duplicated(x, dx) if dx is not None else vtc.Const(x)
+        for x, dx in zip(operands, grads)
+    )
+    active = tuple(name for name, use in zip(("x_ptr", "w_ptr", "b_ptr"), needs) if use)
+    M = Tout * B
+    rows = T * B
+    bm = 128 if M <= 128 else 64
+    bn = min(32, max(16, triton.next_power_of_2(Cout)))
+    bk = min(32, max(16, triton.next_power_of_2(max(Cin, 1))))
+    nm, nn = triton.cdiv(M, bm), triton.cdiv(Cout, bn)
+    # Specialize the loop extent only for reverse scratch allocation.
+    meta = dict(
+        BLOCK_M=bm,
+        BLOCK_N=bn,
+        BLOCK_K=bk,
+        MASK_K=Cin % bk != 0,
+        MASK_N=Cout % bn != 0,
+        TRIPS=K * triton.cdiv(Cin, bk),
+        num_warps=8 if bm == 128 else 4,
+        num_stages=1,
+    )
+    # The masked kernel is valid on every output block.
+    lo, hi = 0, 0
+    n_boundary = lo + nm - hi
+    with torch_device_fn.device(input.device):
+        if n_boundary > 0:
+            vtc.autodiff(_conv_tbc_boundary, fast_math=True, zeroed_grad_args=active)[
+                (n_boundary, nn)
+            ](
+                *bound,
+                vtc.DuplicatedNoNeed.from_seed(g),
+                M,
+                Cout,
+                Cin,
+                K,
+                rows,
+                B,
+                pad,
+                lo,
+                hi,
+                **meta,
+            )
+    return conv_results(grads, dtype)
+
+
 def _conv_tbc(input, weight, bias, pad, out):
     if not input.is_contiguous():
         input = input.contiguous()
@@ -259,15 +348,7 @@ def _conv_tbc(input, weight, bias, pad, out):
     nb_m = triton.cdiv(M, block_m)
     nb_n = triton.cdiv(Cout, block_n)
 
-    # Interior blocks: row0 >= pad*B (first tap in range) and
-    # row0 + block_m - 1 + (K-1-pad)*B < ROWS (last tap in range) and
-    # row0 + block_m <= M (full row block).
-    lo = triton.cdiv(pad * B, block_m) if pad > 0 else 0
-    lim = min(M, ROWS - (K - 1 - pad) * B)
-    hi = lim // block_m
-    if hi < lo:
-        hi = lo
-
+    lo, hi = _interior(pad, B, K, M, ROWS, block_m)
     if hi > lo:
         _conv_tbc_interior[(hi - lo, nb_n)](
             input,

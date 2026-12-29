@@ -47,3 +47,46 @@ def test_conv_tbc_backward(shape, dtype):
     utils.gems_assert_close(res_gi, ref_gi, dtype, reduce_dim=kw * out_c)
     utils.gems_assert_close(res_gw, ref_gw, dtype, reduce_dim=olen * batch)
     utils.gems_assert_close(res_gb, ref_gb, dtype, reduce_dim=olen * batch)
+
+
+@pytest.mark.conv_tbc_backward
+@pytest.mark.parametrize(
+    "shape,needs",
+    [
+        ((17, 3, 7, 9, 3, 1), (True, True, True)),
+        ((13, 3, 13, 7, 5, 2), (False, True, False)),
+    ],
+)
+def test_vtc_conv_tbc(shape, needs):
+    from flag_gems.ops.conv_tbc import conv_tbc_vjp
+
+    torch.manual_seed(234)
+    t, b, ci, co, k, pad = shape
+
+    def rand(*s):
+        return torch.randn(*s, device=flag_gems.device) * 0.25
+
+    args = [rand(t, b, ci), rand(k, ci, co), rand(co)]
+    seed = rand(b, t + 2 * pad - k + 1, co).transpose(0, 1)
+    before = [x.clone() for x in (*args, seed)]
+    points = [x.cpu().double().requires_grad_() for x in args]
+    reference = torch.conv_tbc(*points, pad)
+    expected = torch.autograd.grad(reference, points, seed.cpu().double().contiguous())
+
+    def check(x, ref):
+        diff = (x.cpu().double() - ref.detach()).abs()
+        assert diff.norm() <= 3e-6 * ref.norm()
+        assert diff.max() <= 1e-5 * ref.abs().max()
+
+    check(flag_gems.conv_tbc(*args, pad), reference)
+    for dy in (seed, torch.zeros_like(seed), seed):
+        actual = conv_tbc_vjp(dy, *args, pad, needs=needs)
+        for use, x, y in zip(needs, actual, expected):
+            if not use:
+                assert x is None
+            elif dy is seed:
+                check(x, y)
+            else:
+                assert torch.count_nonzero(x) == 0
+    for x, y in zip((*args, seed), before):
+        assert torch.equal(x, y)
