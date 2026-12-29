@@ -472,3 +472,22 @@ def test_negative_bit_incoming_gradient(shape):
         flag_gems.only_enable(lib=lib, include=["nan_to_num"])
         actual = evaluate(x)
     utils.gems_assert_close(actual, utils.to_reference(expected), x.dtype)
+
+
+@pytest.mark.nan_to_num_backward
+def test_nan_to_num_vtc_sanitized_values():
+    from flag_gems.ops.nan_to_num import nan_to_num_primal_vjp
+
+    data = [-float("inf"), float("nan"), -1.0, 0.0, float("inf"), 42.0]
+    x = torch.tensor(data, device=flag_gems.device, requires_grad=True)
+    ref = x.detach().cpu().double().requires_grad_()
+    out = flag_gems.nan_to_num(x, nan=-0.5, posinf=2.0, neginf=-2.0)
+    gold = torch.nan_to_num(ref, nan=-0.5, posinf=2.0, neginf=-2.0)
+    torch.testing.assert_close(out.cpu(), gold.float())
+    dy = torch.randn_like(x)
+    for g in (dy, torch.zeros_like(dy), dy):
+        dx = nan_to_num_primal_vjp(g, x.detach(), -0.5, 2.0, -2.0)
+        (expected,) = torch.autograd.grad(
+            gold, ref, g.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(dx.cpu(), expected.float())

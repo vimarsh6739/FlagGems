@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.vtc import pointwise_vjp
 
 _isnan = tl_extra_shim.isnan
 logger = logging.getLogger(__name__)
@@ -99,6 +100,17 @@ def _nan_to_num_dense_backward(X, G, OUT, N: tl.constexpr, B: tl.constexpr):
 
 
 _BACKWARD_CODE = {}
+
+
+def nan_to_num_primal_vjp(grad_out, x, nan, posinf, neginf):
+    """Pull back the pointwise selection with a finite cotangent.
+
+    The ATen node additionally requires NaN * 0 to propagate a NaN
+    cotangent on replaced lanes. Selection AD masks those lanes.
+    """
+    return pointwise_vjp(
+        nan_to_num_func, grad_out.resolve_neg(), x, nan, posinf, neginf
+    )[0]
 
 
 class NanToNumFunction(torch.autograd.Function):
