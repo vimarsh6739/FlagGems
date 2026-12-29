@@ -402,7 +402,7 @@ def test_remainder_backward_single_kernel():
         for event in prof.key_averages()
         if event.device_time_total > 0
     ]
-    backward = [item for item in launches if "remainder_backward" in item[0].lower()]
+    backward = [item for item in launches if "revdifferem_tt" in item[0].lower()]
     assert len(backward) == 1 and backward[0][1] == 1, launches
 
 
@@ -446,3 +446,40 @@ def test_evas_remainder_wide_integer(monkeypatch, capturing):
     a, b = x.to(flag_gems.device), y.to(flag_gems.device)
     utils.gems_assert_equal(flag_gems.remainder(a, b), torch.remainder(x, y))
     utils.gems_assert_equal(flag_gems.floor_divide(a, b), torch.floor_divide(x, y))
+
+
+@pytest.mark.remainder_backward
+@pytest.mark.parametrize("form", ["tt"])
+def test_vtc_remainder(form):
+    a = torch.tensor(
+        [0.7, -0.7, 0.0, 1.0, -1.0, 2.0, -3.0, 4.0],
+        device=flag_gems.device,
+        requires_grad=True,
+    )
+    b = torch.tensor(
+        [0.1, -0.1, -1.0, -2.0, 0.25, -0.5, 0.75, 1.25],
+        device=a.device,
+        requires_grad=True,
+    )
+    x = 1.75 if form == "st" else a
+    y = -0.75 if form == "ts" else b
+    value = flag_gems.remainder(x, y)
+    active = tuple(v for v in (x, y) if isinstance(v, torch.Tensor))
+    ref = tuple(v.detach().cpu().double().requires_grad_() for v in active)
+    result = torch.remainder(
+        ref[0] if form != "st" else torch.tensor(x, dtype=torch.double),
+        ref[-1] if form != "ts" else y,
+    )
+    torch.testing.assert_close(value.cpu(), result.float(), rtol=3e-6, atol=2e-6)
+    g = torch.linspace(-0.75, 1.5, a.numel(), device=a.device)
+    originals = [v.detach().clone() for v in active]
+    for seed in (g, torch.zeros_like(g), -g, g):
+        before = seed.clone()
+        got = torch.autograd.grad(value, active, seed, retain_graph=True)
+        want = torch.autograd.grad(result, ref, seed.double().cpu(), retain_graph=True)
+        for actual, expected in zip(got, want):
+            torch.testing.assert_close(
+                actual.cpu(), expected.float(), rtol=3e-6, atol=2e-6
+            )
+        assert torch.equal(seed, before)
+        assert all(torch.equal(t, v) for t, v in zip(active, originals))

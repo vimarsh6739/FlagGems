@@ -19,21 +19,45 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.div import _float_floordiv
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.triton_lang_extension import fmod
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
 
 @triton.jit
-def _remainder(x, y):
-    r = x % y
+def _remainder(x, y, PORTABLE: tl.constexpr = False):
+    if PORTABLE:
+        # The % adjoint lowers to an illegal math.copysign. Use
+        # the equivalent floor-reduction form for reverse. The
+        # existing floor divider corrects rounded quotients such
+        # as 0.7 / 0.1. Keep the quotient discrete at poles too.
+        dtype: tl.constexpr = (
+            tl.float64 if x.dtype.is_fp64() or y.dtype.is_fp64() else tl.float32
+        )
+        a = x.to(dtype)
+        b = y.to(dtype)
+        quotient = tl.floor(_float_floordiv(a, b))
+        return a - quotient * b
     if x.dtype.is_floating() | y.dtype.is_floating():
+        # On CUDA, % can use a rounded quotient and put a small
+        # positive remainder on the wrong side of a boundary.
+        opmath: tl.constexpr = (
+            tl.float64 if x.dtype.is_fp64() or y.dtype.is_fp64() else tl.float32
+        )
+        r = fmod(x.to(opmath), y.to(opmath))
+        # libdevice flushes some subnormal dividends. This branch
+        # is exact and also preserves the sign of zero.
+        r = tl.where(tl.abs(x.to(opmath)) < tl.abs(y.to(opmath)), x, r)
         # Recover fmod(x, +/-inf) before applying the divisor-sign correction.
         finite_x_infinite_y = (tl.abs(y) == float("inf")) & (tl.abs(x) != float("inf"))
         r = tl.where(finite_x_infinite_y, x, r)
         # fmod carries the dividend sign when its result is zero.
         r = tl.where(r == 0, x * 0.0, r)
+    else:
+        r = x % y
     c1 = r != 0
     c2 = (x < 0) ^ (y < 0)
     result = tl.where(c1 & c2, r + y, r)
@@ -44,10 +68,24 @@ def _remainder(x, y):
     return result
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+def _ordinary(fn):
+    # Keep the public pointwise out0= entry a binary operation.
+    def forward(a, b, **kwargs):
+        return fn(a, b, False, **kwargs)
+
+    forward.materialize = fn.materialize
+    return forward
+
+
+@_ordinary
+@pointwise_dynamic(
+    is_tensor=[True, True, False],
+    dtypes=[None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "DEFAULT")],
+)
 @triton.jit
-def rem_tt(x, y):
-    return _remainder(x, y)
+def rem_tt(x, y, PORTABLE: tl.constexpr):
+    return _remainder(x, y, PORTABLE)
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
@@ -62,37 +100,18 @@ def rem_st(x, y):
     return _remainder(x, y)
 
 
-@pointwise_dynamic(
-    promotion_methods=[(0, 1, 2, "DEFAULT"), (0, 1, 2, "DEFAULT")],
-    num_outputs=2,
-)
-@triton.jit
-def remainder_backward_kernel(grad_output, self, other):
-    # ATen uses floor division with fmod correction, which differs from
-    # floor(x / y) when a quotient just below an integer rounds up to it.
-    dtype: tl.constexpr = (
-        tl.float64
-        if (self.dtype == tl.float64) | (other.dtype == tl.float64)
-        else tl.float32
-    )
-    x = self.to(dtype)
-    y = other.to(dtype)
-    rem = fmod(x, y)
-    div = (x - rem) / y
-    div = tl.where((rem != 0) & ((rem < 0) != (y < 0)), div - 1, div)
-    quotient = tl.floor(div)
-    quotient = tl.where(div - quotient > 0.5, quotient + 1, quotient)
-    ratio = x / y
-    quotient = tl.where(div == 0, ratio * 0.0, quotient)
-    quotient = tl.where(y == 0, ratio, quotient)
-    quotient = quotient.to((self + other).dtype)
-    return grad_output, -grad_output * quotient
+def _reverse(fn, g, x, y, needs):
+    active = tuple(i for i, wanted in enumerate(needs) if wanted)
+    gradients = pointwise_vjp(fn, g, x, y, True, active=active)
+    result = [None, None]
+    for i, dx in zip(active, gradients):
+        result[i] = dx
+    return tuple(result)
 
 
 def remainder_backward(grad_output, self, other):
-    """Return both tensor remainder gradients from one fused Triton launch."""
-    logger.debug("GEMS REMAINDER_BACKWARD")
-    return remainder_backward_kernel(grad_output, self, other)
+    """Unreduced per-element gradients, as in the fused tensor entry."""
+    return _reverse(rem_tt, grad_output, self, other, (True, True))
 
 
 def _remainder_impl(A, B):
@@ -111,6 +130,7 @@ class RemainderFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, self, other):
         ctx.other_is_tensor = isinstance(other, torch.Tensor)
+        ctx.self_is_tensor = isinstance(self, torch.Tensor)
         if ctx.other_is_tensor:
             ctx.save_for_backward(self, other)
         return _remainder_impl(self, other)
@@ -118,12 +138,8 @@ class RemainderFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         if not ctx.other_is_tensor:
-            return grad_output if ctx.needs_input_grad[0] else None, None
-        self, other = ctx.saved_tensors
-        if not ctx.needs_input_grad[1]:
-            return grad_output if ctx.needs_input_grad[0] else None, None
-        grad_self, grad_other = remainder_backward(grad_output, self, other)
-        return grad_self if ctx.needs_input_grad[0] else None, grad_other
+            return grad_output, None
+        return _reverse(rem_tt, grad_output, *ctx.saved_tensors, ctx.needs_input_grad)
 
 
 def remainder(A, B):
