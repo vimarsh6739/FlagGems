@@ -265,3 +265,24 @@ def test_cartesian_prod_vtc(sizes, all_active):
             torch.testing.assert_close(dx.cpu(), ref.float(), rtol=1e-5, atol=3e-5)
     assert torch.equal(seed, saved)
     assert all(torch.equal(x.cpu().double(), p) for x, p in zip(inputs, points))
+
+
+@pytest.mark.cartesian_prod
+def test_cartesian_prod_vtc_packed_cancellation():
+    # Ten binary choices give 512 cotangents per input entry.
+    torch.manual_seed(42)
+    xs = [
+        torch.randn(2, device=flag_gems.device, requires_grad=True) for _ in range(10)
+    ]
+    ref = [x.detach().cpu().double().requires_grad_() for x in xs]
+    val = flag_gems.cartesian_prod(*xs)
+    expected = torch.cartesian_prod(*ref)
+    torch.testing.assert_close(val.cpu(), expected.float(), rtol=0, atol=0)
+    g = torch.randn(expected.shape, generator=torch.Generator().manual_seed(43))
+    gold = torch.autograd.grad(expected, ref, g.double())
+    seed = g.to(val.device)
+    for _ in range(8):
+        got = torch.autograd.grad(val, xs, seed, retain_graph=True)
+        for grad, truth in zip(got, gold):
+            assert (grad.cpu().double() - truth).norm() <= 3.0e-6 * truth.norm()
+    assert torch.equal(g, seed.cpu())

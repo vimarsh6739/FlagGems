@@ -243,6 +243,11 @@ class _CartesianProd(torch.autograd.Function):
         for s in sizes:
             m *= s
         if n > _MAX_TENSORS:
+            # The packed gather can scatter hundreds of terms to just
+            # two destinations. Keep FP32 cancellation error independent
+            # of the order of block arrivals, then round once on return.
+            if grad_out.dtype == torch.float32 and grad_out.is_cuda:
+                acc_dtype = torch.float64
             # The input packing is transient. Return views of its one
             # shadow only for the operands requested by autograd.
             buf = torch.zeros(sum(sizes), dtype=acc_dtype, device=grad_out.device)
