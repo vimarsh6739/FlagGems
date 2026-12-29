@@ -1357,8 +1357,16 @@ def _launch_mul_vjp(grid, x, y, grad, seed, shape, runtime_meta, dense):
             a, b, c = _real_layout(shape, x, y, seed)
             params["NDIM"] = len(shape)
 
-            fn = mul_generic_nd_kernel
-            params.update(SHAPE=shape, A_STRIDE=a, B_STRIDE=b, OUT_STRIDE=c)
+            if runtime_meta is not None or _needs_runtime_meta_for_constexpr_tuple():
+                fn = mul_generic_nd_runtime_meta_kernel
+                if runtime_meta is None:
+                    runtime_meta = torch.tensor(
+                        shape + a + b + c, device=seed.device, dtype=torch.int64
+                    )
+                sizes = (vtc.Const(runtime_meta), n)
+            else:
+                fn = mul_generic_nd_kernel
+                params.update(SHAPE=shape, A_STRIDE=a, B_STRIDE=b, OUT_STRIDE=c)
 
     kernel = fn.jit_function
     names = tuple(name for name, g in zip(kernel.arg_names, shadows) if g is not None)
