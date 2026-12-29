@@ -28,10 +28,11 @@ logger = logging.getLogger(__name__)
 )
 @triton.jit
 def clip_func(x, mini, maxi):
-    return tl.minimum(
-        maxi,
-        tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL),
-        propagate_nan=tl.PropagateNan.ALL,
+    a = x.to(tl.float32)
+    # Choose the input at equality and propagate unordered values.
+    y = tl.where(a < mini, mini, a)
+    return tl.where(
+        (mini != mini) | (maxi != maxi), float("nan"), tl.where(y > maxi, maxi, y)
     )
 
 
@@ -80,3 +81,15 @@ def clip_(A, mini=None, maxi=None):
         return clip_func_min(A, mini, out0=A)
     else:
         return clip_func(A, mini, maxi, out0=A)
+
+
+def clip_vjp(grad, x, mini, maxi):
+    from flag_gems.utils.vtc import pointwise_vjp
+
+    return pointwise_vjp(
+        clip_func,
+        grad,
+        x,
+        convert_scalar_to_dtype(mini, x.dtype),
+        convert_scalar_to_dtype(maxi, x.dtype),
+    )[0]

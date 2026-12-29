@@ -180,3 +180,16 @@ def test_vtc_square_half(dtype):
     x = sample(23, 53, dtype=dtype)
     y = m.square(x)
     check((x,), y, torch.square, lambda g: m.square_half_vjp(g, x))
+
+
+@pytest.mark.clip
+def test_vtc_clip():
+    m = import_module("flag_gems.ops.clip")
+    x = sample(23, 53)
+    y = m.clip(x, -0.5, 0.5)
+    check(
+        (x,),
+        y,
+        lambda a: torch.clamp(a, -0.5, 0.5),
+        lambda g: m.clip_vjp(g, x, -0.5, 0.5),
+    )
