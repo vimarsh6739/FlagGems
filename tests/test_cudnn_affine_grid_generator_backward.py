@@ -335,3 +335,22 @@ def test_cudnn_affine_grid_generator_backward_out_dispatch(dtype):
 
     assert len(calls) == 1, "the .out overload did not dispatch to FlagGems"
     utils.gems_assert_close(out, expected, dtype)
+
+
+@pytest.mark.parametrize("shape,align", [((3, 2, 11, 17), True), ((2, 3, 9, 25), True)])
+def test_vtc_affine_grid(shape, align):
+    torch.manual_seed(502)
+    arg = torch.randn(shape[0], 3, 2, device=flag_gems.device).mT
+    before = arg.clone()
+    a = arg.cpu().double().requires_grad_()
+    y = flag_gems.cudnn_affine_grid_generator(arg, *shape)
+    z = torch.nn.functional.affine_grid(a, shape, align_corners=align)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=2e-6, atol=2e-6)
+    seed = torch.randn(*y.shape, 2, device=arg.device)[..., 0]
+    old = seed.clone()
+    for g in (seed, torch.zeros_like(seed), seed):
+        got = flag_gems.cudnn_affine_grid_generator_backward(g, *shape)
+        expected = torch.autograd.grad(z, a, g.cpu().double(), retain_graph=True)[0]
+        torch.testing.assert_close(got.cpu(), expected.float(), rtol=5e-6, atol=3e-5)
+    assert torch.equal(arg, before)
+    assert torch.equal(seed, old)
