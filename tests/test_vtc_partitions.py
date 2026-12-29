@@ -114,3 +114,13 @@ def test_vtc_cumprod_rows_long(monkeypatch, narrow_grid):
         monkeypatch.setattr(m, "get_num_sms", lambda index: 1)
     m.reduce_then_scan_row(x, y, *x.shape, x.dtype)
     _check(x, y, lambda a: a.cumprod(1), lambda g: m.long_rows_vjp(g, x, y))
+
+
+@pytest.mark.cumsum
+def test_vtc_cumsum_flat_long():
+    torch.manual_seed(8)
+    m = import_module("flag_gems.ops.cumsum")
+    x = torch.randn((5111,), device=flag_gems.device)
+    y = torch.empty_like(x)
+    m.scan_then_fan_col(x, y, x.numel(), x.dtype)
+    _check(x, y, lambda a: a.cumsum(0), lambda g: m.flat_with_carry_vjp(g, x))

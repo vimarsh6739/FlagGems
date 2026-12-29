@@ -15,6 +15,8 @@
 
 """Compose generated scan kernels in reverse order without retaining partials."""
 
+import math
+
 import torch
 import triton
 import vtc
@@ -134,3 +136,79 @@ def rows_vjp(grad, x, y, reduce, scan, final, sms, tile, *, product):
         )
         block_vjp(reduce, db, p, tile, steps, accumulate=dx, programs=programs)
     return dx.view(x.shape)
+
+
+def carry_vjp(grad, x, scan, update, dim, *, product):
+    """Use the flat or ABC grid for the two levels of scan_then_fan."""
+    if (
+        grad.shape != x.shape
+        or grad.dtype != x.dtype
+        or x.dtype != torch.float32
+        or x.device != grad.device
+    ):
+        raise ValueError("Expected a matching FP32 scan seed")
+    flat = dim is None
+    if flat:
+        a, b, c = 1, x.numel(), 1
+    else:
+        if not -x.ndim <= dim < x.ndim:
+            raise IndexError("Dimension out of range")
+        dim %= x.ndim
+        a, b, c = math.prod(x.shape[:dim]), x.shape[dim], math.prod(x.shape[dim + 1 :])
+    tile = 1024
+    count = triton.cdiv(b, tile)
+    if b <= 4096 or count > 4096:
+        raise ValueError("Expected exactly two scan levels")
+    root_tile = triton.next_power_of_2(count)
+
+    def grid(n):
+        return (a, n, c) if product and not flat else (a * c * n,)
+
+    meta = (b, count, tile) if flat else (b, c, count, tile)
+    root_meta = (count, 1, root_tile) if flat else (count, c, 1, root_tile)
+    point = x.contiguous()
+    dx = torch.zeros_like(point)
+    if not x.numel():
+        return dx
+    local = torch.zeros_like(point)
+    sums = x.new_zeros((a, count, c))
+    prefix = torch.zeros_like(sums)
+    tmp = x.new_empty((a, 1, c)) if product else None
+    dsum = torch.zeros_like(sums)
+    dp = torch.zeros_like(prefix)
+    dl = grad.resolve_neg().clone(memory_format=torch.contiguous_format)
+    with torch_device_fn.device(x.device):
+        if product:
+            scan[grid(count)](point, local, sums, *meta)
+            scan[grid(1)](sums, prefix, tmp, *root_meta)
+        # The carry leaves the first tile untouched. An already
+        # populated shadow is essential for that identity path.
+        patch = vtc.autodiff(
+            update, fast_math=True, zeroed_grad_args=(update.arg_names[1],)
+        )
+        patch[grid(count)](vtc.Duplicated(local, dl), vtc.Duplicated(prefix, dp), *meta)
+        root = vtc.autodiff(
+            scan,
+            fast_math=True,
+            zeroed_grad_args=("inp",),
+            saved_output_args=("out",) if product else (),
+        )
+        result = (
+            vtc.Duplicated(prefix, dp)
+            if product
+            else vtc.DuplicatedNoNeed.from_seed(dp)
+        )
+        root[grid(1)](
+            vtc.Duplicated(sums, dsum),
+            result,
+            vtc.Const(tmp) if product else None,
+            *root_meta,
+        )
+        base = vtc.autodiff(scan, fast_math=True, zeroed_grad_args=("inp",))
+        base[grid(count)](
+            vtc.Duplicated(point, dx),
+            vtc.DuplicatedNoNeed.from_seed(dl),
+            vtc.DuplicatedNoNeed.from_seed(dsum),
+            *meta,
+        )
+    return dx
