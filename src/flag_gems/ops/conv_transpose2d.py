@@ -1974,11 +1974,10 @@ def _conv_transpose2d_residue(
         groups * n_subgrids,
     )
     bias_pointer = bias if bias is not None else input
-    if plan is not None:
-        raise NotImplementedError(
-            "Missing VTC derivative for _conv_transpose2d_residue_kernel"
-        )
-    _conv_transpose2d_residue_kernel[grid](
+    deconv_launch(
+        plan,
+        _conv_transpose2d_residue_kernel,
+        grid,
         input,
         weight,
         bias_pointer,
