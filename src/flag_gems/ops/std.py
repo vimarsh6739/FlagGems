@@ -127,7 +127,7 @@ def _std_fused_dim_kernel(
     stride_x_row,
     stride_x_col,
     M,
-    N,
+    N: tl.constexpr,
     correction,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -598,7 +598,7 @@ def std_primal_vjp(grad, x, std, dim=None, correction=None, keepdim=False):
     if len(dims) == x.ndim:
         raise NotImplementedError("Full reduction uses two stages")
     if len(dims) != 1:
-        raise NotImplementedError("Expected a single axis")
+        return _std_axes_vjp(saved, point, dims, n, c)
     d = dims[0]
     m, k = math.prod(x.shape[:d]), math.prod(x.shape[d + 1 :])
     if k == 1:
@@ -626,3 +626,30 @@ def std_primal_vjp(grad, x, std, dim=None, correction=None, keepdim=False):
         # the unsupported three-input Welford reduction on wide rows.
         reverse[grid](saved, vtc.Duplicated(point, dx), *sizes, **meta, ASCEND=True)
     return dx
+
+
+def _std_axes_vjp(saved, x, dims, n, correction):
+    order = [i for i in range(x.ndim) if i not in dims] + list(dims)
+    point = compress_dims(x, dims)
+    dx = torch.zeros_like(point)
+    m = point.numel() // n
+    reverse = vtc.autodiff(
+        _std_fused_dim_kernel.fn,
+        fast_math=True,
+        strong_zero=True,
+        zeroed_grad_args=("X",),
+        saved_output_args=("Out",),
+    )
+    with torch_device_fn.device(x.device):
+        reverse[(m,)](
+            vtc.Duplicated(point, dx),
+            saved,
+            n,
+            1,
+            m,
+            n,
+            correction,
+            1,
+            min(1024, triton.next_power_of_2(n)),
+        )
+    return dx.permute([order.index(d) for d in range(x.ndim)])
