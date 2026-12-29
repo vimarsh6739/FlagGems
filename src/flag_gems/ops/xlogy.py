@@ -71,10 +71,15 @@ def xlogy_func(x, y, inactive_x, weight, REVERSE: tl.constexpr):
     return _xlogy_compute(x, y, inactive_x, weight, REVERSE)
 
 
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
+@_binary
+@pointwise_dynamic(
+    is_tensor=[True, False, True, True, False],
+    dtypes=[None, None, None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "INT_TO_FLOAT")],
+)
 @triton.jit
-def xlogy_func_tensor_scalar(x, y):
-    return _xlogy_compute(x, y, x, x, False)
+def xlogy_func_tensor_scalar(x, y, inactive_x, weight, REVERSE: tl.constexpr):
+    return _xlogy_compute(x, y, inactive_x, weight, REVERSE)
 
 
 @pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
@@ -117,6 +122,32 @@ def _reverse(fn, grad, x, y, needs):
     return tuple(result)
 
 
+class _Xlogy(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, fn, x, y):
+        ctx.fn = fn
+        ctx.left = None if isinstance(x, torch.Tensor) else x
+        ctx.right = None if isinstance(y, torch.Tensor) else y
+        ctx.save_for_backward(
+            x if ctx.left is None else None, y if ctx.right is None else None
+        )
+        return fn(x, y)
+
+    @staticmethod
+    def backward(ctx, g):
+        x, y = ctx.saved_tensors
+        return (
+            None,
+            *_reverse(
+                ctx.fn,
+                g,
+                x if x is not None else ctx.left,
+                y if y is not None else ctx.right,
+                ctx.needs_input_grad[1:],
+            ),
+        )
+
+
 class XlogyFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, y):
@@ -146,6 +177,8 @@ def xlogy_out(self, other, out):
 
 def xlogy_tensor_scalar(self, other):
     logger.debug("GEMS XLOGY_TENSOR_SCALAR")
+    if torch.is_grad_enabled() and self.requires_grad:
+        return _Xlogy.apply(xlogy_func_tensor_scalar, self, other)
     return xlogy_func_tensor_scalar(self, other)
 
 
