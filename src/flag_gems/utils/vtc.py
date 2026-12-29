@@ -162,3 +162,41 @@ def nearest_vjp(primal, dy, out, scales):
     if dx is not out:
         out.copy_(dx)
     return out
+
+
+@lru_cache(None)
+def _reverse_with_result(kernel, output_index):
+    return vtc.autodiff(
+        kernel,
+        fast_math=True,
+        zeroed_grad_args=(kernel.arg_names[0],),
+        saved_output_args=(kernel.arg_names[output_index],),
+    )
+
+
+def saved_pointwise_vjp(fn, seed, x, result, *params):
+    """Use an actual matching pointwise result and an independent seed.
+
+    The output-only ATen helper cannot promise the original input. Call
+    this entry with the real x and result of fn. Only reuse a rank-one
+    specialization for operands flattened by the forward. For strided
+    layouts evaluate the same scalar primal under combined reverse.
+    """
+    if seed.shape != x.shape or result.shape != x.shape:
+        raise ValueError("Expected matching input, saved output and seed shapes")
+    if not x.is_contiguous() or not result.is_contiguous():
+        return pointwise_vjp(fn, seed, x, *params)[0]
+    dx = torch.zeros_like(x, memory_format=torch.contiguous_format)
+    if not x.numel():
+        return dx
+    primal = fn.materialize(1)
+    reverse = _reverse_with_result(primal.jit_function, 1 + len(params))
+    point = x.view(-1)
+    out = result.view(-1)
+    bindings = (
+        vtc.Duplicated(point, dx.view(-1)),
+        *[vtc.Const(param) for param in params],
+        vtc.Duplicated(out, seed.contiguous().view(-1)),
+    )
+    primal.wrapper(point, *params, out0=out, _entry=_BoundEntry(reverse, bindings))
+    return dx

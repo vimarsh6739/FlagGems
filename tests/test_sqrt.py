@@ -146,3 +146,22 @@ def test_sqrt_backward_cpu_during_dispatch():
     assert type(result.grad_fn).__name__ == "SqrtBackward0"
     utils.gems_assert_close(result, torch.tensor([1.0, 2.0, 3.0]), inp.dtype)
     utils.gems_assert_close(actual, torch.tensor([0.5, 0.25, 1 / 6]), inp.dtype)
+
+
+@pytest.mark.sqrt
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_sqrt_primal_vjp(dtype):
+    from flag_gems.ops.sqrt import sqrt_primal_vjp
+
+    x = (torch.randn(23, 59, device=flag_gems.device).abs() + 0.25).to(dtype)
+    seed = torch.randn(59, 23, device=x.device, dtype=dtype).T
+    result = flag_gems.sqrt(x)
+    saved = [t.clone() for t in (x, result, seed)]
+    ref_x = x.detach().cpu().double().requires_grad_()
+    ref = torch.sqrt(ref_x)
+    for dy in (seed, torch.zeros_like(seed), seed):
+        (dx,) = torch.autograd.grad(ref, ref_x, dy.cpu().double(), retain_graph=True)
+        got = sqrt_primal_vjp(dy, x, result)
+        torch.testing.assert_close(got.cpu(), dx.to(dtype))
+    for t, before in zip((x, result, seed), saved):
+        torch.testing.assert_close(t, before, rtol=0, atol=0)

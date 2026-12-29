@@ -20,6 +20,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import saved_pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -96,3 +97,8 @@ def sqrt_(A):
     logger.debug("GEMS SQRT_")
     sqrt_func(A, out0=A)
     return A
+
+
+def sqrt_primal_vjp(grad_output, x, result):
+    """Differentiate sqrt_func given its actual input and saved result."""
+    return saved_pointwise_vjp(sqrt_func, grad_output, x, result)
