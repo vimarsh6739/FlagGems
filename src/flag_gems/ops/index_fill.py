@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops.full import full
 from flag_gems.ops.index_select import index_select
@@ -90,6 +91,7 @@ def index_fill_kernel(
     VALUE_IS_TENSOR: tl.constexpr,
     INT64_OFFSETS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    STEPS: tl.constexpr,
 ):
     # Generic strided path: iterate over the fill space, i.e. all coordinates
     # of `out` with the `DIM`-th coordinate replaced by a position in `index`.
@@ -113,7 +115,8 @@ def index_fill_kernel(
         fill_value = tl.load(value)
     else:
         fill_value = value
-    for block_start in range(pid * BLOCK_SIZE, N, block_stride):
+    for iteration in range(STEPS):
+        block_start = pid * BLOCK_SIZE + iteration * block_stride
         offsets = block_start + tl.arange(0, BLOCK_SIZE)
         mask = offsets < N
         # Backends without int64 tensor support (e.g. Enflame GCU300) reject
@@ -342,6 +345,7 @@ def _launch_fill_with_scalar_tail(
             RANK=rank,
             VALUE_IS_TENSOR=value_is_tensor,
             INT64_OFFSETS=int64_offsets,
+            STEPS=triton.cdiv(full_numel, grid[0] * _BLOCK_SIZE),
             BLOCK_SIZE=_BLOCK_SIZE,
         )
     tail_numel = fill_numel - full_numel
@@ -453,7 +457,7 @@ def _index_fill_high_rank_fallback(out, dim, index, value, value_is_tensor, fill
     return out
 
 
-def _index_fill_impl(out, dim, index, value, value_is_tensor):
+def _index_fill_impl(out, dim, index, value, value_is_tensor, entry=None):
     if out.numel() == 0 or index.numel() == 0:
         return out
 
@@ -491,7 +495,7 @@ def _index_fill_impl(out, dim, index, value, value_is_tensor):
                 )
             else:
                 grid = (min(triton.cdiv(fill_numel, _BLOCK_SIZE), _MAX_GRID),)
-                index_fill_kernel[grid](
+                (entry if entry is not None else index_fill_kernel)[grid](
                     out,
                     index,
                     value,
@@ -504,6 +508,7 @@ def _index_fill_impl(out, dim, index, value, value_is_tensor):
                     RANK=out.ndim,
                     VALUE_IS_TENSOR=value_is_tensor,
                     INT64_OFFSETS=bool(runtime_device.support_int64),
+                    STEPS=triton.cdiv(fill_numel, grid[0] * _BLOCK_SIZE),
                     BLOCK_SIZE=_BLOCK_SIZE,
                 )
     return out
@@ -633,3 +638,86 @@ def index_fill_(inp, dim, index, value):
     else:
         value_is_tensor = False
     return _index_fill_impl(inp, dim, index, value, value_is_tensor)
+
+
+class _FillReverse:
+    """Reuse the normal fill launcher for rank padding and tile geometry."""
+
+    def __init__(self, fn, shadow, dv, need_x):
+        self.shadow = shadow
+        self.dv = dv
+        self.need_x = need_x
+        self.reverse = vtc.autodiff(
+            fn.jit_function,
+            fast_math=True,
+            zeroed_grad_args=("value",) if dv is not None else (),
+        )
+
+    def __getitem__(self, grid):
+        def launch(out, index, value, *args, **meta):
+            dest = (
+                vtc.Duplicated(out, self.shadow)
+                if self.need_x
+                else vtc.DuplicatedNoNeed(out, self.shadow)
+            )
+            v = (
+                vtc.Duplicated(value, self.dv)
+                if self.dv is not None
+                else vtc.Const(value)
+            )
+            self.reverse[grid](dest, vtc.Const(index), v, *args, **meta)
+
+        return launch
+
+
+class _IndexFillVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, dim, index, value):
+        ctx.save_for_backward(index)
+        ctx.dim = dim
+        ctx.tensor = isinstance(value, torch.Tensor)
+        ctx.scalar = None if ctx.tensor else value
+        y = _index_fill_forward(x, dim, index, value)
+        ctx.stride = y.stride()
+        ctx.dense = x.is_contiguous()
+        return y
+
+    @staticmethod
+    def backward(ctx, grad):
+        (index,) = ctx.saved_tensors
+        nx, _, _, nv = ctx.needs_input_grad
+        # A scalar is broadcast into many stores. VTC reduces the seed
+        # at the destination precision. Replay this linear operation in
+        # FP32 when the scalar is active, then let autograd cast once.
+        promote = nv and grad.dtype in (torch.float16, torch.bfloat16)
+        dtype = torch.float32 if promote else grad.dtype
+        point = torch.empty_strided(
+            grad.shape, ctx.stride, device=grad.device, dtype=dtype
+        ).zero_()
+        shadow = torch.empty_like(point).copy_(grad)
+        value = grad.new_zeros((), dtype=dtype) if ctx.tensor else ctx.scalar
+        dv = torch.zeros_like(value) if nv else None
+        if grad.numel() and index.numel():
+            fn = index_fill_kernel
+            entry = _FillReverse(fn, shadow, dv, nx)
+            _index_fill_impl(point, ctx.dim, index, value, ctx.tensor, entry)
+
+        return shadow if nx else None, None, None, dv
+
+
+def index_fill_vtc(inp, dim, index, value):
+    """Real VJP for unique fill positions and optional device scalar activity."""
+    dim, index = _prepare_index(inp, dim, index)
+    if not inp.is_floating_point() or not torch.ops.aten.is_non_overlapping_and_dense(
+        inp
+    ):
+        raise NotImplementedError("Expected a dense real allocation")
+    if not inp.is_contiguous() and inp.ndim > _MAX_RANK:
+        raise NotImplementedError("Strided input exceeds the rank of the fill kernel")
+    if isinstance(value, torch.Tensor) and (
+        value.device != inp.device or value.dtype != inp.dtype
+    ):
+        raise TypeError("Expected a matching device scalar")
+    if inp.is_contiguous():
+        raise NotImplementedError("Expected the strided fill path")
+    return _IndexFillVTC.apply(inp, dim, index.contiguous(), value)

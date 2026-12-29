@@ -564,3 +564,65 @@ def test_index_fill_backward(shape, dim, dtype):
     )
     utils.gems_assert_close(res_dinp_direct, ref_dinp, dtype)
     utils.gems_assert_close(res_dval_direct, ref_dval, dtype)
+
+
+@pytest.mark.parametrize("strided,active", [(True, (0,)), (True, (1,)), (True, (0, 1))])
+@pytest.mark.parametrize("limited", [False, True])
+def test_vtc_index_fill(strided, active, limited, monkeypatch):
+    mod = importlib.import_module("flag_gems.ops.index_fill")
+    if limited:
+        monkeypatch.setattr(mod, "_MAX_GRID", 2)
+    torch.manual_seed(557)
+    x = torch.randn(17, 11, 79, device=flag_gems.device)
+    if strided:
+        x = x.transpose(0, 1)
+    idx = torch.tensor([0, 2, 3, 7], device=x.device)
+    value = torch.tensor(0.25, device=x.device) if 1 in active else 0.25
+    points = [x, value]
+    ref = [
+        t.cpu().double().requires_grad_() if isinstance(t, torch.Tensor) else t
+        for t in points
+    ]
+    z = torch.index_fill(ref[0], -2, idx.cpu(), ref[1])
+    requested = [points[i].requires_grad_() for i in active]
+    before = x.clone(), idx.clone()
+    y = mod.index_fill_vtc(x, -2, idx, value)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=0, atol=0)
+    seed = torch.randint(-5, 6, x.shape, device=x.device).float() / 8
+    old = seed.clone()
+    want = torch.autograd.grad(z, [ref[i] for i in active], seed.cpu().double())
+    for g in (seed, torch.zeros_like(seed), seed):
+        actual = torch.autograd.grad(y, requested, g, retain_graph=True)
+        for a, b in zip(actual, want):
+            torch.testing.assert_close(
+                a.cpu(),
+                b.float() if g is seed else torch.zeros_like(b, dtype=a.dtype),
+                rtol=0,
+                atol=0,
+            )
+    assert (
+        torch.equal(old, seed)
+        and torch.equal(x, before[0])
+        and torch.equal(idx, before[1])
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("strided", [True])
+def test_vtc_index_fill_value_precision(dtype, strided):
+    from flag_gems.ops.index_fill import index_fill_vtc
+
+    torch.manual_seed(42)
+    x = torch.randn(11, 17, 67).to(dtype).to(flag_gems.device)
+    if strided:
+        x = x.transpose(0, 1)
+    idx = torch.tensor([0, 2, 3, 7], device=x.device)
+    v = x.new_tensor(0.25, requires_grad=True)
+    a = v.detach().cpu().double().requires_grad_()
+    y = index_fill_vtc(x, 1, idx, v)
+    z = torch.index_fill(x.cpu().double(), 1, idx.cpu(), a)
+    torch.manual_seed(43)
+    g = torch.randn(y.shape).to(dtype)
+    want = torch.autograd.grad(z, a, g.double())[0]
+    got = torch.autograd.grad(y, v, g.to(x.device))[0]
+    torch.testing.assert_close(got.cpu(), want.to(dtype), rtol=0, atol=0)
