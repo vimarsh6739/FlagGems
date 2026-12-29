@@ -19,6 +19,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.vtc_linear import linear_vjp
@@ -417,8 +418,7 @@ class _AsStridedScatterVTC(torch.autograd.Function):
         _validate_non_overlapping_view(size, stride)
         ctx.spec = size, stride, offset, src.shape
         ctx.full = _covers_storage(size, stride, offset, src.numel(), x.numel())
-        if not ctx.full:
-            raise NotImplementedError("Expected a full storage copy")
+
         return y
 
     @staticmethod
@@ -435,7 +435,52 @@ class _AsStridedScatterVTC(torch.autograd.Function):
                     _copy_storage_kernel, grid, grad, grad.new_zeros(shape), n, 1024
                 )
             return dx, ds, None, None, None
-        raise NotImplementedError("Expected a full storage copy")
+        # Owner computation is passive. Recreate it instead of retaining
+        # an additional storage-sized integer tensor from forward.
+        shadow = grad.resolve_neg().clone(memory_format=torch.contiguous_format)
+        if n:
+            device = grad.device
+            sizes = torch.tensor(size, dtype=torch.int64, device=device)
+            strides = torch.tensor(stride, dtype=torch.int64, device=device)
+            owners = torch.full((grad.numel(),), n, dtype=torch.int64, device=device)
+            grid = (triton.cdiv(n, 1024),)
+            point = grad.new_zeros(shape)
+            source = vtc.Duplicated(point, ds) if ns else vtc.Const(point)
+            out = (
+                vtc.Duplicated(torch.zeros_like(shadow), shadow)
+                if nx
+                else vtc.DuplicatedNoNeed.from_seed(shadow)
+            )
+            reverse = vtc.autodiff(
+                _as_strided_scatter_kernel,
+                fast_math=True,
+                zeroed_grad_args=("src",) if ns else (),
+            )
+            with torch_device_fn.device(device):
+                _as_strided_owner_kernel[grid](
+                    owners, sizes, strides, n, offset, BLOCK_SIZE=1024, NDIM=len(size)
+                )
+                reverse[grid](
+                    source,
+                    out,
+                    vtc.Const(owners),
+                    vtc.Const(sizes),
+                    vtc.Const(strides),
+                    n,
+                    offset,
+                    1024,
+                    len(size),
+                )
+        if nx and grad.numel():
+            dx = linear_vjp(
+                _copy_storage_kernel,
+                (triton.cdiv(grad.numel(), 1024),),
+                shadow,
+                grad.new_zeros(grad.shape),
+                grad.numel(),
+                1024,
+            )
+        return dx, ds, None, None, None
 
 
 def as_strided_scatter_vtc(self, src, size, stride, storage_offset=None):

@@ -246,7 +246,10 @@ def test_as_strided_scatter_backward_single_kernel():
     assert sum(count for _, count in launches) == 1, launches
 
 
-@pytest.mark.parametrize("size,stride,offset", [((3, 81), (81, 1), 0)])
+@pytest.mark.parametrize(
+    "size,stride,offset",
+    [((3, 81), (81, 1), 0), ((3, 17), (81, 3), 2), ((7, 3), (1, 46), 1)],
+)
 @pytest.mark.parametrize("active", [(0,), (1,), (0, 1)])
 def test_vtc_as_strided_scatter(size, stride, offset, active):
     from flag_gems.ops.as_strided_scatter import as_strided_scatter_vtc
