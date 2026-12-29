@@ -1876,7 +1876,10 @@ def _conv_transpose2d_residue(
         and input_channels_per_group >= 64
         and output_channels_per_group <= 32
     ):
-        block_nhw = 256
+        # The FP32 joint pullback of the 256-row tile needs 151552
+        # bytes of shared memory on sm_120. Partition the same compact
+        # output domain into smaller reverse tiles.
+        block_nhw = 256 if plan is None else 64
         block_ci = 16
         block_co = 32
         co_blocks_per_group = triton.cdiv(output_channels_per_group, block_co)
@@ -1889,11 +1892,10 @@ def _conv_transpose2d_residue(
                     triton.cdiv(batch * compact_height * compact_width, block_nhw),
                     groups * co_blocks_per_group,
                 )
-                if plan is not None:
-                    raise NotImplementedError(
-                        "Missing VTC derivative for _conv_transpose2d_residue_static_kernel"
-                    )
-                _conv_transpose2d_residue_static_kernel[grid](
+                deconv_launch(
+                    plan,
+                    _conv_transpose2d_residue_static_kernel,
+                    grid,
                     input,
                     weight,
                     bias_pointer,

@@ -58,15 +58,19 @@ def deconv_vjp(dispatch, seed, x, w, b, needs, *params):
             ("input_pointer", "weight_pointer", "bias_pointer"), points, grad
         )
     }
+    # Residue subgrids write disjoint outputs but accumulate into
+    # shared input shadows. Only the first reverse sees fresh zeros.
+    fresh = True
     for fn, grid, scalars, opts in reversed(plan):
         names = fn.arg_names[: fn.arg_names.index("output_pointer")]
         active = tuple(n for n in names if isinstance(args[n], vtc.Duplicated))
         if not active or not g.numel():
             continue
         output = vtc.DuplicatedNoNeed.from_seed(g)
-        vtc.autodiff(fn, fast_math=True, zeroed_grad_args=active)[grid](
-            *(args[n] for n in names), output, *scalars, **opts
-        )
+        vtc.autodiff(fn, fast_math=True, zeroed_grad_args=active if fresh else ())[
+            grid
+        ](*(args[n] for n in names), output, *scalars, **opts)
+        fresh = False
     return conv_results(grad, x.dtype)
 
 
