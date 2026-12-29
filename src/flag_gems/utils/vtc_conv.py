@@ -15,6 +15,7 @@
 """Bind a convolution primal to a forward or combined reverse launch."""
 
 import torch
+import triton
 import vtc
 
 from flag_gems.runtime import torch_device_fn
@@ -27,9 +28,11 @@ def conv_operand(x, dtype):
         return contiguous_cast(x.resolve_neg(), accumulation_dtype(dtype))
 
 
-def conv_launch(fn, grid, needs, x, w, b, out, *args, **meta):
+def conv_launch(fn, grid, needs, x, w, b, out, *args, output_slot=3, **meta):
     if needs is None:
-        fn[grid](x, w, b, out, *args, **meta)
+        values = [x, w, b]
+        values.insert(output_slot, out)
+        fn[grid](*values, *args, **meta)
         return out
     # The caller has already packed the points in the layout expected
     # by the kernel. A permuted dense weight gets the same strides.
@@ -50,7 +53,9 @@ def conv_launch(fn, grid, needs, x, w, b, out, *args, **meta):
         torch.zeros_like(t) if use else None for t, use in zip(points, needs)
     )
     if out.numel() and any(needs):
-        active = tuple(name for name, use in zip(primal.arg_names, needs) if use)
+        names = list(primal.arg_names[:4])
+        del names[output_slot]
+        active = tuple(name for name, use in zip(names, needs) if use)
         bound = [
             vtc.Duplicated(t, dt) if use else (vtc.Const(t) if t is not None else None)
             for t, dt, use in zip(points, shadows, needs)
@@ -62,10 +67,62 @@ def conv_launch(fn, grid, needs, x, w, b, out, *args, **meta):
         ):
             out = out.clone()
         reverse = vtc.autodiff(primal, fast_math=True, zeroed_grad_args=active)
+        bound.insert(output_slot, vtc.DuplicatedNoNeed.from_seed(out))
         with torch_device_fn.device(out.device):
-            reverse[grid](*bound, vtc.DuplicatedNoNeed.from_seed(out), *args, **meta)
+            reverse[grid](*bound, *args, **meta)
     return shadows
 
 
 def conv_results(grads, dtype):
     return tuple(contiguous_cast(t, dtype) if t is not None else None for t in grads)
+
+
+def im2col_vjp(fn, seed, x, w, b, stride, padding, dilation, groups, needs, **meta):
+    """Reverse im2col over the original unpadded channel domain.
+
+    A reduction tile always has at least 16 lanes. Loading zero outside
+    weight_c has the same effect as padding each group in the caller,
+    and the resulting dense shadows already have the requested shapes.
+    """
+    n, _, h, width = x.shape
+    co, ci, kh, kw = w.shape
+    oh, ow = seed.shape[-2:]
+    if seed.shape[:2] != (n, co) or x.shape[1] != groups * ci or co % groups:
+        raise ValueError("inconsistent convolution batch or channels")
+    dtype = x.dtype
+    x, w, b, g = (conv_operand(t, dtype) for t in (x, w, b, seed))
+    if b is None:
+        b = x.new_zeros(co)
+    grid = (
+        triton.cdiv(n * oh * ow, meta["BLOCK_NI_HO_WO"]),
+        triton.cdiv(co // groups, meta["BLOCK_CO"]),
+        groups,
+    )
+    grads = conv_launch(
+        fn,
+        grid,
+        needs,
+        x,
+        w,
+        b,
+        g,
+        n,
+        h,
+        width,
+        co,
+        oh,
+        ow,
+        *x.stride(),
+        *w.stride(),
+        *g.stride(),
+        ci,
+        kh,
+        kw,
+        *stride,
+        *padding,
+        *dilation,
+        groups=groups,
+        output_slot=2,
+        **meta,
+    )
+    return conv_results(grads, dtype)

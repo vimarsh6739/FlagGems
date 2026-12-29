@@ -172,3 +172,43 @@ def test_convolution_backward_overrideable_out(
         utils.gems_assert_close(res_gw, ref_gw, dtype, reduce_dim=weight.shape[0])
     if output_mask[2]:
         utils.gems_assert_close(res_gb, ref_gb, dtype, reduce_dim=grad_out.shape[0])
+
+
+@pytest.mark.convolution_backward_overrideable
+@pytest.mark.parametrize("ci,groups", [(3, 2), (17, 1)])
+@pytest.mark.parametrize(
+    "mask",
+    [
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+        (True, True, True),
+        (False, False, False),
+    ],
+)
+def test_vtc_overrideable(ci, groups, mask):
+    x = torch.randn(2, groups * ci, 7, 9, device=flag_gems.device).transpose(-1, -2)
+    w = torch.randn(6, ci, 2, 3, device=x.device).transpose(-1, -2)
+    b = torch.randn(6, device=x.device)
+    args = (x, w, b)
+    points = [t.detach().cpu().double().requires_grad_() for t in args]
+    st, pad, dl = (2, 1), (1, 1), (1, 2)
+    params = (st, pad, dl, False, (0, 0), groups)
+    y = flag_gems.convolution_overrideable(x, w, b, *params)
+    ref = torch.nn.functional.conv2d(*points, st, pad, dl, groups)
+    torch.testing.assert_close(y.cpu().double(), ref, rtol=2e-5, atol=2e-5)
+    g = torch.randn_like(y)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        actual = flag_gems.convolution_backward_overrideable(seed, x, w, *params, mask)
+        expect = torch.autograd.grad(
+            ref, points, seed.cpu().double(), retain_graph=True
+        )
+        for use, r, e in zip(mask, actual, expect):
+            if use:
+                torch.testing.assert_close(r.cpu().double(), e, rtol=2e-5, atol=2e-5)
+            else:
+                assert r is None
+        assert torch.equal(seed, old)
+        for t, point in zip(args, points):
+            assert torch.equal(t.cpu().double(), point)

@@ -24,6 +24,7 @@ from flag_gems.ops.conv3d import conv3d
 from flag_gems.ops.conv_transpose1d import conv_transpose1d
 from flag_gems.ops.conv_transpose2d import conv_transpose2d
 from flag_gems.utils import libentry
+from flag_gems.utils.vtc_conv import im2col_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -217,8 +218,8 @@ def _conv2d_forward_kernel(
             output_c_offset < out_per_group_c
         )[None, :]
 
-        input_block = tl.load(curr_input_pointer, mask=input_mask)
-        weight_block = tl.load(curr_weight_pointer, mask=weight_mask)
+        input_block = tl.load(curr_input_pointer, mask=input_mask, other=0.0)
+        weight_block = tl.load(curr_weight_pointer, mask=weight_mask, other=0.0)
 
         accum += tl.dot(input_block, weight_block, allow_tf32=False)
     bias_pointer += (pid_group[None] * out_per_group_c)[None, :] + output_c_offset[
@@ -249,6 +250,29 @@ def _pair(value):
             return int(value[0]), int(value[0])
         return int(value[0]), int(value[1])
     return int(value), int(value)
+
+
+def _override_vjp(g, x, w, stride, padding, dilation, groups, needs):
+    # The standalone APIs have no saved forward launch. Use a small
+    # legal im2col tile and leave forward autotuning unchanged.
+    return im2col_vjp(
+        _conv2d_forward_kernel,
+        g,
+        x,
+        w,
+        None,
+        _pair(stride),
+        _pair(padding),
+        _pair(dilation),
+        groups,
+        needs,
+        DTYPE_KEY=x.element_size(),
+        BLOCK_NI_HO_WO=32,
+        BLOCK_CI=32,
+        BLOCK_CO=32,
+        num_warps=4,
+        num_stages=2,
+    )
 
 
 def _conv2d_forward(input, weight, bias, stride, padding, dilation, groups):

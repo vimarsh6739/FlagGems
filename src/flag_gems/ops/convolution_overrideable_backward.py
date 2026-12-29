@@ -225,6 +225,29 @@ def convolution_overrideable_backward(
     ndim = w.dim() - 2
     transposed = bool(transposed)
 
+    # These non-transposed routes are the two ranks that use
+    # _conv2d_forward_kernel. The 3D and transpose primals are separate.
+    if not transposed and ndim in (1, 2):
+        from flag_gems.ops.convolution_overrideable import _override_vjp
+
+        needs = (True, False, False)
+        if ndim == 1:
+            st = _spatial(stride, 1, 1)[:2]
+            pd = _spatial(padding, 1, 0)[:2]
+            dl = _spatial(dilation, 1, 1)[:2]
+            dx = _override_vjp(
+                g.unsqueeze(-1),
+                x.unsqueeze(-1),
+                w.unsqueeze(-1),
+                st,
+                pd,
+                dl,
+                n_groups,
+                needs,
+            )[0]
+            return dx.squeeze(-1)
+        return _override_vjp(g, x, w, stride, padding, dilation, n_groups, needs)[0]
+
     n_batch = int(x.shape[0])
     cin_g = int(x.shape[1]) // n_groups
     cout_g = int(g.shape[1]) // n_groups
