@@ -87,9 +87,17 @@ def _butterfly_stage_1d(
 
 @triton.jit
 def _butterfly_stage_2d(
-    x, ROWS: tl.constexpr, BLOCK_SIZE: tl.constexpr, STRIDE: tl.constexpr
+    x,
+    ROWS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    STRIDE: tl.constexpr,
+    GATHER: tl.constexpr = False,
 ):
     """One butterfly stage on a 2D (ROWS, BLOCK_SIZE) tensor."""
+    if GATHER:
+        i = tl.arange(0, BLOCK_SIZE)[None, :]
+        partner = tl.gather(x, tl.broadcast_to(i ^ STRIDE, (ROWS, BLOCK_SIZE)), axis=1)
+        return tl.where((i & STRIDE) == 0, x + partner, partner - x)
     GRP: tl.constexpr = BLOCK_SIZE // (2 * STRIDE)
     if STRIDE == 1:
         x2 = tl.reshape(x, (ROWS, GRP, 2))
@@ -403,6 +411,7 @@ def _fht_kernel_2d(
     ROWS_PER_PROGRAM: tl.constexpr,
     INPUT_IS_FP16: tl.constexpr,
     INPUT_IS_BF16: tl.constexpr,
+    GATHER: tl.constexpr = False,
 ):
     """FHT butterfly — 2D batch, reversed stage order, fp32 compute."""
     pid = tl.program_id(0)
@@ -421,7 +430,7 @@ def _fht_kernel_2d(
 
     for s_rev in tl.static_range(LOG_N):
         x = _butterfly_stage_2d(
-            x, ROWS_PER_PROGRAM, BLOCK_SIZE, 1 << (LOG_N - 1 - s_rev)
+            x, ROWS_PER_PROGRAM, BLOCK_SIZE, 1 << (LOG_N - 1 - s_rev), GATHER
         )
 
     x = x * scale
@@ -738,7 +747,10 @@ def _launch_kernel(
     def launch(fn, grid, *scalars, **meta):
         if not reverse:
             return fn[grid](x, out, *scalars, **meta)
-        if fn not in (_fht_kernel_1d,):
+        if fn not in (
+            _fht_kernel_1d,
+            _fht_kernel_2d,
+        ):
             raise NotImplementedError("No generated pullback for this Hadamard launch")
         # The linear transform needs no saved point. The incoming seed
         # has the same shape as the padded primal.
