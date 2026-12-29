@@ -14,6 +14,8 @@
 
 """Bind a convolution primal to a forward or combined reverse launch."""
 
+import math
+
 import torch
 import triton
 import vtc
@@ -94,9 +96,9 @@ def im2col_vjp(fn, seed, x, w, b, stride, padding, dilation, groups, needs, **me
     weight_c has the same effect as padding each group in the caller,
     and the resulting dense shadows already have the requested shapes.
     """
-    n, _, h, width = x.shape
-    co, ci, kh, kw = w.shape
-    oh, ow = seed.shape[-2:]
+    n = x.shape[0]
+    co, ci = w.shape[:2]
+    m_key = "BLOCK_NI_HO_WO" if x.ndim == 4 else "BLOCK_NI_DO_HO_WO"
     if seed.shape[:2] != (n, co) or x.shape[1] != groups * ci or co % groups:
         raise ValueError("inconsistent convolution batch or channels")
     dtype = x.dtype
@@ -104,7 +106,7 @@ def im2col_vjp(fn, seed, x, w, b, stride, padding, dilation, groups, needs, **me
     if b is None:
         b = x.new_zeros(co)
     grid = (
-        triton.cdiv(n * oh * ow, meta["BLOCK_NI_HO_WO"]),
+        triton.cdiv(n * math.prod(seed.shape[2:]), meta[m_key]),
         triton.cdiv(co // groups, meta["BLOCK_CO"]),
         groups,
     )
@@ -117,17 +119,14 @@ def im2col_vjp(fn, seed, x, w, b, stride, padding, dilation, groups, needs, **me
         b,
         g,
         n,
-        h,
-        width,
+        *x.shape[2:],
         co,
-        oh,
-        ow,
+        *seed.shape[2:],
         *x.stride(),
         *w.stride(),
         *g.stride(),
         ci,
-        kh,
-        kw,
+        *w.shape[2:],
         *stride,
         *padding,
         *dilation,

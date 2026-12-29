@@ -248,6 +248,19 @@ def convolution_overrideable_backward(
             return dx.squeeze(-1)
         return _override_vjp(g, x, w, stride, padding, dilation, n_groups, needs)[0]
 
+    if not transposed and ndim == 3:
+        from flag_gems.ops.conv3d import _conv3d_input_vjp
+
+        return _conv3d_input_vjp(
+            g,
+            x,
+            w,
+            _spatial(stride, 3, 1),
+            _spatial(padding, 3, 0),
+            _spatial(dilation, 3, 1),
+            n_groups,
+        )
+
     n_batch = int(x.shape[0])
     cin_g = int(x.shape[1]) // n_groups
     cout_g = int(g.shape[1]) // n_groups

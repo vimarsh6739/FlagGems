@@ -22,6 +22,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.ops.conv2d import conv2d_output_size
 from flag_gems.utils import libentry
+from flag_gems.utils.vtc_conv import im2col_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -148,7 +149,10 @@ def conv3d_forward_kernel(
         + weight_n_stride * pid_group * out_per_group_c
     )[None, :]
 
-    accum = tl.zeros((BLOCK_NI_DO_HO_WO, BLOCK_CO), dtype=tl.float32)
+    acc_dtype: tl.constexpr = (
+        tl.float64 if input_pointer.dtype.element_ty == tl.float64 else tl.float32
+    )
+    accum = tl.zeros((BLOCK_NI_DO_HO_WO, BLOCK_CO), dtype=acc_dtype)
     BLOCK_CI_COUNT = (weight_c + BLOCK_CI - 1) // BLOCK_CI
     for dhwc in range(weight_depth * weight_height * weight_width * BLOCK_CI_COUNT):
         c = (dhwc % BLOCK_CI_COUNT) * BLOCK_CI
@@ -200,15 +204,15 @@ def conv3d_forward_kernel(
             output_c_offset < out_per_group_c
         )[None, :]
 
-        input_block = tl.load(curr_input_pointer, mask=input_mask)
-        weight_block = tl.load(curr_weight_pointer, mask=weight_mask)
+        input_block = tl.load(curr_input_pointer, mask=input_mask, other=0.0)
+        weight_block = tl.load(curr_weight_pointer, mask=weight_mask, other=0.0)
 
         accum += tl.dot(input_block, weight_block, allow_tf32=False)
     bias_pointer += (pid_group[None] * out_per_group_c)[None, :] + output_c_offset[
         None, :
     ]
     mask_bias = (output_c_offset < out_per_group_c)[None, :]
-    bias = tl.load(bias_pointer, mask_bias).to(tl.float32)
+    bias = tl.load(bias_pointer, mask_bias).to(acc_dtype)
     accum += bias
     output_pointer += (
         (output_n_stride * in_n_point_value)[:, None]
@@ -226,12 +230,6 @@ def conv3d_forward_kernel(
     )
 
     tl.store(output_pointer, accum, mask=output_mask)
-
-
-# class Conv3d(torch.autograd.Function):
-#     @staticmethod
-#     def forward(ctx, input, weight, bias, stride, padding, dilation, groups):
-#         pass
 
 
 def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
@@ -323,6 +321,29 @@ def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     else:
         padding_depth = padding_height = padding_width = padding
 
+    params = (
+        (stride_depth, stride_height, stride_width),
+        (padding_depth, padding_height, padding_width),
+        (dilation_depth, dilation_height, dilation_width),
+        groups,
+    )
+    if torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad for t in (input, weight, bias)
+    ):
+        output = _Conv3d.apply(input, weight, bias, *params)
+    else:
+        output = _conv3d_forward(input, weight, bias, *params)
+
+    if padding == "same":
+        output = output[..., (od - id) :, (oh - ih) :, (ow - iw) :]
+
+    return output
+
+
+def _conv3d_forward(input, weight, bias, stride, padding, dilation, groups, ctx=None):
+    stride_depth, stride_height, stride_width = stride
+    padding_depth, padding_height, padding_width = padding
+    dilation_depth, dilation_height, dilation_width = dilation
     in_n, _, input_depth, input_height, input_width = input.shape
     out_c, weight_c, weight_depth, weight_height, weight_width = weight.shape
 
@@ -379,9 +400,9 @@ def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     if bias is None:
         bias_pointer = torch.zeros(out_c, device=input.device, dtype=output_dtype)
     else:
-        bias_pointer = bias
+        bias_pointer = bias.contiguous()
 
-    conv3d_forward_kernel[grid](
+    _, selected = conv3d_forward_kernel[grid](
         input,
         weight,
         output,
@@ -413,7 +434,47 @@ def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         groups=groups,
     )
 
-    if padding == "same":
-        output = output[..., (od - id) :, (oh - ih) :, (ow - iw) :]
-
+    if ctx is not None:
+        ctx.tile = selected
     return output
+
+
+def _conv3d_input_vjp(g, x, w, stride, padding, dilation, groups):
+    # Input-only standalone schemas have no preceding autotuner selection.
+    return im2col_vjp(
+        conv3d_forward_kernel,
+        g,
+        x,
+        w,
+        None,
+        stride,
+        padding,
+        dilation,
+        groups,
+        (True, False, False),
+        BLOCK_NI_DO_HO_WO=32,
+        BLOCK_CO=32,
+        BLOCK_CI=32,
+        num_warps=4,
+        num_stages=1,
+    )[0]
+
+
+class _Conv3d(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w, b, stride, padding, dilation, groups):
+        ctx.save_for_backward(x, w, b)
+        ctx.params = stride, padding, dilation, groups
+        return _conv3d_forward(x, w, b, *ctx.params, ctx=ctx)
+
+    @staticmethod
+    def backward(ctx, seed):
+        dx, dw, db = im2col_vjp(
+            conv3d_forward_kernel,
+            seed,
+            *ctx.saved_tensors,
+            *ctx.params,
+            ctx.needs_input_grad[:3],
+            **ctx.tile,
+        )
+        return dx, dw, db, None, None, None, None
