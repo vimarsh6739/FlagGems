@@ -100,3 +100,10 @@ def test_vtc_renorm_norms(dtype, p):
 @pytest.mark.parametrize("p", [1.0, 2.0, 3.0, 3.5])
 def test_vtc_renorm_scale(dtype, p):
     _check("scale", dtype, p)
+
+
+@pytest.mark.renorm_
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("p", [1.0, 2.0, 3.0, 3.5])
+def test_vtc_renorm_last(dtype, p):
+    _check("last", dtype, p)
