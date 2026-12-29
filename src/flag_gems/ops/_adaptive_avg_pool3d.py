@@ -354,14 +354,10 @@ def _launch_adaptive_avg_pool3d_kernel(x, out, *, reverse=False):
     use_lane = total >= 8192 and k_vol <= 256
     with torch_device_fn.device(x.device):
         if use_lane:
-            if reverse:
-                from flag_gems.ops.adaptive_avg_pool3d_backward import (
-                    _adaptive_avg_pool3d_backward,
-                )
-
-                return _adaptive_avg_pool3d_backward(out, x)
             BLOCK = 128
-            adaptive_avg_pool3d_vec_kernel[(triton.cdiv(total, BLOCK),)](
+            return _pool_launch(
+                adaptive_avg_pool3d_vec_kernel,
+                (triton.cdiv(total, BLOCK),),
                 x,
                 out,
                 C,
@@ -383,6 +379,7 @@ def _launch_adaptive_avg_pool3d_kernel(x, out, *, reverse=False):
                 stride_out_w,
                 total,
                 MAX_D=max_d,
+                reverse=reverse,
                 MAX_H=max_h,
                 MAX_W=max_w,
                 ACC_DTYPE=tl.float64 if x.dtype == torch.float64 else tl.float32,

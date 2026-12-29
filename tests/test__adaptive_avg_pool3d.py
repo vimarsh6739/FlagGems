@@ -308,7 +308,9 @@ def test_adaptive_avg_pool3d_public_backward(shape, output_size, dtype):
 
 
 @pytest.mark.adaptive_avg_pool3d
-@pytest.mark.parametrize("shape,size", [((2, 3, 9, 13, 17), (4, 7, 9))])
+@pytest.mark.parametrize(
+    "shape,size", [((2, 3, 9, 13, 17), (4, 7, 9)), ((2, 16, 15, 17, 19), (8, 9, 10))]
+)
 def test_adaptive_pool3d_vtc(shape, size):
     x = torch.randn(shape, device=flag_gems.device, requires_grad=True)
     ref = x.detach().cpu().double().requires_grad_()
