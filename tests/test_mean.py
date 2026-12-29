@@ -647,3 +647,22 @@ def test_mean_non_inner_vtc(dtype):
         (gold,) = torch.autograd.grad(ref, point, dy.cpu().double(), retain_graph=True)
         torch.testing.assert_close(dx.cpu(), gold.to(dtype))
         assert torch.equal(seed, before)
+
+
+@pytest.mark.mean
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_mean_non_inner_vec_vtc(dtype):
+    x = torch.randn(
+        (3, 7, 1031), device=flag_gems.device, dtype=dtype, requires_grad=True
+    )
+    point = x.detach().cpu().double().requires_grad_()
+    y = flag_gems.mean_dim(x, 1, True, dtype=torch.float32)
+    ref = torch.mean(point, 1, keepdim=True)
+    torch.testing.assert_close(y.cpu(), ref.float(), rtol=1e-5, atol=1e-5)
+    seed = torch.randn_like(y)
+    before = seed.clone()
+    for dy in (seed, torch.zeros_like(seed), seed):
+        (dx,) = torch.autograd.grad(y, x, dy, retain_graph=True)
+        (gold,) = torch.autograd.grad(ref, point, dy.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(dx.cpu(), gold.to(dtype))
+        assert torch.equal(seed, before)

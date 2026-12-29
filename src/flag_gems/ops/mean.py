@@ -570,7 +570,10 @@ def _mean_dim_comm(ctx, inp, dim, keepdim, *, dtype, out=None):
                     VEC_SIZE = 1
                     BLOCK_SIZE_K = min(triton.next_power_of_2(K), 512)
                 grid = (M, triton.cdiv(K, BLOCK_SIZE_K * VEC_SIZE))
-                mean_dim_kernel_non_inner_vec[grid](
+                launch_reduction(
+                    ctx,
+                    mean_dim_kernel_non_inner_vec,
+                    grid,
                     out,
                     inp,
                     M,
