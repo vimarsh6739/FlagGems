@@ -22,8 +22,9 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.ops import weight_norm_interface, weight_norm_interface_backward
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry, tl_extra_shim
+from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.vtc_norm import norm_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -39,9 +40,9 @@ def weight_norm_except_dim_kernel(
     norm,
     v,
     g,
-    v_shape0,
+    v_shape0: tl.constexpr,
     v_shape1,
-    v_shape2,
+    v_shape2: tl.constexpr,
     eps,
     BLOCK_ROW_SIZE: tl.constexpr,
     BLOCK_COL_SIZE: tl.constexpr,
@@ -62,13 +63,13 @@ def weight_norm_except_dim_kernel(
         mask = m_idx < v_shape0 and row_mask
 
         v_offsets = m_idx * v_shape1 * v_shape2 + n_idx * v_shape2 + k_idx
-        v_value = tl.load(v + v_offsets, mask=mask)
+        v_value = tl.load(v + v_offsets, mask=mask, other=0.0)
         v_block += v_value * v_value
     v_sum = tl.sum(v_block, axis=1) + eps
     v_norm = tl.sqrt(v_sum[:, None])
     tl.store(norm + row_offset, v_norm, mask=row_mask)
 
-    g_value = tl.load(g + row_offset, mask=row_mask)
+    g_value = tl.load(g + row_offset, mask=row_mask, other=0.0)
     for base in range(0, v_shape0 * v_shape2, BLOCK_COL_SIZE):
         col_offset = base + tid_n
         m_idx = col_offset // v_shape2
@@ -78,78 +79,9 @@ def weight_norm_except_dim_kernel(
         mask = m_idx < v_shape0 and row_mask
 
         v_offsets = m_idx * v_shape1 * v_shape2 + n_idx * v_shape2 + k_idx
-        v_value = tl.load(v + v_offsets, mask=mask)
+        v_value = tl.load(v + v_offsets, mask=mask, other=0.0)
         out = v_value * g_value / v_norm
         tl.store(output + v_offsets, out, mask=mask)
-
-
-@libentry()
-@triton.autotune(
-    configs=runtime.get_tuned_config("weight_norm_kernel"),
-    key=["v_shape0", "v_shape1", "v_shape2"],
-)
-@triton.jit(do_not_specialize=["eps"])
-def weight_norm_except_dim_bwd_kernel(
-    v_grad,
-    g_grad,
-    grad,
-    v,
-    g,
-    norm,
-    v_shape0,
-    v_shape1,
-    v_shape2,
-    eps,
-    BLOCK_ROW_SIZE: tl.constexpr,
-    BLOCK_COL_SIZE: tl.constexpr,
-):
-    tid_m = tl.arange(0, BLOCK_ROW_SIZE)[:, None]
-    pid = ext.program_id(axis=0) * BLOCK_ROW_SIZE
-    row_offset = pid + tid_m
-    row_mask = row_offset < v_shape1
-
-    g_value = tl.load(g + row_offset, mask=row_mask).to(tl.float32)
-    norm_value = tl.load(norm + row_offset, mask=row_mask).to(tl.float32)
-
-    tid_n = tl.arange(0, BLOCK_COL_SIZE)[None, :]
-
-    # norm_value is already sqrt(sum(v^2) + eps) from forward, safe to divide directly
-    norm_1 = 1 / norm_value
-    norm_cu = tl_extra_shim.pow(norm_value, 3)
-
-    v_block = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
-    for base in range(0, v_shape0 * v_shape2, BLOCK_COL_SIZE):
-        col_offset = base + tid_n
-        m_idx = col_offset // v_shape2
-        n_idx = row_offset
-        k_idx = col_offset % v_shape2
-
-        mask = m_idx < v_shape0 and row_mask
-
-        v_offsets = m_idx * v_shape1 * v_shape2 + n_idx * v_shape2 + k_idx
-        v_value = tl.load(v + v_offsets, mask=mask).to(tl.float32)
-        grad_value = tl.load(grad + v_offsets, mask=mask).to(tl.float32)
-        v_block += v_value * grad_value
-    vw_sum = tl.sum(v_block, axis=1)[:, None]
-
-    for base in range(0, v_shape0 * v_shape2, BLOCK_COL_SIZE):
-        col_offset = base + tid_n
-        m_idx = col_offset // v_shape2
-        n_idx = row_offset
-        k_idx = col_offset % v_shape2
-
-        mask = m_idx < v_shape0 and row_mask
-
-        v_offsets = m_idx * v_shape1 * v_shape2 + n_idx * v_shape2 + k_idx
-        v_value = tl.load(v + v_offsets, mask=mask).to(tl.float32)
-        grad_value = tl.load(grad + v_offsets, mask=mask).to(tl.float32)
-        # v_grad = g * (grad / norm - v * <v, grad> / norm^3)
-        v_grad_value = g_value * (grad_value * norm_1 - v_value * vw_sum / norm_cu)
-        tl.store(v_grad + v_offsets, v_grad_value, mask=mask)
-
-    # g_grad = <v, grad> / norm
-    g_grad_value = vw_sum * norm_1
-    tl.store(g_grad + row_offset, g_grad_value, mask=row_mask)
 
 
 def weight_norm_except_dim(v, g, dim):
@@ -181,28 +113,18 @@ def weight_norm_except_dim(v, g, dim):
 
 def weight_norm_except_dim_backward(grad, v, g, norm, dim):
     logger.debug("GEMS WEIGHT_NORM_EXCEPT_DIM_BACKWARD")
-    grad = grad.contiguous()
-    v_grad = torch.empty_like(v)
-    g_grad = torch.empty_like(g)
-    v_shape = [
-        math.prod(v.shape[:dim]),
-        v.shape[dim],
-        math.prod(v.shape[dim + 1 :]),
-    ]
-
-    grid = lambda META: (triton.cdiv(v_shape[1], META["BLOCK_ROW_SIZE"]),)
-    with torch_device_fn.device(v.device):
-        weight_norm_except_dim_bwd_kernel[grid](
-            v_grad,
-            g_grad,
-            grad,
-            v,
-            g,
-            norm,
-            *v_shape,
-            eps=torch.finfo(torch.float32).tiny,
-        )
-    return v_grad, g_grad
+    shape = (math.prod(v.shape[:dim]), v.shape[dim], math.prod(v.shape[dim + 1 :]))
+    grid = lambda meta: (triton.cdiv(shape[1], meta["BLOCK_ROW_SIZE"]),)
+    return norm_vjp(
+        weight_norm_except_dim_kernel,
+        grid,
+        grad,
+        norm,
+        v,
+        g,
+        *shape,
+        torch.finfo(torch.float32).tiny,
+    )
 
 
 class WeightNorm(torch.autograd.Function):

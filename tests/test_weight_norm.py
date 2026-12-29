@@ -73,3 +73,28 @@ def test_weight_norm(shape, dtype, dim):
     utils.gems_assert_close(
         res_g_grad, ref_g_grad, dtype, reduce_dim=reduce_size, equal_nan=True
     )
+
+
+@pytest.mark.weight_norm
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_weight_norm_middle_vjp(dtype):
+    dim = 1
+    v = torch.randn(7, 11, 13, dtype=dtype, device=flag_gems.device, requires_grad=True)
+    g = torch.randn(
+        [v.shape[i] if i == dim else 1 for i in range(3)],
+        dtype=dtype,
+        device=v.device,
+        requires_grad=True,
+    )
+    y = flag_gems.weight_norm(v, g, dim)
+    rv, rg = [t.detach().cpu().double().requires_grad_() for t in (v, g)]
+    reduced = tuple(i for i in range(3) if i != dim)
+    ref = rv * rg / torch.linalg.vector_norm(rv, dim=reduced, keepdim=True)
+    dy = torch.randn_like(y)
+    for seed in (dy, torch.zeros_like(dy), dy):
+        actual = torch.autograd.grad(y, (v, g), seed, retain_graph=True)
+        gold = torch.autograd.grad(
+            ref, (rv, rg), seed.cpu().double(), retain_graph=True
+        )
+        for grad, expected in zip(actual, gold):
+            torch.testing.assert_close(grad.cpu(), expected.to(dtype))
