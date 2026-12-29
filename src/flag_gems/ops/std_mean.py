@@ -331,18 +331,21 @@ def _std_mean_non_inner_kernel(
     out_std,
     out_mean,
     M,
-    N,
+    N: tl.constexpr,
     K,
     denominator,
     denominator_low_bits,
     denominator_high_bits,
     USE_FP64_DENOMINATOR: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    WIDE: tl.constexpr = False,
 ):
     """Reduce one non-inner dimension without materializing a transpose."""
     pid_m = ext.program_id(0)
     pid_k = ext.program_id(1)
-    compute_dtype = tl.float64 if inp.type.element_ty == tl.float64 else tl.float32
+    compute_dtype = (
+        tl.float64 if WIDE or inp.type.element_ty == tl.float64 else tl.float32
+    )
     denominator = _decode_denominator(
         denominator,
         denominator_low_bits,
@@ -353,7 +356,12 @@ def _std_mean_non_inner_kernel(
     k_offsets = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
     k_mask = k_offsets < K
     base = pid_m * N * K + k_offsets
-    shift = tl.load(inp + base, mask=k_mask, other=0.0).to(compute_dtype)
+    # A fixed origin in wide arithmetic avoids accumulating cancelling
+    # adjoints at the first value of each column or block.
+    if WIDE:
+        shift = tl.zeros((BLOCK_K,), tl.float64)
+    else:
+        shift = tl.load(inp + base, mask=k_mask, other=0.0).to(compute_dtype)
 
     delta_sum = tl.zeros((BLOCK_K,), dtype=compute_dtype)
     value_sum = tl.zeros((BLOCK_K,), dtype=compute_dtype)
@@ -2310,7 +2318,23 @@ def _reverse_moments(x, dims, n, denom, saved):
         d = dims[0]
         k = math.prod(x.shape[d + 1 :])
         if k > 1:
-            raise NotImplementedError("Expected a row reduction")
+            if complex_input:
+                raise NotImplementedError("Expected a real input")
+            kernel = _std_mean_non_inner_kernel
+            tile = min(triton.next_power_of_2(k), _NON_INNER_BLOCK_SIZE)
+            outer = m // k
+            return _moment_reverse(
+                kernel,
+                (outer, triton.cdiv(k, tile)),
+                point,
+                saved,
+                outer,
+                n,
+                k,
+                *denom,
+                tile,
+                True,
+            )
     else:
         raise NotImplementedError("Expected a single reduced axis")
     if complex_input:

@@ -1040,7 +1040,9 @@ def test_kunlun_std_mean_backward_group_layout_fp64(
     )
 
 
-@pytest.mark.parametrize("shape,dim,dtype", [((5, 73), 1, torch.float32)])
+@pytest.mark.parametrize(
+    "shape,dim,dtype", [((5, 73), 1, torch.float32), ((32, 64, 128), 1, torch.float32)]
+)
 def test_vtc_std_mean(shape, dim, dtype):
     from flag_gems.ops.std_mean import std_mean_correction_vtc
 
