@@ -295,7 +295,16 @@ def l0_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
 @libentry()
 @triton.autotune(configs=runtime.get_tuned_config("vector_norm"), key=["M", "N"])
 @triton.jit(do_not_specialize=["ord"])
-def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+def v_norm_kernel(
+    X,
+    Out,
+    M,
+    N,
+    ord,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    UNIT: tl.constexpr = False,
+):
     pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     X = X + pid * N
     Out = Out + pid
@@ -316,9 +325,15 @@ def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexp
         a = tl.load(X + cols, mask, other=0.0).to(acc_dtype)
         # Masked lanes load as 0.0; for negative orders tl_extra_shim.pow(0, ord) is +inf
         # and would corrupt the reduction (issue #4600), so exclude them.
-        _sum += tl.where(mask, tl_extra_shim.pow(tl.abs(a), ord_f), 0.0)
+        if UNIT:
+            _sum += _norm_abs(a)
+        else:
+            _sum += tl.where(mask, tl_extra_shim.pow(tl.abs(a), ord_f), 0.0)
     sum = tl.sum(_sum, axis=1)
-    out = tl_extra_shim.pow(sum, (1 / ord).to(acc_dtype))[:, None]
+    if UNIT:
+        out = sum[:, None]
+    else:
+        out = tl_extra_shim.pow(sum, (1 / ord).to(acc_dtype))[:, None]
     tl.store(Out, out, row_mask)
 
 
@@ -611,7 +626,7 @@ def _vector_norm_impl(x, ord, dim, keepdim, dtype):
             elif ord == 0:
                 l0_norm_kernel[grid](x, out, M, N)
             else:
-                v_norm_kernel[grid](x, out, M, N, ord)
+                v_norm_kernel[grid](x, out, M, N, ord, UNIT=ord == 1)
     norm = out
     if not keepdim:
         out = out.squeeze(dim=dim)
@@ -761,6 +776,7 @@ def _norm_rows_vjp(x, y, grad, p, rows, n):
         2: l2_norm_kernel,
         float("inf"): max_norm_kernel,
         -float("inf"): min_norm_kernel,
+        1: v_norm_kernel,
     }
     if p not in available:
         raise NotImplementedError(f"No row-wise VTC norm for order {p}")
@@ -772,9 +788,19 @@ def _norm_rows_vjp(x, y, grad, p, rows, n):
         block = triton.next_power_of_2(n)
         if block > 65536:
             raise NotImplementedError("VTC extrema need one tile for equal ties")
-
+    extra, opts = ((p,), dict(UNIT=True)) if p == 1 else ((), {})
     return _norm_pullback(
-        available[p], (rows,), x, y, grad, rows, n, BLOCK_M=1, BLOCK_N=block
+        available[p],
+        (rows,),
+        x,
+        y,
+        grad,
+        rows,
+        n,
+        *extra,
+        **opts,
+        BLOCK_M=1,
+        BLOCK_N=block,
     )
 
 
