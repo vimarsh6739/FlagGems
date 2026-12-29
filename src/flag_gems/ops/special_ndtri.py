@@ -18,11 +18,13 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.kernel_utils import strided_offset
+from flag_gems.utils.vtc import pack_operand
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +47,7 @@ _NINF = tl.constexpr(float("-inf"))
 
 
 @triton.jit
-def _ndtri_math(p):
+def _ndtri_math(p, PORTABLE: tl.constexpr = False):
     if p.dtype == tl.float64:
         return tl_extra_shim.normcdfinv(p)
 
@@ -97,16 +99,31 @@ def _ndtri_math(p):
 
     x = tl.where(pp >= 0.03125, cen, tail)
     # neither rational form reaches the exact end points by itself
+    if PORTABLE:
+        # Keep the signed log singularities active. The original
+        # constant endpoint values would hide the divergent slope.
+        return tl.where(pp == 0.0, s * tl.log(pp), x)
     x = tl.where(p == 0.0, _NINF, x)
     x = tl.where(p == 1.0, _INF, x)
     return x
 
 
 @triton.jit
-def _ndtri_flat_kernel(x_ptr, out_ptr, n, BLOCK: tl.constexpr, EVEN: tl.constexpr):
+def _ndtri_flat_kernel(
+    x_ptr,
+    out_ptr,
+    n,
+    BLOCK: tl.constexpr,
+    EVEN: tl.constexpr,
+    ONE_TILE: tl.constexpr = False,
+):
     pid = tl.program_id(0)
     step = tl.num_programs(0) * BLOCK
-    for base in range(pid * BLOCK, n, step):
+    # The reverse grid covers all tiles. A static trip count
+    # avoids a data-dependent bound on the generated tape.
+    stop = 1 if ONE_TILE else tl.cdiv(n - pid * BLOCK, step)
+    for tile in range(stop):
+        base = pid * BLOCK + tile * step
         offs = base + tl.arange(0, BLOCK)
         if EVEN:
             # every tile is full (n % BLOCK == 0): drop the per-element compare
@@ -116,11 +133,11 @@ def _ndtri_flat_kernel(x_ptr, out_ptr, n, BLOCK: tl.constexpr, EVEN: tl.constexp
             # measured tile body, so this is where the element cost lives.
             offs = tl.max_contiguous(tl.multiple_of(offs, BLOCK), BLOCK)
             p = tl.load(x_ptr + offs)
-            tl.store(out_ptr + offs, _ndtri_math(p))
+            tl.store(out_ptr + offs, _ndtri_math(p, ONE_TILE))
         else:
             mask = offs < n
             p = tl.load(x_ptr + offs, mask=mask)
-            tl.store(out_ptr + offs, _ndtri_math(p), mask=mask)
+            tl.store(out_ptr + offs, _ndtri_math(p, ONE_TILE), mask=mask)
 
 
 @triton.jit
@@ -364,3 +381,55 @@ def special_ndtri(self):
 
 
 special_ndtri.attaches_autograd = True
+
+
+class _NdtriVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return _special_ndtri_forward(x)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (x,) = ctx.saved_tensors
+        g = pack_operand(grad)
+        dx = torch.zeros_like(x)
+        count = x.numel()
+        if count:
+            _, block = _pick(count, x.dtype)
+            if dx.stride() != x.stride() or x.ndim > 8:
+                x = pack_operand(x)
+                dx = torch.zeros_like(x)
+            if x.is_contiguous():
+                kernel = _ndtri_flat_kernel
+                params = (count % block == 0,)
+
+            with torch_device_fn.device(x.device):
+                rev = vtc.autodiff(
+                    kernel,
+                    fast_math=True,
+                    strong_zero=True,
+                    zeroed_grad_args=("x_ptr",),
+                )
+                grid = (triton.cdiv(count, block),)
+                args = (block, *params) if x.is_contiguous() else (*params, block)
+                rev[grid](
+                    vtc.Duplicated(x, dx),
+                    vtc.DuplicatedNoNeed.from_seed(g),
+                    count,
+                    *args,
+                    True,
+                    num_warps=_WARPS,
+                )
+        return dx
+
+
+def special_ndtri_vtc(x):
+    """FP32 polynomial path with the input in place of the saved quantile."""
+    if x.dtype != torch.float32:
+        raise NotImplementedError("VTC requires the polynomial FP32 quantile")
+
+    if not x.is_contiguous():
+        raise NotImplementedError("strided VTC quantile")
+
+    return _NdtriVTC.apply(x.resolve_neg())

@@ -204,3 +204,59 @@ def test_special_ndtri_forward_only_override(monkeypatch):
         cpu = torch.tensor([0.5], requires_grad=True, device="cpu")
         assert torch.special.ndtri(cpu).grad_fn is not None
     utils.gems_assert_close(actual, expected, x.dtype)
+
+
+@pytest.mark.special_ndtri_backward
+@pytest.mark.parametrize("strided", [False])
+def test_vtc_special_ndtri(strided):
+    from flag_gems.ops.special_ndtri import special_ndtri_vtc
+
+    x = torch.linspace(0.005, 0.995, 1333, device=flag_gems.device).reshape(31, 43)
+    if strided:
+        x = x.t()
+    x.requires_grad_()
+    before = x.detach().clone()
+    r = x.detach().cpu().double().requires_grad_()
+    y = special_ndtri_vtc(x)
+    z = torch.special.ndtri(r)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=3e-6, atol=2e-6)
+    g = torch.sin(x.detach() * 9.0) - 0.25
+    for seed in (g, torch.zeros_like(g), -g, g):
+        saved = seed.clone()
+        (got,) = torch.autograd.grad(y, x, seed, retain_graph=True)
+        (want,) = torch.autograd.grad(z, r, seed.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(got.cpu(), want.float(), rtol=3e-6, atol=2e-6)
+        assert torch.equal(seed, saved)
+        assert torch.equal(x, before)
+
+
+@pytest.mark.special_ndtri_backward
+def test_vtc_special_ndtri_edges():
+    from flag_gems.ops.special_ndtri import special_ndtri_vtc
+
+    x = torch.tensor(
+        [
+            0.0,
+            1.0,
+            -1.0,
+            2.0,
+            float("nan"),
+            1e-5,
+            1e-12,
+            1e-20,
+            1.206129e-31,
+            1e-38,
+            0.03125,
+        ],
+        device=flag_gems.device,
+        requires_grad=True,
+    )
+    r = x.detach().cpu().double().requires_grad_()
+    y = special_ndtri_vtc(x)
+    z = torch.special.ndtri(r)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=3e-6, atol=2e-6, equal_nan=True)
+    (got,) = torch.autograd.grad(y.sum(), x)
+    (want,) = torch.autograd.grad(z.sum(), r)
+    torch.testing.assert_close(
+        got.cpu(), want.float(), rtol=2e-5, atol=0.0, equal_nan=True
+    )
