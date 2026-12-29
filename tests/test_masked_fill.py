@@ -414,3 +414,37 @@ def test_masked_fill_complex_aliasing_device_scalar_is_snapshotted(value_view):
     )
     assert actual is actual_input
     utils.gems_assert_equal(actual_base, expected_base)
+
+
+@pytest.mark.parametrize("cplx,tensor", [(False, False)])
+def test_vtc_masked_fill(cplx, tensor):
+    from flag_gems.ops.masked_fill import masked_fill, masked_fill_vjp
+
+    torch.manual_seed(556)
+    dtype = torch.complex64 if cplx else torch.float32
+    dtype64 = torch.complex128 if cplx else torch.float64
+    x = torch.randn(7, 79, dtype=dtype, device=flag_gems.device)
+    mask = torch.rand(7, 1, device=x.device) > 0.25
+    value = complex(-1.625, 0.25) if cplx else 0.375
+    a = x.cpu().to(dtype64).requires_grad_()
+    if tensor:
+        value = x.new_tensor(value)
+        b = value.cpu().to(dtype64).requires_grad_(not cplx)
+    else:
+        b = value
+    old = [x.clone(), mask.clone()]
+    y = masked_fill(x, mask, value)
+    z = torch.masked_fill(a, mask.cpu(), b)
+    torch.testing.assert_close(y.cpu(), z.to(dtype), rtol=0, atol=0)
+    seed = torch.randn(79, 7, device=x.device, dtype=dtype).T
+    before = seed.clone()
+    more = tensor and not cplx
+    expected = torch.autograd.grad(z, (a, b) if more else (a,), seed.cpu().to(dtype64))
+    for g in (seed, torch.zeros_like(seed), seed):
+        grad = masked_fill_vjp(g, x, mask, value, value_grad=more)
+        actual = grad if more else (grad,)
+        for v, w in zip(actual, expected):
+            target = w.to(dtype) if g is seed else torch.zeros_like(w, dtype=dtype)
+            torch.testing.assert_close(v.cpu(), target, rtol=3e-6, atol=1e-6)
+    assert torch.equal(before, seed)
+    assert all(torch.equal(a, b) for a, b in zip((x, mask), old))

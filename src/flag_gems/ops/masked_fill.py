@@ -23,6 +23,7 @@ import triton.language as tl
 from flag_gems.ops.clone import clone
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, pointwise_dynamic
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -302,3 +303,21 @@ def masked_fill(inp, mask, value):
 def masked_fill_(inp, mask, value):
     logger.debug("GEMS MASKED_FILL_")
     return _masked_fill(inp, mask, value, out=inp)
+
+
+def masked_fill_vjp(grad, inp, mask, value, *, value_grad=False):
+    """Pull back the functional fill over the expanded input shape.
+
+    A differentiable device value can also receive the scalar reduction.
+    """
+    shape = torch.broadcast_shapes(inp.shape, mask.shape)
+    point = inp.new_zeros(shape)
+
+    if not inp.is_floating_point():
+        raise TypeError("Expected floating inputs")
+    if isinstance(value, torch.Tensor):
+        raise NotImplementedError("Expected a host scalar")
+    if value_grad:
+        raise TypeError("A host scalar has no tensor gradient")
+    payload, bits = _scalar_payload(value, inp.dtype)
+    return pointwise_vjp(masked_fill_kernel, grad, point, mask, payload, bits)[0]
