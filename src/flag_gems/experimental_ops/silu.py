@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import unary_vjp
+
 
 @triton.jit
 def silu_kernel(
@@ -117,3 +119,10 @@ def silu_out(*args, **kwargs):
 
     _silu_impl(x, out)
     return out
+
+
+def primal_vjp(grad, x):
+    """Differentiate the contiguous CUDA specialization at x."""
+    return unary_vjp(
+        silu_kernel, grad, x, COMPUTE_IN_FP32=x.dtype in (torch.float16, torch.bfloat16)
+    )

@@ -77,3 +77,9 @@ def test_vtc_arctanh(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_sigmoid(dtype):
     _check("sigmoid", dtype)
+
+
+@pytest.mark.silu
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_silu(dtype):
+    _check("silu", dtype)
