@@ -472,3 +472,69 @@ def test_sparse_addmm_backward_inference_unchanged(dtype):
         )
     atol = 2e-2 if dtype in (torch.float16, torch.bfloat16) else 1e-4
     utils.gems_assert_close(out, ref.to(dtype), dtype, atol=atol)
+
+
+@pytest.mark.sparse_addmm_backward
+@pytest.mark.parametrize("layout", ["csr", "coo", "csc"])
+@pytest.mark.parametrize("kind", ["full", "vector", "scalar", "row", "col"])
+def test_vtc_sparse_addmm(layout, kind):
+    device = flag_gems.device
+    dense = torch.tensor(
+        [[1.0, 0.0, 2.0], [0.0, 0.0, 0.0], [0.0, -0.5, 0.0], [2.0, 1.0, 3.0]],
+        device=device,
+    )
+    if layout == "csr":
+        mat = dense.to_sparse_csr()
+    elif layout == "csc":
+        mat = dense.to_sparse_csc()
+    else:
+        mat = dense.to_sparse_coo()
+    n = 289
+    shapes = dict(full=(4, n), vector=(n,), scalar=(), row=(1, n), col=(4, 1))
+    bias = torch.randn(shapes[kind], device=device)
+    w = torch.randn(n, 3, device=device).T
+    inputs = (bias, dense, w)
+    snapshots = [x.clone() for x in inputs]
+    b, x, y = [t.cpu().double().requires_grad_() for t in inputs]
+    expected = torch.addmm(b, x, y, beta=-0.75, alpha=1.25)
+    out = flag_gems._sparse_addmm(bias, mat, w, beta=-0.75, alpha=1.25)
+    torch.testing.assert_close(out.cpu().double(), expected, rtol=3e-6, atol=1e-6)
+    g = torch.randn_like(out)
+    for needs in [(1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 1)]:
+        for seed in (g, torch.zeros_like(g), -g, g):
+            old = seed.clone()
+            grads = flag_gems.sparse_addmm_backward(
+                seed, bias, mat, w, beta=-0.75, alpha=1.25, needs_input_grad=needs
+            )
+            db, dx, dw = torch.autograd.grad(
+                expected, (b, x, y), seed.cpu().double(), retain_graph=True
+            )
+            for i, (res, ref) in enumerate(zip(grads, (db, dx * (x != 0), dw))):
+                if not needs[i]:
+                    assert res is None
+                    continue
+                if i == 1:
+                    assert res.layout == mat.layout
+                    res = res.to_dense()
+                torch.testing.assert_close(
+                    res.cpu().double(), ref, rtol=3e-6, atol=3e-5
+                )
+            assert torch.equal(seed, old)
+            for inp, prior in zip(inputs, snapshots):
+                assert torch.equal(inp, prior)
+            assert torch.equal(mat.to_dense(), dense)
+
+
+@pytest.mark.sparse_addmm_backward
+@pytest.mark.parametrize("k", [0, 4])
+def test_vtc_sparse_addmm_empty_bias_seed_alias(k):
+    device = flag_gems.device
+    bias = torch.randn(3, 7, device=device)
+    old = bias.clone()
+    mat = torch.zeros(3, k, device=device).to_sparse_csr()
+    w = torch.randn(k, 7, device=device)
+    db, dx, dw = flag_gems.sparse_addmm_backward(bias, bias, mat, w, beta=0.5)
+    assert torch.equal(bias, old)
+    assert torch.equal(db, old * 0.5)
+    assert dx.values().numel() == 0
+    assert torch.count_nonzero(dw) == 0

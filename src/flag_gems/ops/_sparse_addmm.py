@@ -59,6 +59,7 @@ def _sparse_addmm_kernel(
     HAS_BIAS: tl.constexpr,
     IS_FP64: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    BOUND: tl.constexpr = 0,
 ):
     """One program per (row, column block) of the dense output.
 
@@ -78,7 +79,13 @@ def _sparse_addmm_kernel(
     if HAS_SPARSE:
         start = tl.load(crow_ptr + row64).to(tl.int64)
         end = tl.load(crow_ptr + row64 + 1).to(tl.int64)
-        for e in range(start, end):
+        length = end - start
+        if BOUND:
+            # Valid CSR rows have at most K entries. Bound the reverse
+            # loop without changing which stored products contribute.
+            length = tl.minimum(length, BOUND)
+        for offset in range(length):
+            e = start + offset
             c = tl.load(col_ptr + e).to(tl.int64)
             v = tl.load(val_ptr + e).to(acc_dtype)
             b = tl.load(
