@@ -263,7 +263,16 @@ def test_masked_select_backward_conjugated_grad(dtype):
     _assert_matches_reference(grad, inp, mask)
 
 
-@pytest.mark.parametrize("shape,mask_shape", [((5, 31), (1, 31)), ((1, 32), (128, 32))])
+@pytest.mark.parametrize(
+    "shape,mask_shape",
+    [
+        ((5, 31), (1, 31)),
+        ((1, 32), (128, 32)),
+        ((1, 128), (129, 128)),
+        ((65539,), (65539,)),
+        ((1048579,), (1048579,)),
+    ],
+)
 def test_vtc_masked_select(shape, mask_shape):
     from flag_gems.ops.masked_select import masked_select, masked_select_vjp
 
