@@ -248,7 +248,7 @@ def _restore_registrar_state():
 
 
 @pytest.mark.binary_cross_entropy_with_logits_backward
-@pytest.mark.parametrize("weighted, positive", [(False, False)])
+@pytest.mark.parametrize("weighted, positive", [(False, False), (True, False)])
 @pytest.mark.parametrize("active", [(0,), (1,), (0, 1)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_logits_vtc(dtype, active, weighted, positive):

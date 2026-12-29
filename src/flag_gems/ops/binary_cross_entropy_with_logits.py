@@ -243,6 +243,9 @@ class BCEWithLogitsFunction(torch.autograd.Function):
         if weight is None and pos_weight is None:
             fn = binary_cross_entropy_with_logits_kernel
             params = ()
+        elif weight is not None and pos_weight is None:
+            fn = binary_cross_entropy_with_logits_weight_kernel
+            params = (weight,)
         else:
             fn = None
         if fn is not None:
