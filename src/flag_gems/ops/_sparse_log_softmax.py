@@ -141,8 +141,9 @@ def _lse_exp(x, BOUND: tl.constexpr):
 def _bf_1(T, HALF: tl.constexpr, BLOCK: tl.constexpr):
     """One butterfly stage: pair the two halves of the leading axis and add."""
     x = tl.reshape(T, (2, HALF, BLOCK))
-    a, b = tl.split(tl.permute(x, (1, 2, 0)))
-    return a + b
+    # Reduce exactly two terms at each step, keeping offset-halving
+    # order while avoiding a split with no reverse rule.
+    return tl.sum(x, axis=0)
 
 
 @triton.jit
@@ -154,6 +155,8 @@ def _bfly(T, N: tl.constexpr, BLOCK: tl.constexpr):
     """
     if N <= 1:
         return T
+    elif N == 128:
+        return _bfly(_bf_1(T, 64, BLOCK), 64, BLOCK)
     elif N == 2:
         return _bf_1(T, 1, BLOCK)
     elif N == 4:
@@ -192,6 +195,8 @@ def _lse_dense(
     NP2R: tl.constexpr,
     SMALL: tl.constexpr,
     BLOCK_CI: tl.constexpr,
+    BOUND: tl.constexpr = 0,
+    STABILIZER=None,
 ):
     """Case A: per stored row, log-sum-exp over the dense reduce axis.
 
@@ -216,8 +221,11 @@ def _lse_dense(
             x = raw.to(tl.float32).to(tl.float64) if VIA32 else raw.to(tl.float64)
         else:
             x = raw.to(tl.float32)
-        mx = tl.max(tl.where(rmask, x, float("-inf")), axis=0)
-        e = tl.where(rmask, _ld.exp(x - mx[None, :]), 0.0)
+        shift = x
+        if BOUND:
+            shift = tl.load(STABILIZER + ptr, mask=rmask, other=0.0)
+        mx = tl.max(tl.where(rmask, shift, float("-inf")), axis=0)
+        e = tl.where(rmask, _lse_exp(x - mx[None, :], BOUND), 0.0)
         s = _bfly(e, NP2R, BLOCK_CI)
         ls = tl.log(s)
         tl.store(OUT + ptr, (tl.where(rmask, x, 0.0) - mx[None, :]) - ls, mask=rmask)
@@ -226,8 +234,9 @@ def _lse_dense(
             mx = tl.full([BLOCK_CI], float("-inf"), dtype=tl.float64)
         else:
             mx = tl.full([BLOCK_CI], float("-inf"), dtype=tl.float32)
-        for r in range(0, R):
-            raw = tl.load(V + base + r * INNER, mask=m, other=float("-inf"))
+        for r in range(0, BOUND if BOUND else R):
+            source = STABILIZER if BOUND else V
+            raw = tl.load(source + base + r * INNER, mask=m, other=float("-inf"))
             if F64:
                 x = raw.to(tl.float32).to(tl.float64) if VIA32 else raw.to(tl.float64)
             else:
@@ -237,15 +246,15 @@ def _lse_dense(
             s = tl.zeros([BLOCK_CI], dtype=tl.float64)
         else:
             s = tl.zeros([BLOCK_CI], dtype=tl.float32)
-        for r in range(0, R):
+        for r in range(0, BOUND if BOUND else R):
             raw = tl.load(V + base + r * INNER, mask=m, other=0.0)
             if F64:
                 x = raw.to(tl.float32).to(tl.float64) if VIA32 else raw.to(tl.float64)
             else:
                 x = raw.to(tl.float32)
-            s += _ld.exp(x - mx)
+            s += _lse_exp(x - mx, BOUND)
         ls = tl.log(s)
-        for r in range(0, R):
+        for r in range(0, BOUND if BOUND else R):
             raw = tl.load(V + base + r * INNER, mask=m, other=0.0)
             if F64:
                 x = raw.to(tl.float32).to(tl.float64) if VIA32 else raw.to(tl.float64)
@@ -916,7 +925,11 @@ def _value_vjp(oval, dy, dim, sparse_dim, size, dense_shape, ginfo):
         grid = (nnz, outer)
         args = (red, n2, outer, f64, False)
     else:
-        raise ValueError("Expected contiguous log softmax groups")
+        oi = inner * outer
+        bci = 32 if red > 64 else 64 if red > 32 else _BLOCK_CI
+        kernel = _lse_dense
+        grid = (nnz, triton.cdiv(oi, bci))
+        args = (red, inner, oi, f64, False, n2, red <= 128, bci)
     reverse = vtc.autodiff(kernel, fast_math=True, zeroed_grad_args=("V",))
     # A finite maximum only shifts the logits. Keep this stabilizer
     # passive to avoid accumulating cancellation error in its lane.
@@ -985,7 +998,7 @@ class _SparseLogSoftmax(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
-        if ctx.dim >= ctx.sparse_dim and math.prod(ctx.size[ctx.dim + 1 :]) == 1:
+        if ctx.dim >= ctx.sparse_dim:
             return _log_softmax_vjp(ctx, grad_out)
         oval = ctx.saved_tensors[0]
         nnz = oval.shape[0]
