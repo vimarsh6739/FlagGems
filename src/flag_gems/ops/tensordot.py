@@ -19,12 +19,15 @@ import warnings
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.ops.mm import get_higher_dtype
+from flag_gems.ops.sum_to_size import sum_to_size
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.vtc import pack_operand
 
 logger = logging.getLogger(__name__)
 
@@ -368,53 +371,70 @@ class TensordotFunction(torch.autograd.Function):
 
         # Original (pre-broadcast) contracted sizes, used to reduce the grad
         # back to a size-1 axis after the matmul over the broadcast size.
-        self_orig_sizes = {d: self.shape[d] for d in dims_self}
-        other_orig_sizes = {d: other.shape[d] for d in dims_other}
-
-        # Broadcast contracted dims so both operands share matching sizes.
-        _, _, self_e, other_e = _resolve_contraction(self, other, dims_self, dims_other)
-
-        grad_self = None
-        grad_other = None
-
-        free_self = [d for d in range(self_e.ndim) if d not in dims_self]
-        free_other = [d for d in range(other_e.ndim) if d not in dims_other]
-
-        free_self_sizes = [self_e.shape[d] for d in free_self]
-        free_other_sizes = [other_e.shape[d] for d in free_other]
-        M = math.prod(free_self_sizes) if free_self_sizes else 1
-        N = math.prod(free_other_sizes) if free_other_sizes else 1
-        K = math.prod([self_e.shape[d] for d in dims_self]) if dims_self else 1
-
-        grad_2d = grad_output.reshape(M, N)
-
-        if ctx.needs_input_grad[0]:
-            b2d = other_e.permute(dims_other + free_other).contiguous().reshape(K, N)
-            grad_a2d = _matmul_2d(grad_2d, b2d.transpose(0, 1))
-            grad_self = grad_a2d.reshape(self_e.permute(free_self + dims_self).shape)
-            grad_self = grad_self.permute(
-                _invert_permutation(free_self + dims_self)
-            ).contiguous()
-            # Reduce over any contracted axis that was size 1 on self.
-            for d in dims_self:
-                if self_orig_sizes[d] == 1 and self_e.shape[d] != 1:
-                    grad_self = grad_self.sum(d, keepdim=True)
-
-        if ctx.needs_input_grad[1]:
-            a2d = self_e.permute(free_self + dims_self).contiguous().reshape(M, K)
-            grad_b2d = _matmul_2d(a2d.transpose(0, 1), grad_2d)
-            grad_other = grad_b2d.reshape(
-                other_e.permute(dims_other + free_other).shape
+        _, _, x, y = _resolve_contraction(self, other, dims_self, dims_other)
+        left = [d for d in range(x.ndim) if d not in dims_self]
+        right = [d for d in range(y.ndim) if d not in dims_other]
+        active = ctx.needs_input_grad[:2]
+        m = math.prod(x.shape[d] for d in left)
+        k = math.prod(x.shape[d] for d in dims_self)
+        n = math.prod(y.shape[d] for d in right)
+        if not m * n * k:
+            return tuple(
+                torch.zeros_like(t) if take else None
+                for t, take in zip((self, other), active)
+            ) + (None, None)
+        perms = (left + dims_self, dims_other + right)
+        a, b = x.permute(perms[0]), y.permute(perms[1])
+        # Accumulate contributions from different output tiles in the
+        # original dot's accumulator precision, including expanded axes.
+        dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+        with torch_device_fn.device(x.device):
+            u = pack_operand(a, dtype).view(m, k)
+            v = pack_operand(b, dtype).view(k, n)
+            seed = pack_operand(grad_output, dtype).view(m, n)
+            points = (u, v)
+            grads = [
+                torch.zeros_like(t) if need else None for t, need in zip(points, active)
+            ]
+            args = [
+                vtc.Duplicated(t, g) if g is not None else vtc.Const(t)
+                for t, g in zip(points, grads)
+            ]
+            names = tuple(name for name, take in zip(("A", "B"), active) if take)
+            fn = tensordot_mm_kernel.jit_function
+            reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=names)
+            # The tuned primal tile can exceed the shared memory budget
+            # with both transpose products live in a single reverse.
+            meta = {
+                "BLOCK_M": 32,
+                "BLOCK_N": 32,
+                "BLOCK_K": 32,
+                "GROUP_M": 8,
+                "IS_FP64": dtype == torch.float64,
+                "MANUAL_FP64": dtype == torch.float64
+                and runtime.device.vendor_name == "metax",
+            }
+            grid = (triton.cdiv(m, meta["BLOCK_M"]) * triton.cdiv(n, meta["BLOCK_N"]),)
+            reverse[grid](
+                *args,
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                m,
+                n,
+                k,
+                *u.stride(),
+                *v.stride(),
+                *seed.stride(),
+                **meta,
             )
-            grad_other = grad_other.permute(
-                _invert_permutation(dims_other + free_other)
-            ).contiguous()
-            # Reduce over any contracted axis that was size 1 on other.
-            for d in dims_other:
-                if other_orig_sizes[d] == 1 and other_e.shape[d] != 1:
-                    grad_other = grad_other.sum(d, keepdim=True)
-
-        return grad_self, grad_other, None, None
+            for i, (g, t, view, perm) in enumerate(
+                zip(grads, (self, other), (a, b), perms)
+            ):
+                if g is not None:
+                    g = g.view(view.shape).permute(_invert_permutation(perm))
+                    if g.shape != t.shape:
+                        g = sum_to_size(g, t.shape)
+                    grads[i] = pack_operand(g, t.dtype)
+            return tuple(grads) + (None, None)
 
 
 def tensordot(self, other, dims_self, dims_other):

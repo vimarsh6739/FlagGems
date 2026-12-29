@@ -340,3 +340,37 @@ def test_tensordot_backward(shape_a, shape_b, dims_a, dims_b, dtype):
         reduce_dim=_grad_reduce_dim(shape_b, dims_b, shape_a, dims_a),
         atol=1e-2,
     )
+
+
+@pytest.mark.tensordot
+@pytest.mark.parametrize("mask", [(True, True), (True, False), (False, True)])
+def test_vtc_tensordot(mask):
+    shapes = ((11, 3, 7), (3, 7, 19))
+    inputs = tuple(
+        torch.randn(s, device=flag_gems.device, requires_grad=req)
+        for s, req in zip(shapes, mask)
+    )
+    saved = tuple(t.detach().clone() for t in inputs)
+    refs = tuple(
+        t.detach().cpu().double().requires_grad_(req) for t, req in zip(inputs, mask)
+    )
+    dims = ([1, 2], [0, 1])
+    y = flag_gems.tensordot(*inputs, *dims)
+    out = torch.tensordot(*refs, dims=dims)
+    torch.testing.assert_close(y.cpu(), out.float(), rtol=3e-6, atol=3e-6)
+    seed = torch.randn_like(y)
+    for g in (seed, torch.zeros_like(seed), -seed, seed):
+        before = g.clone()
+        dx = torch.autograd.grad(
+            y, [t for t in inputs if t.requires_grad], g, retain_graph=True
+        )
+        want = torch.autograd.grad(
+            out,
+            [t for t in refs if t.requires_grad],
+            g.cpu().double(),
+            retain_graph=True,
+        )
+        for d, r in zip(dx, want):
+            torch.testing.assert_close(d.cpu(), r.float(), rtol=3e-6, atol=3e-6)
+        assert torch.equal(g, before)
+        assert all(torch.equal(t, b) for t, b in zip(inputs, saved))
