@@ -70,6 +70,8 @@ def _sparse_mm_reduce_impl_kernel(
     IS_FP64: tl.constexpr,
     REDUCE: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    BOUND: tl.constexpr = 0,
+    ARG=None,
 ):
     """One program per (row, column block) of the dense output.
 
@@ -90,23 +92,36 @@ def _sparse_mm_reduce_impl_kernel(
     start = tl.load(crow_ptr + row64).to(tl.int64)
     end = tl.load(crow_ptr + row64 + 1).to(tl.int64)
 
+    length = end - start
+    if BOUND:
+        # A valid CSR row has at most K entries. Expose the bound
+        # to reverse while keeping the exact dynamic trip count.
+        length = tl.minimum(length, BOUND)
     if REDUCE == _REDUCE_AMAX or REDUCE == _REDUCE_AMIN:
+        if ARG is not None:
+            # The backward-data API already supplies one winning
+            # entry per column, with nnz for an empty row.
+            winner = tl.load(ARG + row64 * N + rn, mask=rmask, other=-1)
         # Fold with tl.where so the first stored product seeds acc without a
         # dynamic branch; max/min over an empty row collapses to zero below.
-        for e in range(start, end):
+        for offset in range(length):
+            e = start + offset
             c = tl.load(col_ptr + e).to(tl.int64)
             v = tl.load(val_ptr + e).to(acc_dtype)
             b = tl.load(
                 mat2_ptr + c * stride_mat2_k + col_off, mask=rmask, other=0.0
             ).to(acc_dtype)
             p = b * v
-            if REDUCE == _REDUCE_AMAX:
+            if ARG is not None:
+                acc = tl.where(winner == e, p, acc)
+            elif REDUCE == _REDUCE_AMAX:
                 acc = tl.where(e == start, p, tl.maximum(acc, p))
             else:
                 acc = tl.where(e == start, p, tl.minimum(acc, p))
         acc = tl.where(start < end, acc, 0.0)
     else:
-        for e in range(start, end):
+        for offset in range(length):
+            e = start + offset
             c = tl.load(col_ptr + e).to(tl.int64)
             v = tl.load(val_ptr + e).to(acc_dtype)
             b = tl.load(

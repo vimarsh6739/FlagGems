@@ -535,3 +535,69 @@ def test_dispatch_reaches_gems_impl():
 
     assert calls["count"] == 1, "aten dispatch did not reach the Gems implementation"
     assert res_self.layout == torch.sparse_csr
+
+
+@pytest.mark.sparse_mm_reduce_impl_backward
+@pytest.mark.parametrize("reduce", ["sum", "mean", "amax", "amin"])
+def test_vtc_csr_reduce(reduce):
+    # Include an empty row, shared columns, two column tiles and
+    # exact ties between two stored products in the same row.
+    device = flag_gems.device
+    crow = torch.tensor([0, 0, 2, 3, 6], device=device)
+    col = torch.tensor([0, 2, 2, 0, 1, 3], device=device)
+    values = torch.tensor([1.0, 1.0, -2.0, 1.0, 3.0, -1.0], device=device)
+    weight = torch.randn(4, 271, device=device)
+    weight[2, :11] = weight[0, :11]
+    sparse = torch.sparse_csr_tensor(crow, col, values, size=(4, 4))
+    before = values.clone(), weight.clone()
+    ref_v = values.double().cpu().requires_grad_()
+    ref_w = weight.double().cpu().requires_grad_()
+    rows = []
+    for start, end in zip(crow[:-1].tolist(), crow[1:].tolist()):
+        terms = ref_v[start:end, None] * ref_w[col[start:end].cpu()]
+        if not len(terms) or reduce == "sum":
+            rows.append(terms.sum(0))
+        elif reduce == "mean":
+            rows.append(terms.mean(0))
+        elif reduce == "amax":
+            rows.append(terms.max(0).values)
+        else:
+            rows.append(terms.min(0).values)
+    expected = torch.stack(rows)
+    y, _ = flag_gems._sparse_mm_reduce_impl(sparse, weight, reduce)
+    torch.testing.assert_close(y.cpu().double(), expected, rtol=3e-6, atol=1e-6)
+    arg = (
+        _make_arg_out((crow, col, values), weight, reduce)
+        if reduce in ("amax", "amin")
+        else None
+    )
+    old_arg = arg.clone() if arg is not None else None
+    g = torch.randn_like(y)
+    for needs in [(True, False), (False, True), (True, True), (False, False)]:
+        for seed in (g, torch.zeros_like(g), -g, g):
+            old = seed.clone()
+            want = torch.autograd.grad(
+                expected, (ref_v, ref_w), seed.double().cpu(), retain_graph=True
+            )
+            dx, dy = flag_gems._sparse_mm_reduce_impl_backward(
+                sparse, seed, weight, reduce, arg, needs
+            )
+            if needs[0]:
+                assert torch.equal(dx.crow_indices(), crow)
+                assert torch.equal(dx.col_indices(), col)
+                torch.testing.assert_close(
+                    dx.values().cpu().double(), want[0], rtol=3e-6, atol=1e-5
+                )
+            else:
+                assert dx is None
+            if needs[1]:
+                torch.testing.assert_close(
+                    dy.cpu().double(), want[1], rtol=3e-6, atol=2e-6
+                )
+            else:
+                assert dy is None
+            assert torch.equal(old, seed)
+            assert torch.equal(before[0], values)
+            assert torch.equal(before[1], weight)
+            if arg is not None:
+                assert torch.equal(old_arg, arg)

@@ -18,12 +18,11 @@ import logging
 
 import torch
 import triton
-import triton.language as tl
+import vtc
 
 from flag_gems.ops.sparse_csr_tensor import sparse_csr_tensor
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import accumulation_dtype, contiguous_cast
 
 logger = logging.getLogger(__name__)
 
@@ -48,234 +47,59 @@ _REDUCE_CODES = {
 }
 
 
-@triton.jit
-def _row_of_entry(crow_ptr, e, M):
-    """Binary-search the CSR row pointer for the row owning entry ``e``.
+def _csr_vjp(crow, col, values, weight, grad, reduce, indices, needs):
+    from flag_gems.ops._sparse_mm_reduce_impl import _sparse_mm_reduce_impl_kernel
 
-    Doing this on device removes the per-call native ``repeat_interleave``
-    (and its ``sub``/``clamp_min`` helpers) that used to build a full COO row
-    index array of length ``nnz`` on every invocation.
-    """
-    # Upper-bound search: find the first row whose start is past ``e``; the
-    # owning row is one before it (crow[0] == 0 <= e for every stored entry).
-    lo = tl.zeros((), dtype=tl.int32)
-    hi = M
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if tl.load(crow_ptr + mid).to(tl.int64) <= e:
-            lo = mid + 1
-        else:
-            hi = mid
-    return (lo - 1).to(tl.int64)
-
-
-@libentry()
-@triton.jit
-def _sparse_mm_reduce_impl_bwd_val_kernel(
-    crow_ptr,
-    col_ptr,
-    weight_ptr,
-    grad_out_ptr,
-    grad_val_ptr,
-    N,
-    M,
-    stride_weight_k,
-    stride_weight_n,
-    stride_go_m,
-    stride_go_n,
-    IS_FP64: tl.constexpr,
-    IS_MEAN: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    """One program per nnz entry.
-
-    grad_val[e] = dot(weight[col[e], :], grad_out[row(e), :]), divided by the
-    row's stored nnz for ``mean``.  ``row`` comes from a precomputed COO row
-    index so no binary search over ``crow`` is needed.
-    """
-    e = ext.program_id(0).to(tl.int64)
-    row = _row_of_entry(crow_ptr, e, M)
-    col = tl.load(col_ptr + e).to(tl.int64)
-    acc_dtype = tl.float64 if IS_FP64 else tl.float32
-    noff = ext.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
-    nmask = noff < N
-    w = tl.load(
-        weight_ptr + col * stride_weight_k + noff * stride_weight_n,
-        mask=nmask,
-        other=0.0,
-    ).to(acc_dtype)
-    g = tl.load(
-        grad_out_ptr + row * stride_go_m + noff * stride_go_n,
-        mask=nmask,
-        other=0.0,
-    ).to(acc_dtype)
-    # The full dot product spans every N block: accumulate this block's
-    # partial sum atomically (grad_val[e] starts at zero).
-    val = tl.sum(w * g, axis=0)
-    if IS_MEAN:
-        # The row-nnz division is applied once per entry, not once per partial
-        # sum, so scale the partial by the total block count before the atomic.
-        start = tl.load(crow_ptr + row).to(acc_dtype)
-        end = tl.load(crow_ptr + row + 1).to(acc_dtype)
-        val = val / tl.maximum(end - start, 1.0)
-    tl.atomic_add(grad_val_ptr + e, val.to(grad_val_ptr.dtype.element_ty))
-
-
-@libentry()
-@triton.jit
-def _sparse_mm_reduce_impl_bwd_other_kernel(
-    crow_ptr,
-    col_ptr,
-    val_ptr,
-    grad_out_ptr,
-    grad_other_ptr,
-    N,
-    M,
-    stride_go_m,
-    stride_go_n,
-    stride_gother_k,
-    stride_gother_n,
-    IS_FP64: tl.constexpr,
-    IS_MEAN: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    """One program per nnz entry: grad_other[col[e], :] += val[e] *
-    grad_out[row(e), :] (row-divided by the row's stored nnz for ``mean``),
-    accumulated with atomics because a column may repeat across entries."""
-    e = ext.program_id(0).to(tl.int64)
-    row = _row_of_entry(crow_ptr, e, M)
-    col = tl.load(col_ptr + e).to(tl.int64)
-    acc_dtype = tl.float64 if IS_FP64 else tl.float32
-    noff = ext.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
-    nmask = noff < N
-    v = tl.load(val_ptr + e).to(acc_dtype)
-    g = tl.load(
-        grad_out_ptr + row * stride_go_m + noff * stride_go_n,
-        mask=nmask,
-        other=0.0,
-    ).to(acc_dtype)
-    contrib = v * g
-    goff = col * stride_gother_k + noff * stride_gother_n
-    tl.atomic_add(
-        grad_other_ptr + goff,
-        contrib.to(grad_other_ptr.dtype.element_ty),
-        mask=nmask,
+    rows, cols = grad.shape
+    nnz = values.numel()
+    acc = accumulation_dtype(values.dtype)
+    dv = torch.zeros(nnz, dtype=acc, device=values.device) if needs[0] else None
+    dw = (
+        torch.zeros(weight.shape, dtype=acc, device=weight.device) if needs[1] else None
     )
-
-
-@libentry()
-@triton.jit
-def _sparse_mm_reduce_impl_bwd_other_mean_kernel(
-    crow_ptr,
-    col_ptr,
-    val_ptr,
-    grad_out_ptr,
-    grad_other_ptr,
-    N,
-    M,
-    stride_go_m,
-    stride_go_n,
-    stride_gother_k,
-    stride_gother_n,
-    IS_FP64: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    """``mean`` variant of the grad_other scatter: the contribution is
-    val[e] / row_nnz[row] * grad_out[row(e), :]."""
-    e = ext.program_id(0).to(tl.int64)
-    row = _row_of_entry(crow_ptr, e, M)
-    col = tl.load(col_ptr + e).to(tl.int64)
-    acc_dtype = tl.float64 if IS_FP64 else tl.float32
-    noff = ext.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
-    nmask = noff < N
-    v = tl.load(val_ptr + e).to(acc_dtype)
-    g = tl.load(
-        grad_out_ptr + row * stride_go_m + noff * stride_go_n,
-        mask=nmask,
-        other=0.0,
-    ).to(acc_dtype)
-    start = tl.load(crow_ptr + row).to(acc_dtype)
-    end = tl.load(crow_ptr + row + 1).to(acc_dtype)
-    v = v / tl.maximum(end - start, 1.0)
-    goff = col * stride_gother_k + noff * stride_gother_n
-    tl.atomic_add(
-        grad_other_ptr + goff,
-        (v * g).to(grad_other_ptr.dtype.element_ty),
-        mask=nmask,
+    if nnz and rows and cols and any(needs):
+        route = None
+        if reduce not in ("sum", "mean"):
+            if indices is None or tuple(indices.shape) != (rows, cols):
+                raise RuntimeError(
+                    "sparse_mm_reduce: amax/amin backward requires the forward's arg_out indices"
+                )
+            route = vtc.Const(indices.contiguous())
+        # Keep low-precision atomics in the forward accumulator type,
+        # narrowing once after all rows and column tiles contribute.
+        point = contiguous_cast(values, acc)
+        matrix = contiguous_cast(weight, acc)
+        seed = contiguous_cast(grad.resolve_neg(), acc)
+        active = tuple(k for k, use in zip(("val_ptr", "mat2_ptr"), needs) if use)
+        width = min(triton.next_power_of_2(cols), 256)
+        reverse = vtc.autodiff(
+            _sparse_mm_reduce_impl_kernel.jit_function,
+            fast_math=True,
+            strong_zero=True,
+            zeroed_grad_args=active,
+        )
+        with torch_device_fn.device(weight.device):
+            reverse[(rows, triton.cdiv(cols, width))](
+                vtc.Const(crow.contiguous()),
+                vtc.Const(col.contiguous()),
+                vtc.Duplicated(point, dv) if needs[0] else vtc.Const(point),
+                vtc.Duplicated(matrix, dw) if needs[1] else vtc.Const(matrix),
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                rows,
+                cols,
+                *matrix.stride(),
+                *seed.stride(),
+                IS_FP64=acc == torch.float64,
+                REDUCE=_REDUCE_CODES[reduce],
+                BLOCK_N=width,
+                BOUND=min(nnz, weight.shape[0]),
+                ARG=route,
+                num_warps=4,
+            )
+    return (
+        contiguous_cast(dv, values.dtype) if needs[0] else None,
+        contiguous_cast(dw, weight.dtype) if needs[1] else None,
     )
-
-
-@libentry()
-@triton.jit
-def _sparse_mm_reduce_impl_bwd_amax_kernel(
-    arg_ptr,
-    stride_arg_m,
-    stride_arg_n,
-    col_ptr,
-    val_ptr,
-    weight_ptr,
-    grad_out_ptr,
-    grad_val_ptr,
-    grad_other_ptr,
-    N,
-    nnz,
-    stride_weight_k,
-    stride_weight_n,
-    stride_go_m,
-    stride_go_n,
-    stride_gother_k,
-    stride_gother_n,
-    IS_FP64: tl.constexpr,
-    HAS_VAL: tl.constexpr,
-    HAS_OTHER: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    """One program per (row, column block) for amax/amin.
-
-    The gradient flows only through the entries referenced by ``arg_out``:
-    grad_val[arg_out[r, n]] += weight[col[arg], n] * grad_out[r, n] and
-    grad_other[col[arg], n] += val[arg] * grad_out[r, n].  Entries never
-    selected keep zero, and arg_out == nnz (a row with no stored entries)
-    selects nothing.  ``HAS_VAL``/``HAS_OTHER`` drop the atomic for outputs
-    that ``output_mask`` disabled (a disabled output has no buffer to pass).
-    """
-    row = ext.program_id(0)
-    rn = ext.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
-    rmask = rn < N
-    row64 = row.to(tl.int64)
-    rn64 = rn.to(tl.int64)
-    arg = tl.load(
-        arg_ptr + row64 * stride_arg_m + rn64 * stride_arg_n,
-        mask=rmask,
-        other=0,
-    ).to(tl.int64)
-    sel = rmask & (arg < nnz)
-    e = tl.where(sel, arg, 0)
-    c = tl.load(col_ptr + e, mask=sel, other=0).to(tl.int64)
-    # Like sum/mean, upcast before the multiply: fp16/bf16 products must not
-    # be formed in the input dtype (the accumulators are fp32/fp64 anyway).
-    acc_dtype = tl.float64 if IS_FP64 else tl.float32
-    v = tl.load(val_ptr + e, mask=sel, other=0.0).to(acc_dtype)
-    g = tl.load(
-        grad_out_ptr + row64 * stride_go_m + rn64 * stride_go_n, mask=rmask, other=0.0
-    ).to(acc_dtype)
-    wv = tl.load(
-        weight_ptr + c * stride_weight_k + rn64 * stride_weight_n, mask=sel, other=0.0
-    ).to(acc_dtype)
-    if HAS_VAL:
-        tl.atomic_add(
-            grad_val_ptr + e,
-            (wv * g).to(grad_val_ptr.dtype.element_ty),
-            mask=sel,
-        )
-    if HAS_OTHER:
-        # Use the accumulator's row stride too: hard-coding ``c * N`` breaks
-        # column-major / non-contiguous accumulators.
-        tl.atomic_add(
-            grad_other_ptr + c * stride_gother_k + rn64 * stride_gother_n,
-            (v * g).to(grad_other_ptr.dtype.element_ty),
-            mask=sel,
-        )
 
 
 def _to_csr(sparse):
@@ -386,8 +210,6 @@ def _sparse_mm_reduce_impl_backward(
         )
 
     M, K = csr.shape
-    N = weight.shape[1]
-    nnz = csr._nnz()
 
     if not mask0 and not mask1:
         return None, None
@@ -399,146 +221,10 @@ def _sparse_mm_reduce_impl_backward(
     # Low-precision atomics accumulate at the destination dtype, which is both
     # inaccurate and order dependent; accumulate in fp32 (fp64 for double) and
     # narrow once at the end, matching aten's ``opmath_t`` behaviour.
-    atom_dtype = torch.float64 if val.dtype == torch.float64 else torch.float32
-    val_acc = None
-    other_acc = None
-    if mask0:
-        val_acc = torch.empty(nnz, dtype=atom_dtype, device=val.device)
-        val_acc.zero_()
-    if mask1:
-        other_acc = torch.empty((K, N), dtype=atom_dtype, device=weight.device)
-        other_acc.zero_()
-
-    # The per-entry row index is recovered on device (binary search over
-    # ``crow`` in the kernels) instead of materialising an O(nnz) array here.
-    is_mean = reduce == "mean"
-    is_fp64 = val.dtype == torch.float64
-
-    if nnz == 0 or M == 0 or N == 0:
-        # Nothing to accumulate: every stored entry stays zero, and empty
-        # rows / gaps in grad_other keep zero too.
-        grad_self = None
-        grad_other = None
-        if mask0:
-            grad_self = sparse_csr_tensor(
-                crow,
-                col,
-                val_acc.to(val.dtype),
-                size=(M, K),
-                dtype=val.dtype,
-                device=val.device,
-            )
-        if mask1:
-            grad_other = other_acc.to(weight.dtype)
-        return grad_self, grad_other
-
-    block_n = min(triton.next_power_of_2(N), 1024)
-    with torch_device_fn.device(val.device):
-        if reduce in ("sum", "mean"):
-            if mask0:
-                _sparse_mm_reduce_impl_bwd_val_kernel[(nnz, triton.cdiv(N, block_n))](
-                    crow,
-                    col,
-                    weight,
-                    grad_out,
-                    val_acc,
-                    N,
-                    M,
-                    weight.stride(0),
-                    weight.stride(1),
-                    grad_out.stride(0),
-                    grad_out.stride(1),
-                    IS_FP64=is_fp64,
-                    IS_MEAN=is_mean,
-                    BLOCK_N=block_n,
-                    num_warps=4,
-                )
-            if mask1:
-                if is_mean:
-                    _sparse_mm_reduce_impl_bwd_other_mean_kernel[
-                        (nnz, triton.cdiv(N, block_n))
-                    ](
-                        crow,
-                        col,
-                        val,
-                        grad_out,
-                        other_acc,
-                        N,
-                        M,
-                        grad_out.stride(0),
-                        grad_out.stride(1),
-                        other_acc.stride(0),
-                        other_acc.stride(1),
-                        IS_FP64=is_fp64,
-                        BLOCK_N=block_n,
-                        num_warps=4,
-                    )
-                else:
-                    _sparse_mm_reduce_impl_bwd_other_kernel[
-                        (nnz, triton.cdiv(N, block_n))
-                    ](
-                        crow,
-                        col,
-                        val,
-                        grad_out,
-                        other_acc,
-                        N,
-                        M,
-                        grad_out.stride(0),
-                        grad_out.stride(1),
-                        other_acc.stride(0),
-                        other_acc.stride(1),
-                        IS_FP64=is_fp64,
-                        IS_MEAN=False,
-                        BLOCK_N=block_n,
-                        num_warps=4,
-                    )
-        else:
-            if arg_out is None:
-                raise RuntimeError(
-                    "sparse_mm_reduce: amax/amin backward requires the "
-                    "forward's arg_out indices"
-                )
-            grid = (M, triton.cdiv(N, block_n))
-            _sparse_mm_reduce_impl_bwd_amax_kernel[grid](
-                arg_out,
-                arg_out.stride(0),
-                arg_out.stride(1),
-                col,
-                val,
-                weight,
-                grad_out,
-                val_acc if mask0 else grad_out,
-                other_acc if mask1 else weight,
-                N,
-                nnz,
-                weight.stride(0),
-                weight.stride(1),
-                grad_out.stride(0),
-                grad_out.stride(1),
-                (other_acc if mask1 else weight).stride(0),
-                (other_acc if mask1 else weight).stride(1),
-                IS_FP64=is_fp64,
-                HAS_VAL=mask0,
-                HAS_OTHER=mask1,
-                BLOCK_N=block_n,
-                num_warps=4,
-            )
-
+    dv, dw = _csr_vjp(crow, col, val, weight, grad_out, reduce, arg_out, (mask0, mask1))
     grad_self = None
-    grad_other = None
-    # One narrowing pass at the end (O(nnz) / O(K*N) elements, once per call),
-    # matching aten's ``opmath_t`` accumulate-then-cast; the atomics run in
-    # fp32/fp64 rather than doing per-block casts.
     if mask0:
         grad_self = sparse_csr_tensor(
-            crow,
-            col,
-            val_acc.to(val.dtype),
-            size=(M, K),
-            dtype=val.dtype,
-            device=val.device,
+            crow, col, dv, size=(M, K), dtype=val.dtype, device=val.device
         )
-    if mask1:
-        grad_other = other_acc.to(weight.dtype)
-    return grad_self, grad_other
+    return grad_self, dw
