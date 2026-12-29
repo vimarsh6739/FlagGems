@@ -159,6 +159,7 @@ def test_cudnn_convolution_backward_shape_and_dtype(shape, kernel, dtype):
         (6, 10, 2, (3, 2)),
         (4, 6, 2, (2, 2, 3)),
         (17, 11, 1, (3,)),
+        (16, 8, 1, (2, 2, 2)),
     ],
 )
 def test_vtc_cudnn_input(c, co, groups, k):
