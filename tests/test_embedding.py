@@ -187,3 +187,26 @@ def test_embedding_dense_backward(
     # grad_output, indices, num_weights, padding_idx, scale_grad_by_freq)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.embedding_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("width", [1, 29, 64])
+def test_embedding_vtc_repeated_indices(width, dtype):
+    from flag_gems.ops.embedding import embedding_primal_vjp
+
+    x = torch.randn((17, width), device=flag_gems.device, dtype=dtype)
+    ids = torch.tensor([[5, 3, 5, 16], [1, 5, 0, 2]], device=x.device).t()
+    a = x.cpu().double().requires_grad_()
+    out = flag_gems.embedding(x, ids)
+    gold = torch.nn.functional.embedding(ids.cpu(), a)
+    torch.testing.assert_close(out.cpu(), gold.to(dtype))
+    g = torch.randn((*out.shape, 2), device=x.device, dtype=dtype)[..., 1]
+    before = g.clone()
+    for seed in (g, torch.zeros_like(g), g):
+        (expected,) = torch.autograd.grad(
+            gold, a, seed.cpu().double(), retain_graph=True
+        )
+        got = embedding_primal_vjp(seed, ids, x.shape[0])
+        torch.testing.assert_close(got.cpu(), expected.to(dtype))
+    assert torch.equal(g, before)

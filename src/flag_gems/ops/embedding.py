@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -148,6 +149,45 @@ def embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=
         embedding_kernel[M,](output, indices, weight, N, weight.shape[0], BLOCK_SIZE)
 
     return output
+
+
+_embedding_reverse = vtc.autodiff(
+    embedding_kernel.jit_function, fast_math=True, zeroed_grad_args=("weight_ptr",)
+)
+
+
+def embedding_primal_vjp(grad_outputs, indices, num_weights):
+    """VJP of the dense gather with no padding or frequency rescaling.
+
+    The standalone backward also specifies gradient suppression for
+    padding rows and inverse frequency weighting, which are independent
+    of this primal's output values.
+    """
+    n = grad_outputs.shape[-1]
+    if (
+        grad_outputs.shape[:-1] != indices.shape
+        or indices.device != grad_outputs.device
+    ):
+        raise ValueError("The gradient must have one row for each index")
+    dtype = (
+        torch.float32
+        if grad_outputs.dtype in (torch.float16, torch.bfloat16)
+        else grad_outputs.dtype
+    )
+    point = grad_outputs.new_zeros((num_weights, n), dtype=dtype)
+    dx = torch.zeros_like(point)
+    if n and indices.numel():
+        seed = grad_outputs.resolve_neg().to(dtype).contiguous()
+        with torch_device_fn.device(seed.device):
+            _embedding_reverse[(indices.numel(),)](
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                vtc.Const(indices.contiguous()),
+                vtc.Duplicated(point, dx),
+                n,
+                num_weights,
+                triton.next_power_of_2(n),
+            )
+    return dx.to(grad_outputs.dtype)
 
 
 def embedding_backward(
