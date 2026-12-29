@@ -1249,3 +1249,24 @@ def cumsum_strided_vjp(grad, x, dim):
             num_warps=8 if tile > 2048 else 4,
         )
     return dx
+
+
+def cumsum_column_vjp(grad, x):
+    """Column-major source and contiguous destination, like the direct kernel."""
+    if x.ndim != 2 or grad.shape != x.shape or not x.t().is_contiguous():
+        raise ValueError("Expected a column-major 2D cumsum")
+    n, cols = x.shape
+    if n > 4096:
+        raise NotImplementedError("Expected a single column scan tile")
+    tile = triton.next_power_of_2(max(1, n))
+    # x.T has the original storage order and a matching contiguous cotangent.
+    return linear_vjp(
+        _scan_column_major.jit_function,
+        (cols,),
+        grad,
+        x.t(),
+        n,
+        cols,
+        tile,
+        num_warps=8 if tile > 2048 else 4,
+    ).t()
