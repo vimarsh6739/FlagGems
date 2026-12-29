@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops.softmax import softmax as _generic_softmax
 from flag_gems.ops.softmax import softmax_backward
@@ -92,3 +93,36 @@ def softmax(self, dim, half_to_float=False):
         if result is not None:
             return result
     return _generic_softmax(self, dim, half_to_float)
+
+
+def single_tail_vjp(grad, x, out):
+    """VJP of the single-extra-lane kernel with its matching logits and value.
+
+    The original output-only autograd context cannot supply the primal
+    argument required by VTC. Keep a separate entry for this launch.
+    """
+    if (
+        x.ndim < 2
+        or x.shape != grad.shape
+        or x.shape != out.shape
+        or x.size(-1) not in (2049, 4097)
+        or any(t.dtype != torch.float32 or t.device != x.device for t in (x, out, grad))
+        or not x.is_contiguous()
+        or not out.is_contiguous()
+    ):
+        raise ValueError("Expected matching FP32 softmax tensors with a single tail")
+    dx = torch.zeros_like(x)
+    if x.numel():
+        width = x.size(-1)
+        with torch_device_fn.device(x.device):
+            vtc.autodiff(
+                _single_tail_softmax,
+                fast_math=True,
+                zeroed_grad_args=("X",),
+                saved_output_args=("Y",),
+            )[(x.numel() // width,)](
+                vtc.Duplicated(x, dx),
+                vtc.Duplicated(out, grad.resolve_neg().contiguous()),
+                width - 1,
+            )
+    return dx

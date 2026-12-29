@@ -459,3 +459,42 @@ def test_softmax_non_inner_vjp(dtype):
         grad = softmax_non_inner_vjp(g, x, y, 1)
         torch.testing.assert_close(grad.cpu(), gold.to(dtype))
         torch.testing.assert_close(before, y, rtol=0, atol=0)
+
+
+@pytest.mark.softmax
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="CUDA specialization")
+@pytest.mark.parametrize("n", [2049, 4097])
+def test_vtc_single_tail_softmax(n):
+    from flag_gems.runtime.backend._nvidia.hopper.ops.softmax import (
+        _TailSoftmax,
+        single_tail_vjp,
+    )
+
+    torch.manual_seed(420)
+    x = torch.randn(17, n, device=flag_gems.device)
+    x[0].fill_(-torch.inf)
+    x[1, -1] = 1000
+    x[2, -1] = -torch.inf
+    x[3, ::4] = -torch.inf
+    x[4, 0] = x[4, -1] = 8
+    g = torch.randn(n, 17, device=x.device).t()
+    a = x.cpu().double().requires_grad_()
+    target = torch.softmax(a, -1)
+    y = _TailSoftmax.apply(x)
+    before = [v.clone() for v in (x, y, g)]
+
+    def check(got, want):
+        actual = got.cpu().double()
+        assert torch.equal(torch.isnan(actual), torch.isnan(want))
+        finite = torch.isfinite(want)
+        err = (actual[finite] - want[finite]).abs()
+        assert err.norm() <= 3e-6 * want[finite].norm()
+        assert err.max() <= 1e-5 * want[finite].abs().max()
+
+    check(y, target)
+    for seed in (g, torch.zeros_like(g), g):
+        dx = single_tail_vjp(seed, x, y)
+        (want,) = torch.autograd.grad(target, a, seed.cpu().double(), retain_graph=True)
+        check(dx, want)
+    for v, w in zip((x, y, g), before):
+        torch.testing.assert_close(v, w, atol=0, rtol=0, equal_nan=True)
