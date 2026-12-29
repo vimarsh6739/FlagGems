@@ -18,6 +18,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import binary_vjp
+
 
 @triton.jit
 def _multiply_tt_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
@@ -144,3 +146,10 @@ def multiply_Scalar(self, other):
 
 def multiply_out(self, other, out):
     return _multiply_impl(self, other, out=out)
+
+
+def tensor_vjp(grad, x, y, needs=(True, True)):
+    """Reverse the original multiply after promotion and expansion."""
+    return binary_vjp(
+        _multiply_tt_kernel, grad, x, y, needs, dtype=_result_dtype_for(x, y)
+    )

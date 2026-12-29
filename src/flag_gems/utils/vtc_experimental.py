@@ -93,3 +93,73 @@ def unary_vjp(kernel, grad, x, *params, saved=None, return_value=False, **option
                 **options,
             )
     return (result, dx) if return_value else dx
+
+
+def binary_vjp(kernel, grad, x, y, needs, *, overwrite=False, dtype=None):
+    """Reverse a flat binary map with the forward's broadcast geometry.
+
+    A Python scalar is always passive. The first operand of an
+    overwrite carries the input seed even if only dy is requested.
+    Only read-only active inputs may have zeroed gradient buffers.
+    """
+    from flag_gems.ops.sum_to_size import sum_to_size
+
+    scalar = not torch.is_tensor(y)
+    if len(needs) != 2 or (scalar and needs[1]):
+        raise ValueError("Expected one activity per operand and a passive scalar")
+    shape = x.shape if scalar else torch.broadcast_shapes(x.shape, y.shape)
+    if (
+        not x.is_cuda
+        or grad.shape != shape
+        or grad.device != x.device
+        or (not scalar and y.device != x.device)
+    ):
+        raise ValueError("Expected a CUDA cotangent matching the binary output")
+    if not grad.is_floating_point():
+        raise TypeError("Expected a real floating cotangent")
+    if overwrite and x.shape != shape:
+        raise ValueError("Cannot broadcast the destination of an overwrite")
+    if not any(needs):
+        return None, None
+
+    seed = grad.resolve_neg().to(dtype or grad.dtype).contiguous()
+    args = []
+    shadows = []
+    zeroed = []
+    for i, p in enumerate((x, y)):
+        if not torch.is_tensor(p):
+            args.append(vtc.Const(p))
+            shadows.append(None)
+            continue
+        point = p.resolve_neg().to(dtype or p.dtype).expand(shape).contiguous()
+        if i == 0 and overwrite:
+            point = point.clone()
+            shadow = seed.clone()
+        elif needs[i]:
+            shadow = torch.zeros_like(point)
+            zeroed.append(kernel.arg_names[i])
+        else:
+            shadow = None
+        shadows.append(shadow)
+        args.append(
+            vtc.Const(point) if shadow is None else vtc.Duplicated(point, shadow)
+        )
+    if grad.numel():
+        if not overwrite:
+            args.append(vtc.DuplicatedNoNeed.from_seed(seed))
+        with torch_device_fn.device(x.device):
+            reverse = vtc.autodiff(
+                kernel, fast_math=True, strong_zero=True, zeroed_grad_args=tuple(zeroed)
+            )
+            reverse[(triton.cdiv(grad.numel(), 1024),)](
+                *args, grad.numel(), BLOCK_SIZE=1024
+            )
+
+    def finish(enabled, t, dx):
+        if not enabled:
+            return None
+        if dx.shape != t.shape:
+            dx = sum_to_size(dx, *t.shape)
+        return dx.to(t.dtype)
+
+    return tuple(finish(active, t, dx) for active, t, dx in zip(needs, (x, y), shadows))
