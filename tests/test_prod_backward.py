@@ -659,3 +659,31 @@ def test_vtc_prod_rows(zeros):
         got = mod.prod_rows_vjp(g, x, y)
         torch.testing.assert_close(got.cpu(), want, rtol=8e-6, atol=1e-6)
         assert torch.equal(seed, old) and torch.equal(before, x)
+
+
+@pytest.mark.parametrize("zeros", [0, 1, 2])
+def test_vtc_prod_full(zeros):
+    import importlib
+
+    mod = importlib.import_module("flag_gems.ops.prod")
+    torch.manual_seed(871)
+    x = 1 + 0.02 * torch.randn((11, 73), device=flag_gems.device)
+    x.reshape(-1)[3] *= -1
+    for i in range(zeros):
+        x[i, 7 + i] = 0
+    before = x.clone()
+    y = mod.prod(x)
+    ref_x = x.detach().cpu().double().requires_grad_()
+    ref = ref_x.prod()
+    torch.testing.assert_close(y.cpu(), ref.float(), rtol=5e-6, atol=1e-6)
+    seed = torch.randn_like(y)
+    old = seed.clone()
+    expected = torch.autograd.grad(ref, ref_x, seed.cpu().double())[0].float()
+    for g, want in (
+        (seed, expected),
+        (torch.zeros_like(seed), torch.zeros_like(expected)),
+        (seed, expected),
+    ):
+        got = mod.prod_full_vjp(g, x, y)
+        torch.testing.assert_close(got.cpu(), want, rtol=8e-6, atol=1e-6)
+        assert torch.equal(seed, old) and torch.equal(before, x)

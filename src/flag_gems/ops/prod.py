@@ -961,3 +961,40 @@ def prod_rows_vjp(grad, x, y):
             min(1024, triton.next_power_of_2(n)),
         )
     return dx
+
+
+def prod_full_vjp(grad, x, y):
+    """Replay raw partial products locally and reverse the two stages."""
+    point = x.contiguous()
+    n = point.numel()
+    dx = torch.zeros_like(point)
+    if y.numel() != 1 or grad.numel() != 1:
+        raise ValueError("Expected a scalar product and seed")
+    if not n:
+        return dx
+    block = triton.next_power_of_2(math.ceil(math.sqrt(n)))
+    groups = triton.cdiv(n, block)
+    mid = torch.empty((groups,), device=x.device, dtype=accumulation_dtype(x.dtype))
+    dmid = torch.zeros_like(mid)
+    first = vtc.autodiff(
+        prod_kernel_mid.jit_function,
+        fast_math=True,
+        zeroed_grad_args=("inp",),
+        saved_output_args=("mid",),
+    )
+    last = vtc.autodiff(
+        prod_kernel_result.jit_function,
+        fast_math=True,
+        zeroed_grad_args=("mid",),
+        saved_output_args=("out",),
+    )
+    with torch_device_fn.device(x.device):
+        prod_kernel_mid[(groups, 1, 1)](point, mid, n, block)
+        last[(1,)](
+            vtc.Duplicated(mid, dmid),
+            vtc.Duplicated(y, grad.resolve_neg().contiguous()),
+            groups,
+            triton.next_power_of_2(groups),
+        )
+        first[(groups,)](vtc.Duplicated(point, dx), vtc.Duplicated(mid, dmid), n, block)
+    return dx
