@@ -347,31 +347,34 @@ def median_lastdim_sort_kernel(
     indices,
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     row = tl.program_id(0)
-    cols = tl.arange(0, BLOCK)
-    valid = cols < WIDTH
     base = row_data + row * WIDTH
-    data = tl.load(base + cols, mask=valid, other=float("inf"))
+    if REUSE_INDEX:
+        first_match = tl.load(indices + row)
+    else:
+        cols = tl.arange(0, BLOCK)
+        valid = cols < WIDTH
+        data = tl.load(base + cols, mask=valid, other=float("inf"))
 
-    nan_mask = valid & (data != data)
-    sortable = tl.where(nan_mask, float("inf"), data)
-    ordered = tl.sort(sortable, descending=False)
-    rank = (WIDTH - 1) // 2
-    median_value = tl.sum(
-        tl.where(cols == rank, ordered, tl.zeros_like(ordered)), axis=0
-    )
+        nan_mask = valid & (data != data)
+        sortable = tl.where(nan_mask, float("inf"), data)
+        ordered = tl.sort(sortable, descending=False)
+        rank = (WIDTH - 1) // 2
+        median_value = tl.sum(
+            tl.where(cols == rank, ordered, tl.zeros_like(ordered)), axis=0
+        )
 
-    first_match = tl.argmax((valid & (data == median_value)).to(tl.int32), axis=0)
-    nan_i32 = nan_mask.to(tl.int32)
-    has_nan = tl.max(nan_i32, axis=0) != 0
-    first_nan = tl.argmax(nan_i32, axis=0)
-    nan_value = tl.load(base + first_nan, mask=has_nan, other=0.0)
-    median_value = tl.where(has_nan, nan_value, median_value)
-    first_match = tl.where(has_nan, first_nan, first_match)
+        first_match = tl.argmax((valid & (data == median_value)).to(tl.int32), axis=0)
+        nan_i32 = nan_mask.to(tl.int32)
+        has_nan = tl.max(nan_i32, axis=0) != 0
+        first_nan = tl.argmax(nan_i32, axis=0)
+        first_match = tl.where(has_nan, first_nan, first_match)
 
-    tl.store(values + row, median_value)
-    tl.store(indices + row, first_match.to(tl.int64))
+        tl.store(indices + row, first_match.to(tl.int64))
+    value = tl.load(base + first_match)
+    tl.store(values + row, value)
 
 
 @libentry()
@@ -1560,6 +1563,11 @@ def _median_backward_launch_config(n_elements):
 
 
 def _median_entry(x, dim):
+    if not x.ndim:
+        return None
+    width = x.shape[dim]
+    if _use_lastdim_sort(x.dtype, width) and width > _DIRECT_REDUCTION_LIMIT:
+        return median_lastdim_sort_kernel
     return median_small_dim_kernel
 
 
