@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import overwrite_vjp
+
 
 @triton.jit
 def cos_(x_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
@@ -60,3 +62,8 @@ def cos_(*args, **kwargs):
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     cos__kernel[grid](x, n_elements, BLOCK_SIZE=1024)
     return x
+
+
+def inplace_vjp(grad, x):
+    """Differentiate the overwritten vector from its original point."""
+    return overwrite_vjp(cos__kernel, grad, x)
