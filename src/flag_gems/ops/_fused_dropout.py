@@ -439,3 +439,8 @@ def _fused_vjp(kernel, grad, x, mask, p, seed, offset, *, reuse=False):
                 **options,
             )
     return dx
+
+
+def saved_mask_vjp_1d(grad, x, mask, p, seed, offset):
+    """Reverse the flat word-lane variant with its matching byte mask."""
+    return _fused_vjp(_fused_dropout_kernel_1d, grad, x, mask, p, seed, offset)

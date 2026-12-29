@@ -183,3 +183,11 @@ def test_vtc_dropout(dtype):
 )
 def test_vtc_fused_dropout(dtype):
     _check("_fused_dropout", dtype)
+
+
+@pytest.mark.fused_dropout
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float16, torch.bfloat16, torch.float64]
+)
+def test_vtc_fused_dropout_1d(dtype):
+    _check("_fused_dropout_1d", dtype)
