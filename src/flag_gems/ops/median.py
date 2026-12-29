@@ -139,6 +139,20 @@ def median_small_dim_kernel(
     tl.store(values + out_offsets, value, out_mask)
 
 
+@triton.jit
+def _median_representative(base, selected, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    # The global median represents *all* equal occurrences, including
+    # NaNs. Take their mean around the selected value. Centering avoids
+    # overflowing the sum or losing precision on large finite inputs.
+    col = tl.arange(0, BLOCK)
+    data = tl.load(base + col, col < WIDTH, other=0.0).to(tl.float64)
+    peak = selected.to(tl.float64)
+    match = (col < WIDTH) & ((data == peak) | ((data != data) & (peak != peak)))
+    center = tl.where(tl.abs(peak) < float("inf"), peak, 0.0)
+    total = tl.sum(tl.where(match, data - center, 0.0), 0)
+    return center + total / tl.sum(tl.where(match, 1.0, 0.0).to(tl.float64), 0)
+
+
 @libentry()
 @triton.jit
 def median_small_flat_kernel(
@@ -726,45 +740,54 @@ def median_fp32_key_select_kernel(
     indices,
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
+    GLOBAL: tl.constexpr = False,
+    saved=None,
 ):
     row = tl.program_id(0)
-    cols = tl.arange(0, BLOCK)
-    valid = cols < WIDTH
     base = row_data + row * WIDTH
-    data = tl.load(base + cols, mask=valid, other=0.0)
+    if saved is not None:
+        value = tl.load(saved + row)
+    elif REUSE_INDEX:
+        first_match = tl.load(indices + row)
+        value = tl.load(base + first_match)
+    else:
+        cols = tl.arange(0, BLOCK)
+        valid = cols < WIDTH
+        data = tl.load(base + cols, mask=valid, other=0.0)
 
-    nan_mask = valid & (data != data)
-    nan_i32 = nan_mask.to(tl.int32)
-    has_nan = tl.max(nan_i32, axis=0) != 0
-    first_nan = tl.argmax(nan_i32, axis=0)
-    nan_value = tl.load(base + first_nan, mask=has_nan, other=0.0)
+        nan_mask = valid & (data != data)
+        nan_i32 = nan_mask.to(tl.int32)
+        has_nan = tl.max(nan_i32, axis=0) != 0
+        first_nan = tl.argmax(nan_i32, axis=0)
 
-    keys = _fp32_order_key(data)
-    finite = valid & ~nan_mask
-    key_min_fill = tl.full((), 0xFFFFFFFF, dtype=tl.uint32)
-    key_max_fill = tl.full((), 0, dtype=tl.uint32)
-    row_min = tl.min(tl.where(finite, keys, key_min_fill), axis=0)
-    row_max = tl.max(tl.where(finite, keys, key_max_fill), axis=0)
+        keys = _fp32_order_key(data)
+        finite = valid & ~nan_mask
+        key_min_fill = tl.full((), 0xFFFFFFFF, dtype=tl.uint32)
+        key_max_fill = tl.full((), 0, dtype=tl.uint32)
+        row_min = tl.min(tl.where(finite, keys, key_min_fill), axis=0)
+        row_max = tl.max(tl.where(finite, keys, key_max_fill), axis=0)
 
-    lo = row_min
-    hi = row_max
-    rank = (WIDTH - 1) // 2
-    for _ in tl.static_range(0, 32):
-        mid = lo + ((hi - lo) >> 1)
-        le_count = tl.sum((finite & (keys <= mid)).to(tl.int32), axis=0)
-        take_left = le_count > rank
-        hi = tl.where(take_left, mid, hi)
-        lo = tl.where(take_left, lo, mid + 1)
+        lo = row_min
+        hi = row_max
+        rank = (WIDTH - 1) // 2
+        for _ in tl.static_range(0, 32):
+            mid = lo + ((hi - lo) >> 1)
+            le_count = tl.sum((finite & (keys <= mid)).to(tl.int32), axis=0)
+            take_left = le_count > rank
+            hi = tl.where(take_left, mid, hi)
+            lo = tl.where(take_left, lo, mid + 1)
 
-    selected_key = lo
-    key_match = finite & (keys == selected_key)
-    selected_key_first = tl.argmax(key_match.to(tl.int32), axis=0)
-    selected_value = tl.load(base + selected_key_first)
+        selected_key = lo
+        key_match = finite & (keys == selected_key)
+        selected_key_first = tl.argmax(key_match.to(tl.int32), axis=0)
 
-    selected_value = tl.where(has_nan, nan_value, selected_value)
-    first_match = tl.where(has_nan, first_nan, selected_key_first)
-    tl.store(values + row, selected_value)
-    tl.store(indices + row, first_match.to(tl.int64))
+        first_match = tl.where(has_nan, first_nan, selected_key_first)
+        tl.store(indices + row, first_match.to(tl.int64))
+        value = tl.load(base + first_match)
+    if GLOBAL:
+        value = _median_representative(base, value, WIDTH, BLOCK)
+    tl.store(values + row, value)
 
 
 @libentry()
@@ -1359,6 +1382,7 @@ def _median_fp32_key_select(row_data, output_shape):
             indices.reshape(rows),
             WIDTH=width,
             BLOCK=block,
+            GLOBAL=not output_shape,
             num_warps=num_warps,
         )
     return values, indices
@@ -1566,6 +1590,8 @@ def _median_entry(x, dim):
     if not x.ndim:
         return None
     width = x.shape[dim]
+    if _use_fp32_key_select(x.dtype, width):
+        return median_fp32_key_select_kernel
     if _use_lastdim_sort(x.dtype, width) and width > _DIRECT_REDUCTION_LIMIT:
         return median_lastdim_sort_kernel
     return median_small_dim_kernel
@@ -1628,6 +1654,43 @@ class _Median(torch.autograd.Function):
         logger.debug("GEMS MEDIAN_BACKWARD")
         contiguous, value = ctx.saved_tensors
         return _median_backward(grad_output, contiguous, value)
+
+
+def _global_median_entry(x):
+    n = x.numel()
+    if _use_fp32_key_select(x.dtype, n):
+        return median_fp32_key_select_kernel
+
+    raise NotImplementedError("Expected a single-program floating median")
+
+
+def median_global_vjp(grad, x, value, *, entry=None):
+    """Reuse the saved scalar to fix the discrete order statistic."""
+    entry = entry or _global_median_entry(x)
+    x = pack_operand(x)
+    dx = torch.zeros_like(x)
+    n = x.numel()
+    block = triton.next_power_of_2(n)
+    with torch_device_fn.device(x.device):
+        fn = entry.jit_function
+        reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=(fn.arg_names[0],))
+        point = vtc.Duplicated(x, dx)
+        selected = vtc.Const(value)
+        out = vtc.DuplicatedNoNeed.from_seed(grad)
+        reverse[(1,)](point, out, None, n, block, False, True, selected)
+    return dx
+
+
+class _MedianVTC(_Median):
+    @staticmethod
+    def backward(ctx, grad):
+        src, value = ctx.saved_tensors
+        return median_global_vjp(grad, src, value)
+
+
+def median_vtc(inp):
+    _global_median_entry(inp)
+    return _MedianVTC.apply(inp)
 
 
 class _MedianDim(torch.autograd.Function):

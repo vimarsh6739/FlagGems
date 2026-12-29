@@ -2133,3 +2133,36 @@ def test_median_backward_dim_non_contiguous(dtype, keepdim):
     expected = torch.zeros_like(res_in_grad).scatter(0, gather_indices, grad_shape)
     torch.testing.assert_close(res_in_grad, expected)
     assert res_in_grad.shape == res_inp.shape
+
+
+@pytest.mark.median_backward
+@pytest.mark.parametrize("dtype,direct", [(torch.float32, False)])
+@pytest.mark.parametrize(
+    "data",
+    [
+        [1.0, 2.0, 3.0, 2.0, 2.0, 4.0],
+        [float("nan"), 0.0, float("nan")],
+        [float("inf"), 1.0, float("inf")],
+    ],
+)
+def test_vtc_global_median_ties(dtype, direct, data):
+    from importlib import import_module
+
+    m = import_module("flag_gems.ops.median")
+    x = torch.tensor(data, dtype=dtype, device=flag_gems.device)
+    a = x.cpu().double().requires_grad_()
+    ref = a.median()
+    if direct:
+        y = m._median_small_flat(x)
+    else:
+        y = m.median_vtc(x.requires_grad_())
+    torch.testing.assert_close(y.cpu(), ref.to(dtype), equal_nan=True)
+    for c in (3.0, 0.0, -1.5):
+        g = y.new_tensor(c)
+        if direct:
+            dx = m.median_global_vjp(g, x, y, entry=m.median_small_flat_kernel)
+        else:
+            (dx,) = torch.autograd.grad(y, x, g, retain_graph=True)
+        (gold,) = torch.autograd.grad(ref, a, g.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(dx.cpu(), gold.to(dtype), rtol=0, atol=0)
+        assert g.item() == c

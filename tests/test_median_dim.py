@@ -270,7 +270,11 @@ def test_median_dim_named_dim_preserves_names(keepdim):
 @pytest.mark.median_dim
 @pytest.mark.parametrize(
     "kind,dtype,dim,n",
-    [("small_dim", torch.float32, 1, 73), ("lastdim_sort", torch.float16, 2, 129)],
+    [
+        ("small_dim", torch.float32, 1, 73),
+        ("lastdim_sort", torch.float16, 2, 129),
+        ("fp32_key_select", torch.float32, 2, 73),
+    ],
 )
 def test_vtc_median_saved_position(kind, dtype, dim, n):
     from importlib import import_module
