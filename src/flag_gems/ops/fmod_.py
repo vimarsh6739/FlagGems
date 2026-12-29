@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.fmod import _fmod_reduction
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 logger = logging.getLogger(__name__)
@@ -38,9 +39,13 @@ def _div_rz(x, y):
 _fmod = tl_extra_shim.fmod
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+@pointwise_dynamic(
+    is_tensor=[True, True, False],
+    dtypes=[None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "DEFAULT")],
+)
 @triton.jit
-def fmod_tt(x, y):
+def fmod_tt(x, y, PORTABLE: tl.constexpr):
     """fmod for tensor-tensor"""
     # Integer dtypes take the native remainder: the fp32 roundtrip loses the
     # C-division-by-zero contract (ATen yields -1 / 255 there, the fp32 path
@@ -51,6 +56,8 @@ def fmod_tt(x, y):
     # Compute in fp32: native fmod semantics (truncate toward zero) and
     # signedness-safe arithmetic for fp8 inputs.
     dtype = x.dtype
+    if PORTABLE:
+        return _fmod_reduction(x.to(tl.float32), y.to(tl.float32)).to(dtype)
     result = _fmod(x.to(tl.float32), y.to(tl.float32))
     return result.to(dtype)
 
@@ -95,7 +102,7 @@ def fmod(A, B):
     logger.debug("GEMS FMOD")
     _reject_bool(A, B)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
-        return fmod_tt(A, B)
+        return fmod_tt(A, B, False)
     elif isinstance(A, torch.Tensor):
         return fmod_ts(A, B)
     elif isinstance(B, torch.Tensor):
@@ -109,7 +116,7 @@ def fmod_(A, B):
     logger.debug("GEMS FMOD_")
     _reject_bool(A, B)
     if isinstance(B, torch.Tensor):
-        return fmod_tt(A, B, out0=A)
+        return fmod_tt(A, B, False, out0=A)
     else:
         # A Python bool divisor takes the int path (False == 0): ATen
         # computes fmod(int_tensor, False) as int 0, giving the C UB
@@ -117,3 +124,24 @@ def fmod_(A, B):
         if isinstance(B, bool):
             B = int(B)
         return fmod_ts(A, B, out0=A)
+
+
+def tensor_vjp(grad, x, y, needs=(True, True)):
+    """Differentiate the finite tensor overwrite with disjoint bindings."""
+    from flag_gems.ops.sum_to_size import sum_to_size
+    from flag_gems.utils.vtc import pointwise_vjp
+
+    if (
+        x.dtype != y.dtype
+        or x.dtype != grad.dtype
+        or grad.shape != x.shape
+        or torch.broadcast_shapes(x.shape, y.shape) != x.shape
+    ):
+        raise ValueError("Expected an in-place-compatible shape and matching dtypes")
+    active = tuple(i for i, on in enumerate(needs) if on)
+    results = [None, None]
+    if active:
+        parts = pointwise_vjp(fmod_tt, grad, x, y, True, active=active)
+        for i, g in zip(active, parts):
+            results[i] = sum_to_size(g, y.shape) if i and y.shape != g.shape else g
+    return tuple(results)
