@@ -100,6 +100,11 @@ def clamp_bound_scalar(
     x, bound, DTYPE: tl.constexpr, IS_BITS: tl.constexpr, IS_MIN: tl.constexpr
 ):
     value = cast_operand(bound, DTYPE, IS_BITS)
+    if x.dtype.is_floating():
+        a = x.to(DTYPE)
+        keep = a >= value if IS_MIN else a <= value
+        y = tl.where(keep, a, value)
+        return tl.where((a != a) | (value != value), float("nan"), y).to(DTYPE)
     if IS_MIN:
         return tl.maximum(value, x.to(DTYPE), propagate_nan=tl.PropagateNan.ALL)
     return tl.minimum(value, x.to(DTYPE), propagate_nan=tl.PropagateNan.ALL)
@@ -203,6 +208,14 @@ def clamp_tensor_(A, mini=None, maxi=None):
     return _clamp_impl(A, mini, maxi, tensor_bounds=True, out=A)
 
 
+def _bound_vjp(seed, x, bound, is_min):
+    _, dtype = promoted_dtypes(x, bound, allow_fp8_storage=True)
+    b, bits = scalar_payload(checked_clamp_scalar(bound, dtype), dtype)
+    return pointwise_vjp(
+        clamp_bound_scalar, seed, x, b, kernel_dtype(dtype), bits, is_min
+    )[0]
+
+
 class ClampMinFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, A, mini):
@@ -218,9 +231,7 @@ class ClampMinFunction(torch.autograd.Function):
         (A,) = ctx.saved_tensors
         if _is_ascend_fp64(A) and grad_output.dtype == torch.float64:
             return _ascend_fp64_clamp_grad(grad_output, A, ctx.mini, None), None
-        from flag_gems.ops.clamp_min_backward import clamp_min_backward
-
-        return clamp_min_backward(grad_output, A, ctx.mini), None
+        return _bound_vjp(grad_output, A, ctx.mini, True), None
 
 
 def clamp_min(A, mini):
@@ -266,9 +277,8 @@ class ClampFunction(torch.autograd.Function):
             )
         if ctx.mini is not None and ctx.maxi is not None:
             return _interval_vjp(grad_output, A, ctx.mini, ctx.maxi), None, None
-        from flag_gems.ops.clamp_backward import clamp_backward
-
-        return clamp_backward(grad_output, A, ctx.mini, ctx.maxi), None, None
+        bound = ctx.maxi if ctx.mini is None else ctx.mini
+        return _bound_vjp(grad_output, A, bound, ctx.mini is not None), None, None
 
 
 def clamp(A, mini=None, maxi=None):

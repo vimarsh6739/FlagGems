@@ -177,7 +177,16 @@ def test_clamp_backward_integer_bounds(dtype, bounds):
 
 @pytest.mark.clamp_backward
 @pytest.mark.parametrize(
-    "op,bounds", [("clamp", (-0.5, 0.5)), ("clamp", (0.0, 0.0)), ("clamp", (0.5, -0.5))]
+    "op,bounds",
+    [
+        ("clamp", (-0.5, 0.5)),
+        ("clamp", (0.0, 0.0)),
+        ("clamp", (0.5, -0.5)),
+        ("clamp_min", (-0.5,)),
+        ("clamp_max", (0.5,)),
+        ("clamp", (-0.5, None)),
+        ("clamp", (None, 0.5)),
+    ],
 )
 @pytest.mark.parametrize(
     "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]

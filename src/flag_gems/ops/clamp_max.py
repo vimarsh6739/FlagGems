@@ -17,7 +17,12 @@ import logging
 
 import torch
 
-from flag_gems.ops.clamp import _ascend_fp64_clamp_grad, _clamp_impl, _is_ascend_fp64
+from flag_gems.ops.clamp import (
+    _ascend_fp64_clamp_grad,
+    _bound_vjp,
+    _clamp_impl,
+    _is_ascend_fp64,
+)
 from flag_gems.utils.type_utils import convert_scalar_to_dtype
 
 logger = logging.getLogger(__name__)
@@ -35,8 +40,7 @@ class ClampMaxFunction(torch.autograd.Function):
     Triton forward but builds no graph. Without an autograd.Function here,
     ``torch.clamp_max(...)`` under ``use_gems()`` returns a tensor with
     ``requires_grad=False``. Wrapping the forward puts it back on a
-    differentiable path, and the ``backward`` below runs
-    ``flag_gems.ops.clamp_max_backward``.
+    differentiable path with a generated backward.
     """
 
     @staticmethod
@@ -47,15 +51,10 @@ class ClampMaxFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        # ``aten::clamp_max`` has no standalone backward operator, so the
-        # gradient runs a Triton kernel from
-        # ``flag_gems.ops.clamp_max_backward``.
         (A,) = ctx.saved_tensors
         if _is_ascend_fp64(A) and grad_output.dtype == torch.float64:
             return _ascend_fp64_clamp_grad(grad_output, A, None, ctx.max_value), None
-        from flag_gems.ops.clamp_max_backward import clamp_max_backward
-
-        return clamp_max_backward(grad_output, A, ctx.max_value), None
+        return _bound_vjp(grad_output, A, ctx.max_value, False), None
 
 
 def clamp_max(A, max_value):
