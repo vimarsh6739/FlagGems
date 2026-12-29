@@ -265,3 +265,38 @@ def test_median_dim_named_dim_preserves_names(keepdim):
     assert result.indices.names == expected_names
     utils.gems_assert_equal(result.values.rename(None), ref.values)
     utils.gems_assert_equal(result.indices.rename(None), ref.indices)
+
+
+@pytest.mark.median_dim
+@pytest.mark.parametrize("kind,dtype,dim,n", [("small_dim", torch.float32, 1, 73)])
+def test_vtc_median_saved_position(kind, dtype, dim, n):
+    from importlib import import_module
+
+    m = import_module("flag_gems.ops.median")
+    entry = getattr(m, "median_" + kind + "_kernel")
+    shape = (5, n, 7) if dim == 1 else (5, 7, n)
+    x = torch.randn(shape, device=flag_gems.device).argsort(dim=dim).to(dtype)
+    ref = x.double().cpu().requires_grad_()
+    expected, order = ref.median(dim)
+    if kind == "small_dim":
+        y, i = m._median_direct_dim(x, dim, order.shape)
+    elif kind == "lastdim_sort":
+        y, i = m._median_lastdim_sort(x, order.shape)
+    else:
+        y, i = m.median_dim(x.requires_grad_(), dim)
+        assert m._median_entry(x, dim) is entry
+    assert torch.equal(y.cpu(), expected.to(dtype))
+    assert torch.equal(i.cpu(), order)
+    seed = torch.randn_like(y)
+    for g in (seed, torch.zeros_like(seed), -seed):
+        before = g.clone()
+        if y.requires_grad:
+            (got,) = torch.autograd.grad(y, x, g, retain_graph=True)
+        else:
+            got = m._median_dim_backward(
+                g, i, x.shape, n, 7 if dim == 1 else 1, entry=entry
+            )
+        (dx,) = torch.autograd.grad(expected, ref, g.cpu().double(), retain_graph=True)
+        assert torch.equal(got.cpu(), dx.to(dtype))
+        assert torch.equal(i.cpu(), order)
+        assert torch.equal(g, before)

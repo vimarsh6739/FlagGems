@@ -19,10 +19,12 @@ from collections import namedtuple
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops.topk import _get_iinfo_val
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.vtc import pack_operand
 
 logger = logging.getLogger(__name__)
 
@@ -79,59 +81,62 @@ def median_small_dim_kernel(
     inner_size,
     BLOCK_N: tl.constexpr,
     BLOCK_OUT: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     out_offsets = tl.program_id(0) * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
     out_mask = out_offsets < total_outputs
     inner_offsets = out_offsets % inner_size
     outer_offsets = out_offsets // inner_size
-
-    reduction_offsets = tl.arange(0, BLOCK_N)
-    sample_mask = (reduction_offsets[None, :] < reduction_size) & out_mask[:, None]
-    sample_ptrs = (
-        inp
-        + outer_offsets[:, None] * reduction_size * inner_size
-        + reduction_offsets[None, :] * inner_size
-        + inner_offsets[:, None]
-    )
-
-    if inp.dtype.element_ty.is_floating():
-        high = float("inf")
+    if REUSE_INDEX:
+        first_match = tl.load(indices + out_offsets, out_mask, other=0)
     else:
-        high = _get_iinfo_val(inp.dtype.element_ty, return_max=True)
 
-    samples = tl.load(sample_ptrs, mask=sample_mask, other=high)
-    sortable = samples
-
-    if inp.dtype.element_ty.is_floating():
-        nan_mask = sample_mask & (samples != samples)
-        sortable = tl.where(nan_mask, high, samples)
-
-    ordered = tl.sort(sortable, dim=1, descending=False)
-    rank = (reduction_size - 1) // 2
-    rank_mask = reduction_offsets[None, :] == rank
-    median_values = tl.sum(tl.where(rank_mask, ordered, tl.zeros_like(ordered)), axis=1)
-
-    first_match = tl.argmax(
-        (sample_mask & (samples == median_values[:, None])).to(tl.int32), axis=1
-    )
-
-    if inp.dtype.element_ty.is_floating():
-        nan_i32 = nan_mask.to(tl.int32)
-        has_nan = tl.max(nan_i32, axis=1) != 0
-        first_nan = tl.argmax(nan_i32, axis=1)
-        nan_values = tl.load(
+        reduction_offsets = tl.arange(0, BLOCK_N)
+        sample_mask = (reduction_offsets[None, :] < reduction_size) & out_mask[:, None]
+        sample_ptrs = (
             inp
-            + outer_offsets * reduction_size * inner_size
-            + first_nan * inner_size
-            + inner_offsets,
-            mask=out_mask,
-            other=0.0,
+            + outer_offsets[:, None] * reduction_size * inner_size
+            + reduction_offsets[None, :] * inner_size
+            + inner_offsets[:, None]
         )
-        median_values = tl.where(has_nan, nan_values, median_values)
-        first_match = tl.where(has_nan, first_nan, first_match)
 
-    tl.store(values + out_offsets, median_values, mask=out_mask)
-    tl.store(indices + out_offsets, first_match.to(tl.int64), mask=out_mask)
+        if inp.dtype.element_ty.is_floating():
+            high = float("inf")
+        else:
+            high = _get_iinfo_val(inp.dtype.element_ty, return_max=True)
+
+        samples = tl.load(sample_ptrs, mask=sample_mask, other=high)
+        sortable = samples
+
+        if inp.dtype.element_ty.is_floating():
+            nan_mask = sample_mask & (samples != samples)
+            sortable = tl.where(nan_mask, high, samples)
+
+        ordered = tl.sort(sortable, dim=1, descending=False)
+        rank = (reduction_size - 1) // 2
+        rank_mask = reduction_offsets[None, :] == rank
+        median_values = tl.sum(
+            tl.where(rank_mask, ordered, tl.zeros_like(ordered)), axis=1
+        )
+
+        first_match = tl.argmax(
+            (sample_mask & (samples == median_values[:, None])).to(tl.int32), axis=1
+        )
+
+        if inp.dtype.element_ty.is_floating():
+            nan_i32 = nan_mask.to(tl.int32)
+            has_nan = tl.max(nan_i32, axis=1) != 0
+            first_nan = tl.argmax(nan_i32, axis=1)
+            first_match = tl.where(has_nan, first_nan, first_match)
+
+        tl.store(indices + out_offsets, first_match.to(tl.int64), out_mask)
+    loc = (
+        outer_offsets * reduction_size * inner_size
+        + first_match * inner_size
+        + inner_offsets
+    )
+    value = tl.load(inp + loc, out_mask, other=0.0)
+    tl.store(values + out_offsets, value, out_mask)
 
 
 @libentry()
@@ -1428,7 +1433,6 @@ def _median_direct_dim(inp, dim, output_shape):
 
 _MEDIAN_BACKWARD_SINGLE_PROGRAM = 4096
 _MEDIAN_BACKWARD_BLOCK = 1024
-_MEDIAN_DIM_BACKWARD_BLOCK = 1024
 _MEDIAN_BACKWARD_LAUNCH_CACHE = {}
 
 
@@ -1499,36 +1503,6 @@ def median_backward_write_kernel(
     tl.store(out + offsets, scale * match.to(grad.dtype), mask=valid)
 
 
-@libentry()
-@triton.jit
-def median_dim_backward_kernel(
-    grad_values,
-    indices,
-    out,
-    total_elements,
-    reduction_size,
-    inner_size,
-    BLOCK: tl.constexpr,
-):
-    """Gather-style ``value_selecting_reduction_backward``.
-
-    Every element of the input gradient is written, so no separate zero-fill
-    launch is needed: an element keeps ``grad_values`` only when its offset
-    along ``dim`` equals the median index the forward saved for that slice.
-    """
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    valid = offsets < total_elements
-    inner_offsets = offsets % inner_size
-    outer_offsets = offsets // (reduction_size * inner_size)
-    dim_offsets = (offsets // inner_size) % reduction_size
-    src = outer_offsets * inner_size + inner_offsets
-    grad = tl.load(grad_values + src, mask=valid, other=0.0)
-    grad_indices = tl.load(indices + src, mask=valid, other=0)
-    tl.store(
-        out + offsets, grad * (dim_offsets == grad_indices).to(grad.dtype), mask=valid
-    )
-
-
 def _median_backward(grad_output, src, value):
     n_elements = src.numel()
     grad_input = torch.empty_like(src)
@@ -1585,32 +1559,44 @@ def _median_backward_launch_config(n_elements):
     return config
 
 
-def _median_dim_backward(grad_values, indices, input_shape, reduction_size, inner_size):
-    if len(input_shape) == 0:
-        # 0-dim input: median(x, dim=0) is the identity, so is its gradient
+def _median_entry(x, dim):
+    return median_small_dim_kernel
+
+
+def _median_dim_backward(
+    grad_values, indices, input_shape, reduction_size, inner_size, *, entry=None
+):
+    if not input_shape:
         return grad_values.clone()
-    grad_input = torch.empty(
-        input_shape, dtype=grad_values.dtype, device=grad_values.device
-    )
-    total_elements = grad_input.numel()
-    if total_elements == 0:
-        return grad_input
-    grad_values = grad_values.contiguous()
-    indices = indices.contiguous()
-    with torch_device_fn.device(grad_values.device):
-        median_dim_backward_kernel[
-            (triton.cdiv(total_elements, _MEDIAN_DIM_BACKWARD_BLOCK),)
-        ](
-            grad_values,
-            indices,
-            grad_input,
-            total_elements,
-            reduction_size,
-            inner_size,
-            BLOCK=_MEDIAN_DIM_BACKWARD_BLOCK,
-            num_warps=4,
+    g = pack_operand(grad_values)
+    if not g.numel():
+        return g.new_empty(input_shape)
+    kernel = (entry or median_small_dim_kernel).jit_function
+    # The output is linear at the saved location. Replay at a zero
+    # point of the same shape and restore moved axes after the pullback.
+    with torch_device_fn.device(g.device):
+        x = g.new_zeros(input_shape)
+        dx = torch.zeros_like(x)
+        active = kernel.arg_names[0]
+        reverse = vtc.autodiff(kernel, fast_math=True, zeroed_grad_args=(active,))
+        args = (
+            vtc.Duplicated(x, dx),
+            vtc.DuplicatedNoNeed.from_seed(g),
+            vtc.Const(pack_operand(indices)),
         )
-    return grad_input
+        rows = g.numel()
+        block = triton.next_power_of_2(reduction_size)
+        if active == "inp":
+            reverse[(triton.cdiv(rows, 16),)](
+                *args, rows, reduction_size, inner_size, block, 16, True
+            )
+        else:
+            reverse[(rows,)](*args, reduction_size, block, True)
+            if inner_size != 1:
+                dx = pack_operand(
+                    dx.reshape(-1, inner_size, reduction_size).transpose(1, 2)
+                ).reshape(input_shape)
+    return dx
 
 
 class _Median(torch.autograd.Function):
@@ -1647,6 +1633,7 @@ class _MedianDim(torch.autograd.Function):
     def forward(ctx, inp, dim, keepdim):
         logger.debug("GEMS MEDIAN_DIM_FORWARD")
         values, indices = median_dim(inp, dim, keepdim)
+        ctx.entry = _median_entry(inp, dim)
         ctx.input_shape = tuple(inp.shape)
         ctx.reduction_size = inp.shape[dim] if inp.ndim else 0
         ctx.inner_size = math.prod(inp.shape[dim + 1 :]) if inp.ndim else 1
@@ -1664,6 +1651,7 @@ class _MedianDim(torch.autograd.Function):
             ctx.input_shape,
             ctx.reduction_size,
             ctx.inner_size,
+            entry=ctx.entry,
         )
         return grad_input, None, None
 
@@ -1956,4 +1944,11 @@ def median_backward(grad_output, inp, value, indices=None, dim=None):
         dim %= inp.ndim
     reduction_size = shape[dim] if shape else 0
     inner_size = math.prod(shape[dim + 1 :])
-    return _median_dim_backward(grad_output, indices, shape, reduction_size, inner_size)
+    return _median_dim_backward(
+        grad_output,
+        indices,
+        shape,
+        reduction_size,
+        inner_size,
+        entry=_median_entry(inp, dim),
+    )
