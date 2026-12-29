@@ -150,9 +150,16 @@ def test_rad2deg_backward_single_kernel():
         for event in prof.key_averages()
         if event.device_time_total > 0
     ]
-    backward = [item for item in launches if "rad2deg_backward_kernel" in item[0]]
+    backward = [item for item in launches if "revdifferad2deg_func" in item[0]]
     assert len(backward) == 1 and backward[0][1] == 1, launches
-    assert sum(count for _, count in launches) == 1, launches
+    # Combined reverse also initializes the input shadow and protects the
+    # incoming seed because this linear rule reuses it as the input point.
+    extra = [(name, n) for name, n in launches if (name, n) not in backward]
+    assert (
+        sum(n for name, n in extra if "FillFunctor" in name or "Memset" in name) == 1
+    ), launches
+    assert sum(n for name, n in extra if "Memcpy DtoD" in name) == 1, launches
+    assert sum(count for _, count in launches) == 3, launches
 
 
 # ---------------------------------------------------------------------------
