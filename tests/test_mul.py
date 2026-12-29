@@ -1411,3 +1411,16 @@ def test_mul_vtc(monkeypatch, shapes, mask):
                 assert got is None
     assert torch.equal(g, before)
     assert torch.equal(x.cpu().to(wide), a) and torch.equal(y.cpu().to(wide), b)
+
+
+@pytest.mark.mul_backward
+def test_mul_vtc_scalar():
+    from flag_gems.ops.mul import mul, mul_scalar_primal_vjp
+
+    x = torch.randn(1031, device=flag_gems.device)
+    dy = torch.randn_like(x)
+    a = x.cpu().double().requires_grad_()
+    z = a * (-0.625)
+    torch.testing.assert_close(mul(x, -0.625).cpu(), z.float())
+    (ref,) = torch.autograd.grad(z, a, dy.cpu().double())
+    torch.testing.assert_close(mul_scalar_primal_vjp(dy, x, -0.625).cpu(), ref.float())

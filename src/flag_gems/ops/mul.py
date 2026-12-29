@@ -1316,3 +1316,30 @@ def _mul_(
 def mul_(A, B):
     logger.debug("GEMS MUL_")
     return _mul_(A, B)
+
+
+def mul_scalar_primal_vjp(grad_output, input, scalar):
+    """Reverse the tensor operand of the contiguous scalar specialization."""
+    if (
+        input.shape != grad_output.shape
+        or input.dtype != grad_output.dtype
+        or not input.is_contiguous()
+    ):
+        raise ValueError("Expected an equal-shape cotangent for a contiguous input")
+    dx = torch.zeros_like(input)
+    n = input.numel()
+    if n:
+        fn = mul_scalar_kernel.jit_function
+        reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("x_ptr",))
+        with torch_device_fn.device(input.device):
+            reverse[(triton.cdiv(n, 256),)](
+                vtc.Duplicated(input.resolve_neg(), dx),
+                vtc.DuplicatedNoNeed.from_seed(grad_output.resolve_neg().contiguous()),
+                scalar,
+                n,
+                dtype=_dtype_name(input.dtype),
+                BLOCK_SIZE=256,
+                IS_BOOL=False,
+                UPCAST_TO_FP32=input.dtype in (torch.float16, torch.bfloat16),
+            )
+    return dx
