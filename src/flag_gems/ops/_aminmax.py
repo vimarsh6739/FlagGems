@@ -24,6 +24,12 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.limits import get_dtype_max, get_dtype_min
+from flag_gems.utils.vtc_extrema import (
+    full_vjp,
+    merge_extrema,
+    partial_extremum,
+    partial_storage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +43,8 @@ def _aminmax_kernel_1(
     M,
     BLOCK_SIZE: tl.constexpr,
     IS_FLOAT: tl.constexpr,
+    low_count,
+    high_count,
 ):
     pid = ext.program_id(0)
 
@@ -48,21 +56,14 @@ def _aminmax_kernel_1(
     min_val = tl.load(inp_ptrs, mask=mask, other=min_fill)
     max_val = tl.load(inp_ptrs, mask=mask, other=max_fill)
 
-    if IS_FLOAT:
-        # torch._aminmax returns NaN for *both* outputs when any input is NaN,
-        # but tl.min/tl.max drop NaNs instead of propagating them. Detect a NaN
-        # in this tile (x != x is only true for NaN) and force both results to
-        # NaN, which also keeps the second stage's inputs NaN-tainted.
-        has_nan = tl.sum((min_val != min_val).to(tl.int32)) > 0
-        min_red = tl.min(min_val)
-        max_red = tl.max(max_val)
-        nan = float("nan")
-        min_val = tl.where(has_nan, nan, min_red)
-        max_val = tl.where(has_nan, nan, max_red)
+    if IS_FLOAT and inp.type.element_ty.primitive_bitwidth >= 16:
+        min_val, low = partial_extremum(min_val, mask, min_fill, False)
+        max_val, high = partial_extremum(max_val, mask, max_fill, True)
+        tl.store(low_count + pid, low)
+        tl.store(high_count + pid, high)
     else:
         min_val = tl.min(min_val)
         max_val = tl.max(max_val)
-
     min_ptr = min_out + pid
     max_ptr = max_out + pid
     tl.store(min_ptr, min_val)
@@ -79,6 +80,8 @@ def _aminmax_kernel_2(
     mid_size,
     BLOCK_MID: tl.constexpr,
     IS_FLOAT: tl.constexpr,
+    low_count,
+    high_count,
 ):
     offset = tl.arange(0, BLOCK_MID)
     min_ptrs = min_inp + offset
@@ -89,23 +92,12 @@ def _aminmax_kernel_2(
     min_val = tl.load(min_ptrs, mask=mask, other=min_fill)
     max_val = tl.load(max_ptrs, mask=mask, other=max_fill)
 
-    if IS_FLOAT:
-        # Second stage needs the same guard: stage one writes NaN into both
-        # partial buffers when it sees one, and tl.min/tl.max would drop it here.
-        # Either buffer carrying a NaN taints both outputs.
-        has_nan = (
-            tl.sum((min_val != min_val).to(tl.int32))
-            + tl.sum((max_val != max_val).to(tl.int32))
-        ) > 0
-        min_red = tl.min(min_val)
-        max_red = tl.max(max_val)
-        nan = float("nan")
-        min_val = tl.where(has_nan, nan, min_red)
-        max_val = tl.where(has_nan, nan, max_red)
+    if IS_FLOAT and min_inp.type.element_ty.primitive_bitwidth >= 16:
+        min_val = merge_extrema(min_val, low_count, offset, mask, False)
+        max_val = merge_extrema(max_val, high_count, offset, mask, True)
     else:
         min_val = tl.min(min_val)
         max_val = tl.max(max_val)
-
     tl.store(min_out, min_val)
     tl.store(max_out, max_val)
 
@@ -122,7 +114,7 @@ def _aminmax_run(inp, out0=None, out1=None):
     # The kernels index with a flat offset, so a sliced, transposed or expanded
     # view would be read in the wrong element order (or past its end for an
     # expanded view, whose stride is 0). Materialize a dense copy first.
-    inp = inp.contiguous()
+    inp = inp.resolve_neg().contiguous()
 
     M = inp.numel()
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
@@ -155,8 +147,7 @@ def _aminmax_run(inp, out0=None, out1=None):
             out1.resize_(())
         min_out, max_out = out0, out1
 
-    min_mid = torch.empty((mid_size,), dtype=dtype, device=inp.device)
-    max_mid = torch.empty((mid_size,), dtype=dtype, device=inp.device)
+    (min_mid, max_mid), counts = partial_storage(inp, mid_size, 2)
 
     with torch_device_fn.device(inp.device):
         _aminmax_kernel_1[(mid_size, 1)](
@@ -165,7 +156,8 @@ def _aminmax_run(inp, out0=None, out1=None):
             max_mid,
             M,
             block_size,
-            IS_FLOAT=is_float,
+            is_float,
+            *counts,
         )
         _aminmax_kernel_2[(1, 1)](
             min_mid,
@@ -174,12 +166,30 @@ def _aminmax_run(inp, out0=None, out1=None):
             max_out,
             mid_size,
             block_mid,
-            IS_FLOAT=is_float,
+            is_float,
+            *counts,
         )
     return min_out, max_out
 
 
+class _GlobalExtrema(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp):
+        outputs = _aminmax_run(inp)
+        ctx.save_for_backward(inp, *outputs)
+        return outputs
+
+    @staticmethod
+    def backward(ctx, low, high):
+        inp, *outputs = ctx.saved_tensors
+        return full_vjp(
+            _aminmax_kernel_1, _aminmax_kernel_2, inp, outputs, (low, high), True
+        )
+
+
 def _aminmax(inp):
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _GlobalExtrema.apply(inp)
     logger.debug("GEMS _AMINMAX")
     return _aminmax_run(inp)
 
