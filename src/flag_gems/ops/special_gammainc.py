@@ -104,3 +104,14 @@ def special_gammainc(a: torch.Tensor, x: torch.Tensor, *, out: torch.Tensor = No
         return special_gammainc_func(a, x)
     special_gammainc_func(a, x, out0=out)
     return out
+
+
+def primal_vjp(grad, a, x):
+    """Pull back positive arguments with passive shape, like igamma_backward."""
+    from flag_gems.utils.vtc import pointwise_vjp
+
+    if a.shape != x.shape or grad.shape != x.shape:
+        raise ValueError("Expected matching shape, argument and seed")
+    return pointwise_vjp(
+        special_gammainc_func, grad, a, x, active=(1,), strong_zero=True
+    )[0]
