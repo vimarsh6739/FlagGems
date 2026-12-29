@@ -409,43 +409,73 @@ def _topk_stage2_kernel_impl(
     N,
     BLOCK_SIZE: tl.constexpr,
     DESCENDING: tl.constexpr,
+    source_ptr=None,
+    source_width: tl.constexpr = 0,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     cur_batch = tle.program_id(0)
-    chunk_x += cur_batch * N
-    chunk_index += cur_batch * N
-    y_ptr += cur_batch * k
-    index_ptr += cur_batch * k
-    cols = tl.arange(0, BLOCK_SIZE)
-    mask = cols < N
+    if REUSE_INDEX:
+        cols = tl.arange(0, BLOCK_SIZE)
+        live = cols < k
+        loc = tl.load(index_ptr + cur_batch * k + cols, live, other=-1)
+        chosen = tl.load(
+            source_ptr + cur_batch * source_width + loc,
+            live & (loc >= 0) & (loc < source_width),
+            other=0.0,
+        )
+        tl.store(y_ptr + cur_batch * k + cols, chosen, live)
+    else:
+        chunk_x += cur_batch * N
+        chunk_index += cur_batch * N
+        y_ptr += cur_batch * k
+        index_ptr += cur_batch * k
+        cols = tl.arange(0, BLOCK_SIZE)
+        mask = cols < N
 
-    pad_val = float("-inf") if DESCENDING else float("inf")
-    mask_index_val = _MIN_INT32_VAL if DESCENDING else _MAX_INT32_VAL
+        pad_val = float("-inf") if DESCENDING else float("inf")
+        mask_index_val = _MIN_INT32_VAL if DESCENDING else _MAX_INT32_VAL
 
-    chunk_x_val = tl.load(chunk_x + cols, mask=mask, other=pad_val).to(tl.float32)
-    chunk_index_val = tl.load(chunk_index + cols, mask=mask, other=mask_index_val).to(
-        tl.int32
-    )
+        chunk_x_val = tl.load(chunk_x + cols, mask=mask, other=pad_val).to(tl.float32)
+        chunk_index_val = tl.load(
+            chunk_index + cols, mask=mask, other=mask_index_val
+        ).to(tl.int32)
 
-    # Use iterative selection instead of argsort to avoid NaN from -inf * 0
-    # in the bitonic sort's compare-and-swap (y * mask where mask has 0).
-    available = mask
-    for k_idx in range(k):
-        if DESCENDING:
-            select_val = tl.max(chunk_x_val)
-        else:
-            select_val = tl.min(chunk_x_val)
-        is_candidate = available & (chunk_x_val == select_val)
-        candidate_indices = tl.where(is_candidate, cols, BLOCK_SIZE)
-        select_idx = tl.argmin(candidate_indices, axis=0)
+        # Use iterative selection instead of argsort to avoid NaN from -inf * 0
+        # in the bitonic sort's compare-and-swap (y * mask where mask has 0).
+        available = mask
+        for k_idx in range(k):
+            if DESCENDING:
+                select_val = tl.max(chunk_x_val)
+            else:
+                select_val = tl.min(chunk_x_val)
+            is_candidate = available & (chunk_x_val == select_val)
+            candidate_indices = tl.where(is_candidate, cols, BLOCK_SIZE)
+            select_idx = tl.argmin(candidate_indices, axis=0)
 
-        tl.store(y_ptr + k_idx, select_val)
-        select_global_idx = tl.sum(tl.where(cols == select_idx, chunk_index_val, 0))
-        tl.store(index_ptr + k_idx, select_global_idx)
-        if DESCENDING:
-            chunk_x_val = tl.where(cols == select_idx, float("-inf"), chunk_x_val)
-        else:
-            chunk_x_val = tl.where(cols == select_idx, float("inf"), chunk_x_val)
-        available = available & (cols != select_idx)
+            select_global_idx = tl.sum(tl.where(cols == select_idx, chunk_index_val, 0))
+            if source_ptr is not None:
+                # First-stage values decide the order. Read the chosen value
+                # directly from the original input so the final global indices
+                # suffice on the value-only path.
+                valid = tl.sum(is_candidate.to(tl.int32), 0) > 0
+                valid = (
+                    valid
+                    & (select_global_idx >= 0)
+                    & (select_global_idx < source_width)
+                )
+                chosen = tl.load(
+                    source_ptr + cur_batch * source_width + select_global_idx,
+                    valid,
+                    other=0.0,
+                )
+                select_val = tl.where(valid, chosen.to(tl.float32), select_val)
+            tl.store(y_ptr + k_idx, select_val)
+            tl.store(index_ptr + k_idx, select_global_idx)
+            if DESCENDING:
+                chunk_x_val = tl.where(cols == select_idx, float("-inf"), chunk_x_val)
+            else:
+                chunk_x_val = tl.where(cols == select_idx, float("inf"), chunk_x_val)
+            available = available & (cols != select_idx)
 
 
 @libentry()
@@ -460,6 +490,9 @@ def topk_stage2_kernel(
     N: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     DESCENDING: tl.constexpr,
+    source_ptr=None,
+    source_width: tl.constexpr = 0,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     _topk_stage2_kernel_impl(
         y_ptr,
@@ -471,6 +504,9 @@ def topk_stage2_kernel(
         N,
         BLOCK_SIZE,
         DESCENDING,
+        source_ptr,
+        source_width,
+        REUSE_INDEX,
     )
 
 
@@ -878,6 +914,11 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
             stage2_elem_cnt,
             BLOCK_SIZE,
             descending,
+            **(
+                {"source_ptr": x, "source_width": topk_elem_cnt}
+                if runtime_device.vendor_name != "thead"
+                else {}
+            ),
         )
 
     return (stage2_out, stage2_out_idx)

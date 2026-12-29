@@ -84,12 +84,34 @@ def _reverse_selection(
         batch = x.numel() // n
         if entry is None:
             entry = kernels._dispatch_topk_single_stage_kernel
+            if n >= 4096 and kernels.runtime_device.vendor_name != "thead":
+                entry = kernels.topk_stage2_kernel
         fn = entry.jit_function
         point = vtc.Duplicated(x, dx)
         out = vtc.DuplicatedNoNeed.from_seed(g)
         selected = vtc.Const(idx)
-        reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("x_ptr",))
-        if "stage1_kernel" in fn.__name__:
+        merge = "stage2_kernel" in fn.__name__
+        active = "source_ptr" if merge else "x_ptr"
+        reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=(active,))
+        if merge:
+            tile = triton.next_power_of_2(k)
+            chunk = max(1024, tile)
+            partial_width = triton.cdiv(n, chunk) * k
+            reverse[(batch,)](
+                out,
+                selected,
+                None,
+                None,
+                dim,
+                k,
+                partial_width,
+                triton.next_power_of_2(partial_width),
+                largest,
+                point,
+                n,
+                True,
+            )
+        elif "stage1_kernel" in fn.__name__:
             reverse[(batch, chunks)](out, selected, point, k, n, width, largest, True)
         else:
             tile = triton.next_power_of_2(k)
