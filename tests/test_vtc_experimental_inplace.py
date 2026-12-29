@@ -83,3 +83,9 @@ def test_vtc_cos_inplace(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_sin_inplace(dtype):
     _check("sin", dtype)
+
+
+@pytest.mark.cosh
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_cosh_inplace(dtype):
+    _check("cosh", dtype)
