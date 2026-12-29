@@ -465,7 +465,7 @@ def test_special_psi_out_rejects_incompatible_dtype():
 
 
 @pytest.mark.special_psi
-@pytest.mark.parametrize("dtype,strided", [(32, False)])
+@pytest.mark.parametrize("dtype,strided", [(32, False), (64, False)])
 def test_vtc_psi(dtype, strided):
     x = torch.tensor(
         [-0.25, -1.5, -3.625, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 8.0, 10.0, 12.0],

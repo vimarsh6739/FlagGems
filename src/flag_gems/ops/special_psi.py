@@ -195,14 +195,18 @@ def _body32(x, PORTABLE: tl.constexpr = False):
 
 
 @triton.jit
-def _body64(x):
+def _body64(x, PORTABLE: tl.constexpr = False):
     """ATen calc_digamma for a float64 accumulator."""
     neg = x < 0.0
     isint = neg & (x == tl.floor(x))
     red = x - tl.ceil(x)
-    refl = -3.1415926535897932384626433832795028841971 / libdevice.tan(
-        3.1415926535897932384626433832795028841971 * red
-    )
+    if PORTABLE:
+        ph = 3.1415926535897932384626433832795028841971 * red
+        refl = -3.1415926535897932384626433832795028841971 * tl.cos(ph) / tl.sin(ph)
+    else:
+        refl = -3.1415926535897932384626433832795028841971 / libdevice.tan(
+            3.1415926535897932384626433832795028841971 * red
+        )
     base = tl.where(neg, 1.0 - x, x)
 
     # Same >= 6 recurrence as the fp32 body (see there).
@@ -226,10 +230,16 @@ def _body64(x):
     logy = tl.log(y)
     asym = logy - (0.5 / y) - yv + result
     asym = tl.where(y < 1.0e17, asym, logy - (0.5 / y) + result)
-    asym = tl.where(y == 10.0, result + 2.25175258906672110764, asym)
+    # Retain the slope at the exact constant shortcut.
+    if not PORTABLE:
+        asym = tl.where(y == 10.0, result + 2.25175258906672110764, asym)
 
     out = tl.where(neg, asym + refl, asym)
     nanv = tl.zeros_like(x) * float("nan")
+    if PORTABLE:
+        # At a negative integer keep the pole in the primal, with
+        # its original NaN value and the limiting singular slope.
+        nanv = nanv - 1.0 / red
     out = tl.where(isint, nanv, out)
     return tl.where(x == 0.0, -1.0 / x, out)
 
@@ -307,12 +317,12 @@ def _psi_flat32(x_ptr, o_ptr, n, BLOCK: tl.constexpr, PORTABLE: tl.constexpr = F
 
 
 @triton.jit
-def _psi_flat64(x_ptr, o_ptr, n, BLOCK: tl.constexpr):
+def _psi_flat64(x_ptr, o_ptr, n, BLOCK: tl.constexpr, PORTABLE: tl.constexpr = False):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
     x = tl.load(x_ptr + offs, mask=mask).to(tl.float64)
-    tl.store(o_ptr + offs, _body64(x), mask=mask)
+    tl.store(o_ptr + offs, _body64(x, PORTABLE), mask=mask)
 
 
 @triton.jit
@@ -523,6 +533,8 @@ class _PsiFunction(torch.autograd.Function):
         g = pack_operand(grad_out)
         if x.is_contiguous() and x.dtype != torch.float64:
             return _reverse_psi(_psi_flat32, x, g, False)
+        if x.is_contiguous() and x.dtype == torch.float64:
+            return _reverse_psi(_psi_flat64, x, g, False)
         out = torch.empty(g.shape, dtype=g.dtype, device=g.device)
         if out.numel():
             _trig_launch(x, g, out)
