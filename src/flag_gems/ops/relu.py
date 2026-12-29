@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -28,19 +29,16 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def relu_forward(x):
-    return tl.where(x > 0, x, 0)
-
-
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
-@triton.jit
-def _relu_backward_func(x, dy):
-    return tl.where(x <= 0, 0, dy)
+    # Preserve NaN and select the inactive branch at zero.
+    return tl.where(x <= 0, 0, x)
 
 
 def relu_backward(grad_output, result):
     """Gradient of ReLU using the forward result as the positivity mask."""
     logger.debug("GEMS RELU_BACKWARD")
-    return _relu_backward_func(result, grad_output)
+    # ReLU is idempotent. Every point mapping to zero has the same
+    # inactive derivative at zero, so the saved result is a valid point.
+    return pointwise_vjp(relu_forward, grad_output, result)[0]
 
 
 def _relu_impl(self):

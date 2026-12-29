@@ -169,7 +169,7 @@ def test_relu_backward_single_kernel():
         for event in prof.key_averages()
         if event.device_time_total > 0
     ]
-    backward = [item for item in launches if "relu_backward" in item[0].lower()]
+    backward = [item for item in launches if "revdifferelu_forward" in item[0].lower()]
     assert len(backward) == 1 and backward[0][1] == 1, launches
 
 
