@@ -47,6 +47,7 @@ import flag_gems
             False,
             True,
         ),
+        ("_batch_norm_with_update", "_batch_norm_with_update_vtc", True, False),
     ],
 )
 @pytest.mark.parametrize("activities", ["all", "x", "affine", "none"])

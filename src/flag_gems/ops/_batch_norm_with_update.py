@@ -24,6 +24,7 @@ from torch import Tensor
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.vtc_batch import BatchNormVTC
 
 logger = logging.getLogger(__name__)
 
@@ -68,8 +69,8 @@ def batch_norm_with_update_kernel(
     output_pointer,
     running_mean_pointer,
     running_var_pointer,
-    batch_dim,
-    spatial_dim,
+    batch_dim: tl.constexpr,
+    spatial_dim: tl.constexpr,
     input_batch_stride,
     input_feat_stride,
     input_spatial_stride,
@@ -140,18 +141,20 @@ def batch_norm_with_update_kernel(
     tl.store(feat_pid + mean_pointer, mean)
     tl.store(feat_pid + inv_std_pointer, inv_std)
 
-    running_mean_pointer += feat_pid * running_mean_stride
-    running_var_pointer += feat_pid * running_var_stride
+    # The running update is a forward-only side effect.
+    if running_mean_pointer is not None:
+        running_mean_pointer += feat_pid * running_mean_stride
+        running_var_pointer += feat_pid * running_var_stride
 
-    running_mean = tl.load(running_mean_pointer)
-    running_var = tl.load(running_var_pointer)
+        running_mean = tl.load(running_mean_pointer)
+        running_var = tl.load(running_var_pointer)
 
-    n = batch_dim * spatial_dim
-    tl.store(running_mean_pointer, (1 - momentum) * running_mean + momentum * mean)
-    tl.store(
-        running_var_pointer,
-        (1 - momentum) * running_var + momentum * var * n / (n - 1),
-    )
+        n = batch_dim * spatial_dim
+        tl.store(running_mean_pointer, (1 - momentum) * running_mean + momentum * mean)
+        tl.store(
+            running_var_pointer,
+            (1 - momentum) * running_var + momentum * var * n / (n - 1),
+        )
 
     if weight_pointer:
         weight = tl.load(feat_pid * weight_stride + weight_pointer).to(ACC_DTYPE)
@@ -210,6 +213,47 @@ def _batch_norm_with_update(
     (output, save_mean, save_invstd, reserve). running_mean and running_var
     are updated in place.
     """
+    return _batch_norm_with_update_primal(
+        input, weight, bias, running_mean, running_var, momentum, eps
+    )
+
+
+def _batch_norm_with_update_vtc(
+    input: Tensor,
+    weight=None,
+    bias=None,
+    running_mean=None,
+    running_var=None,
+    momentum=0.1,
+    eps=1e-05,
+):
+    """Use the original forward and a VTC pullback of its selected tile."""
+    return BatchNormVTC.apply(
+        _batch_norm_with_update_primal,
+        batch_norm_with_update_kernel,
+        input,
+        weight,
+        bias,
+        running_mean,
+        running_var,
+        momentum,
+        eps,
+        True,
+        (momentum, eps),
+    )
+
+
+def _batch_norm_with_update_primal(
+    input: Tensor,
+    weight=None,
+    bias=None,
+    running_mean=None,
+    running_var=None,
+    momentum=0.1,
+    eps=1e-05,
+    *,
+    _vtc=None,
+):
     logger.debug("GEMS _BATCH_NORM_WITH_UPDATE")
 
     input_3d = make_3d_for_bn(input)
@@ -255,7 +299,7 @@ def _batch_norm_with_update(
 
     # Launches 1D grid where each program operates over one feature.
     with torch_device_fn.device(input.device):
-        batch_norm_with_update_kernel[(feat_dim,)](
+        _, context_meta = batch_norm_with_update_kernel[(feat_dim,)](
             input_3d,
             weight,
             bias,
@@ -276,6 +320,8 @@ def _batch_norm_with_update(
             eps,
             IS_FP64=is_fp64,
         )
+        if _vtc is not None:
+            _vtc.meta = context_meta
 
     # save_invstd is 1/sqrt(var + eps), matching PyTorch's convention.
     save_invstd = inv_std

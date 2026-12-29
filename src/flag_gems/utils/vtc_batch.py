@@ -88,7 +88,11 @@ class BatchNormVTC(torch.autograd.Function):
                 extra = (ctx.momentum,)
                 if "is_train" in names:
                     meta["is_train"] = ctx.training
-
+                if "weight_stride" in names:
+                    # Running estimates are unused when replaying the
+                    # training kernel. Parameters above are contiguous.
+                    extra = (1, 1, 1, 1, *extra)
+                    meta["IS_FP64"] = x.dtype == torch.float64
                 if not ctx.training:
                     stat_args = (None, None)
                 else:
