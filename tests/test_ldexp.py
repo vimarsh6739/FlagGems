@@ -514,3 +514,41 @@ def test_autograd_fallthrough_dispatch_registration(op_name):
         assert dispatch_keys == (
             (f"Autograd{op_registrar.reg_key}", torch.library.fallthrough_kernel),
         )
+
+
+@pytest.mark.ldexp
+@pytest.mark.parametrize("dtype", [torch.float32])
+@pytest.mark.parametrize("integer", [False, True])
+def test_vtc_ldexp(dtype, integer):
+    x = torch.randn((5, 31), device=flag_gems.device, dtype=dtype)
+    x[1] = 0.0
+    x[2] = -0.0
+    x.requires_grad_()
+    original = x.detach().clone()
+    y = (
+        torch.randint(-5, 6, (31,), device=x.device)
+        if integer
+        else torch.randn((31,), dtype=dtype, device=x.device, requires_grad=True)
+    )
+    r = x.detach().cpu().double().requires_grad_()
+    e = y.detach().cpu() if integer else y.detach().cpu().double().requires_grad_()
+    val = flag_gems.ldexp(x, y)
+    # Integer negative powers in the native autograd formula can
+    # round 2**n to integer zero. Differentiate the real extension.
+    ref = torch.ldexp(r, e.double())
+    tol = 1e-11 if dtype == torch.float64 else 3e-6
+    torch.testing.assert_close(val.cpu(), ref.to(dtype), rtol=tol, atol=tol)
+    assert torch.equal(val.cpu().signbit(), ref.signbit())
+    g = torch.randn_like(val)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        before = seed.clone()
+        grads = torch.autograd.grad(
+            val, (x,) if integer else (x, y), seed, retain_graph=True
+        )
+        want = torch.autograd.grad(
+            ref, (r,) if integer else (r, e), seed.cpu().double(), retain_graph=True
+        )
+        for a, b in zip(grads, want):
+            torch.testing.assert_close(a.cpu(), b.to(dtype), rtol=tol, atol=tol)
+        assert torch.equal(seed, before)
+        assert torch.equal(x, original)

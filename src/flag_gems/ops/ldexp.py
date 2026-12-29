@@ -24,6 +24,7 @@ from flag_gems.ops.neg import neg
 from flag_gems.ops.zeros_like import zeros_like
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.type_utils import ELEMENTWISE_TYPE_PROMOTION_KIND, type_promotion
+from flag_gems.utils.vtc import pack_operand, pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -139,7 +140,10 @@ def ldexp_func(x, y):
     zero = prod == 0.0
     sign_xor = (xf.to(tl.int32, bitcast=True) ^ p.to(tl.int32, bitcast=True)) < 0
     neg_zero = tl.full((), -2147483648, tl.int32).to(tl.float32, bitcast=True)
-    return tl.where(zero, tl.where(sign_xor, neg_zero, 0.0), prod)
+    # Keep an already-correct zero on the product path. Replacing
+    # every zero by a bit constant removes the tangent at x=0.
+    wrong_sign = (prod.to(tl.int32, bitcast=True) < 0) != sign_xor
+    return tl.where(zero & wrong_sign, tl.where(sign_xor, neg_zero, 0.0), prod)
 
 
 @pointwise_dynamic(is_tensor=[True, True], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
@@ -365,6 +369,33 @@ def _ldexp_impl(self, other, out=None):
     return _copy_result(out, result)
 
 
+def _real_vjp(fn, grad, self, other, dtype, needs):
+    # The integer-exponent kernels manipulate the significand or
+    # call libdevice. Keep their exact values for the forward. Their
+    # continuous extension is the existing real-exponent primal,
+    # with the original integer convention applied before promotion.
+    device = _result_device(self, other)
+    if self.device != device:
+        self = torch.tensor(self.item(), device=device, dtype=self.dtype)
+    if other.device != device:
+        other = torch.tensor(other.item(), device=device, dtype=other.dtype)
+    need_exponent = other.is_floating_point()
+    y = other
+    if not need_exponent and _WRAP_INTEGER_EXPONENT:
+        y = pack_operand(other, torch.int32)
+    x = pack_operand(self, dtype)
+    y = pack_operand(y, dtype)
+    g = pack_operand(grad, dtype)
+    active = tuple(i for i in range(2) if needs[i] and (i == 0 or need_exponent))
+    if not active:
+        return None, None
+    parts = pointwise_vjp(fn, g, x, y, active=active)
+    results = [None, None]
+    for i, t in zip(active, parts):
+        results[i] = pack_operand(t, grad.dtype)
+    return tuple(results)
+
+
 def ldexp_backward(grad_output, self, other):
     """Backward of ``ldexp``.
 
@@ -373,7 +404,14 @@ def ldexp_backward(grad_output, self, other):
     differentiable and return ``None``. Complex ``self`` only supports the
     ``self`` gradient here.
     """
+    return _backward(grad_output, self, other, (True, True))
+
+
+def _backward(grad_output, self, other, needs):
     logger.debug("GEMS LDEXP_BACKWARD")
+    dtype = _result_dtype(self, other)
+    if dtype in (torch.float16, torch.bfloat16, torch.float32):
+        return _real_vjp(ldexp_func, grad_output, self, other, torch.float32, needs)
     scale = _ldexp_impl(torch.ones_like(self), other)
     grad_self = grad_output * scale
     if other.is_floating_point() and not self.is_complex():
@@ -392,7 +430,7 @@ class LdexpFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         self, other = ctx.saved_tensors
-        return ldexp_backward(grad_output, self, other)
+        return _backward(grad_output, self, other, ctx.needs_input_grad)
 
 
 def ldexp(self, other):
