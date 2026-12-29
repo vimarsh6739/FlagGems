@@ -16,15 +16,15 @@
 """Reverse-mode launchers for the small and staged vector dot products."""
 
 import logging
+import math
 
 import torch
 import triton
 import triton.language as tl
 import vtc
 
-from flag_gems.ops.dot import dot_kernel
+from flag_gems.ops.dot import dot_kernel, dot_kernel_1, dot_kernel_2
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
@@ -32,112 +32,63 @@ logger = logging.getLogger(__name__)
 _short = vtc.autodiff(
     dot_kernel.jit_function, fast_math=True, zeroed_grad_args=("x_ptr", "y_ptr")
 )
-# 1024 elements per program: this is a pure elementwise read 3 / write 2 kernel,
-# so a wide block amortises the launch overhead.
-_BLOCK = 1024
-_NUM_WARPS = 4
+_partial = vtc.autodiff(
+    dot_kernel_1.jit_function, fast_math=True, zeroed_grad_args=("x_ptr", "y_ptr")
+)
+_finish = vtc.autodiff(
+    dot_kernel_2.jit_function, fast_math=True, zeroed_grad_args=("mid_ptr",)
+)
 
 
-@libentry()
-@triton.jit
-def _dot_backward_kernel(
-    grad_ptr,
-    self_ptr,
-    other_ptr,
-    grad_self_ptr,
-    grad_other_ptr,
-    n_elements,
-    GRAD_SCALAR: tl.constexpr,
-    IS64: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    pid = tl.program_id(axis=0)
-    offsets = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offsets < n_elements
-
-    # ``dot`` returns a 0-dim tensor, so the upstream gradient is normally a
-    # scalar.  Loading it once avoids reading ``grad_ptr + offsets`` past the
-    # single element the caller provided.
-    if GRAD_SCALAR:
-        grad = tl.load(grad_ptr)
-        x = tl.load(self_ptr + offsets, mask=mask)
-        y = tl.load(other_ptr + offsets, mask=mask)
-    else:
-        grad = tl.load(grad_ptr + offsets, mask=mask)
-        x = tl.load(self_ptr + offsets, mask=mask)
-        y = tl.load(other_ptr + offsets, mask=mask)
-
-    if IS64:
-        # fp64 needs no opmath upcast: multiplying in the storage dtype is
-        # bit-identical to ATen's ``DotBackward0``.
-        grad_self = grad * y
-        grad_other = grad * x
-    else:
-        # fp32 and lower: ATen runs the multiply in fp32 opmath and materialises
-        # the result back into the storage dtype.
-        dt = grad_ptr.dtype.element_ty
-        g32 = grad.to(tl.float32)
-        x32 = x.to(tl.float32)
-        y32 = y.to(tl.float32)
-
-        grad_self = (g32 * y32).to(dt)
-        grad_other = (g32 * x32).to(dt)
-
-    tl.store(grad_self_ptr + offsets, grad_self, mask=mask)
-    tl.store(grad_other_ptr + offsets, grad_other, mask=mask)
-
-
-def _dot_backward_impl(grad_output: torch.Tensor, x: torch.Tensor, y: torch.Tensor):
-    """Equal-shape contiguous Triton path."""
+def _dot_backward_impl(grad_output, x, y):
+    x, y = x.contiguous(), y.contiguous()
+    dx, dy = torch.zeros_like(x), torch.zeros_like(y)
     n = x.numel()
-    if 0 < n < 4096 and grad_output.numel() == 1:
-        x, y = x.contiguous(), y.contiguous()
-        dx, dy = torch.zeros_like(x), torch.zeros_like(y)
-        wide = x.dtype == torch.float64
-        dtype = torch.float64 if wide else torch.float32
-        with torch_device_fn.device(x.device):
+    if not n:
+        return dx, dy
+    # Keep the separate FP64 backward contract. The ordinary forward
+    # evaluates each product in FP32 and casts the final scalar.
+    wide = x.dtype == torch.float64
+    dtype = torch.float64 if wide else torch.float32
+    opmath = tl.float64 if wide else tl.float32
+    pairs = vtc.Duplicated(x, dx), vtc.Duplicated(y, dy)
+    grad = grad_output.contiguous()
+    with torch_device_fn.device(x.device):
+        if grad.numel() != 1:
+            # The standalone helper also accepts per-element seeds.
+            # Each partial dot of width one then has its own output.
+            _partial[(n,)](
+                *pairs,
+                vtc.DuplicatedNoNeed.from_seed(grad.to(dtype)),
+                n,
+                1,
+                OPMATH=opmath,
+            )
+        elif n < 4096:
             _short[(1, 1, 1)](
-                vtc.Duplicated(x, dx),
-                vtc.Duplicated(y, dy),
-                vtc.DuplicatedNoNeed.from_seed(grad_output.contiguous().to(dtype)),
+                *pairs,
+                vtc.DuplicatedNoNeed.from_seed(grad.to(dtype)),
                 n,
                 triton.next_power_of_2(n),
-                OPMATH=tl.float64 if wide else tl.float32,
+                OPMATH=opmath,
             )
-        return dx, dy
-
-    grad_contig = grad_output.contiguous()
-    x_contig = x.contiguous()
-    y_contig = y.contiguous()
-
-    grad_x = torch.empty(x.shape, dtype=x.dtype, device=x.device)
-    grad_y = torch.empty(y.shape, dtype=y.dtype, device=y.device)
-
-    n_elements = x_contig.numel()
-    if n_elements == 0:
-        return grad_x, grad_y
-
-    # ``dot`` produces a 0-dim output, so the upstream gradient is typically a
-    # scalar; if a caller passes a full-shape tensor, read it elementwise.
-    grad_scalar = grad_contig.numel() == 1 and grad_contig.dim() <= 1
-
-    # 1024 elements per program with 4 warps
-    block = _BLOCK
-    grid = (triton.cdiv(n_elements, block),)
-    with torch_device_fn.device(x.device):
-        _dot_backward_kernel[grid](
-            grad_contig,
-            x_contig,
-            y_contig,
-            grad_x,
-            grad_y,
-            n_elements,
-            GRAD_SCALAR=grad_scalar,
-            IS64=(x.dtype == torch.float64),
-            BLOCK=block,
-            num_warps=_NUM_WARPS,
-        )
-    return grad_x, grad_y
+        else:
+            block = triton.next_power_of_2(math.ceil(math.sqrt(n)))
+            m = triton.cdiv(n, block)
+            # The second stage is linear. Its value is never needed for
+            # reverse, so there is no need to save forward partials.
+            mid = torch.zeros(m, device=x.device, dtype=dtype)
+            dmid = torch.zeros_like(mid)
+            _finish[(1, 1, 1)](
+                vtc.Duplicated(mid, dmid),
+                vtc.DuplicatedNoNeed.from_seed(grad),
+                m,
+                triton.next_power_of_2(m),
+            )
+            _partial[(m, 1, 1)](
+                *pairs, vtc.DuplicatedNoNeed.from_seed(dmid), n, block, OPMATH=opmath
+            )
+    return dx, dy
 
 
 def dot_backward(
@@ -164,26 +115,21 @@ def dot_backward(
         raise TypeError("dot_backward expects tensor self_ and tensor arguments")
 
     if self_.shape != tensor.shape:
-        # Broadcast operands: autograd reduces the upstream gradient to the
-        # output shape and sums it back down per operand.  Compose the same
-        # ATen formula here; a fused broadcast kernel is not worth a second
-        # code path for an elementwise op.
-        grad_x, grad_y = _broadcast_fallback(grad_output, self_, tensor)
+        grad_x, grad_y = _broadcast_dot(grad_output, self_, tensor)
         return grad_x, grad_y
 
     return _dot_backward_impl(grad_output, self_, tensor)
 
 
-def _broadcast_fallback(grad_output, x, y):
-    """Broadcast fallback: ATen's exact formula plus the reduction."""
+def _broadcast_dot(grad_output, x, y):
+    """Pull back the broadcast dot and reduce to the original shapes."""
     out_shape = torch.broadcast_shapes(x.shape, y.shape)  # allow-torch-compute
     grad = grad_output
     if grad.shape != out_shape:
         grad = grad.expand(out_shape)
     x_full = x.expand(out_shape)
     y_full = y.expand(out_shape)
-    grad_x = grad * y_full  # allow-torch-compute
-    grad_y = grad * x_full  # allow-torch-compute
+    grad_x, grad_y = _dot_backward_impl(grad, x_full, y_full)
     grad_x = _reduce_broadcast(grad_x, out_shape, x.shape)
     grad_y = _reduce_broadcast(grad_y, out_shape, y.shape)
     return grad_x.to(x.dtype), grad_y.to(y.dtype)

@@ -204,7 +204,7 @@ def test_dot_backward_use_gems_entry():
 
 
 @pytest.mark.dot_backward
-@pytest.mark.parametrize("n", [4095])
+@pytest.mark.parametrize("n", [4095, 4096, 10493])
 def test_dot_strided_vjp(n):
     x, y = (
         torch.randn(n, 2, device=flag_gems.device)[:, 0].requires_grad_()
@@ -222,3 +222,16 @@ def test_dot_strided_vjp(n):
         )
         for got, expected in zip(actual, grads):
             torch.testing.assert_close(got.cpu(), expected.float())
+
+
+@pytest.mark.dot_backward
+def test_dot_elementwise_and_broadcast_seeds():
+    x = torch.randn(
+        3, 1, dtype=torch.float64, device=flag_gems.device, requires_grad=True
+    )
+    y = torch.randn(1, 7, dtype=x.dtype, device=x.device, requires_grad=True)
+    seed = torch.randn(3, 7, dtype=x.dtype, device=x.device)
+    expected = torch.autograd.grad(x * y, (x, y), seed)
+    actual = flag_gems.dot_backward(seed, x, y)
+    for got, target in zip(actual, expected):
+        torch.testing.assert_close(got, target)

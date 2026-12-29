@@ -51,15 +51,22 @@ def dot_kernel(
 
 @libentry()
 @triton.jit
-def dot_kernel_1(x_ptr, y_ptr, mid_ptr, N, BLOCK_SIZE: tl.constexpr):
+def dot_kernel_1(
+    x_ptr,
+    y_ptr,
+    mid_ptr,
+    N,
+    BLOCK_SIZE: tl.constexpr,
+    OPMATH: tl.constexpr = tl.float32,
+):
     pid = ext.program_id(0)
     block_start = pid * BLOCK_SIZE
 
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
 
     mask = offsets < N
-    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-    y = tl.load(y_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(OPMATH)
+    y = tl.load(y_ptr + offsets, mask=mask, other=0.0).to(OPMATH)
 
     partial_sum = tl.sum(x * y)
     tl.store(mid_ptr + pid, partial_sum)
