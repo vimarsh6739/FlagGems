@@ -469,3 +469,25 @@ def test_pixel_unshuffle_vtc_permutation(shape):
         (expected,) = torch.autograd.grad(gold, a, g.cpu().double(), retain_graph=True)
         torch.testing.assert_close(actual.cpu(), expected.float())
     assert torch.equal(before, dy)
+
+
+@pytest.mark.pixel_unshuffle_backward
+@pytest.mark.parametrize("factor", [1, 2, 3])
+def test_pixel_unshuffle_out_vtc(factor):
+    from flag_gems.ops.pixel_unshuffle import (
+        pixel_unshuffle_out,
+        pixel_unshuffle_out_vjp,
+    )
+
+    x = torch.randn((2, 3, 18, 24), device=flag_gems.device)
+    a = x.cpu().double().requires_grad_()
+    y = torch.nn.functional.pixel_unshuffle(a, factor)
+    result = x.new_empty(y.shape)
+    assert pixel_unshuffle_out(x, factor, result) is result
+    torch.testing.assert_close(result.cpu(), y.float())
+    g = torch.randn_like(result)
+    for dy in (g, torch.zeros_like(g), g):
+        (expected,) = torch.autograd.grad(y, a, dy.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(
+            pixel_unshuffle_out_vjp(dy, x.shape, factor).cpu(), expected.float()
+        )

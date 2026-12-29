@@ -215,6 +215,30 @@ def _launch_pixel_unshuffle_kernel(
         )
 
 
+def pixel_unshuffle_out_vjp(grad, shape, factor):
+    """Pull back the contiguous four-dimensional out= implementation."""
+    n, c, h, w = shape
+    r = int(factor)
+    if r <= 0 or h % r or w % r or grad.shape != (n, c * r * r, h // r, w // r):
+        raise ValueError("Incompatible pixel unshuffle shape or factor")
+    point = grad.new_zeros(shape)
+    grid = (triton.cdiv(point.numel(), 1024),)
+    return linear_vjp(
+        pixel_unshuffle_kernel,
+        grid,
+        grad,
+        point,
+        point.numel(),
+        n,
+        c,
+        h,
+        w,
+        r,
+        *grad.shape[1:],
+        BLOCK_SIZE=1024,
+    )
+
+
 def pixel_unshuffle(input, downscale_factor=2, *, layout=None):
     # Compatibility keyword retained from the original forward API; it was
     # advisory/unused, so it must not change the permutation or tensor layout.
