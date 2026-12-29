@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import overwrite_vjp
+
 
 @triton.jit
 def erfinv_(x_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
@@ -40,9 +42,16 @@ def erfinv_(x_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     b = (2.0 / (PI * a)) + 0.5 * w
     # inner = sqrt(b^2 - w/a)
     inner = tl.sqrt(b * b - w * inv_a)
-    # sign(y)
-    s = tl.where(y32 >= 0.0, 1.0, -1.0)
-    x0 = s * tl.sqrt(inner - b)
+    # Rationalize the initial square root. For a tiny y, rounding
+    # may erase y**2 from 1-y**2. Use the limit of -log(1-r)/r
+    # there. The two original Newton steps are unchanged.
+    r = y32 * y32
+    tiny = (1.0 - r) == 1.0
+    ratio = tl.where(tiny, 1.0, -w / tl.where(tiny, 1.0, r))
+    x0 = y32 * tl.sqrt(ratio * inv_a / (inner + b))
+    # Keep the original infinities at the two poles.
+    x0 = tl.where(y32 == 1.0, float("inf"), x0)
+    x0 = tl.where(y32 == -1.0, -float("inf"), x0)
 
     # Valid mask for refinement: -1 < y < 1
     valid = (y32 > -1.0) & (y32 < 1.0)
@@ -52,7 +61,7 @@ def erfinv_(x_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     for _ in range(2):
         z = x0
 
-        absz = tl.abs(z)
+        absz = tl.where(z >= 0.0, z, -z)
         t = 1.0 / (1.0 + 0.3275911 * absz)
         # Polynomial for approximation
         poly = (
@@ -91,3 +100,8 @@ def erfinv_(*args, **kwargs):
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     _erfinv_kernel[grid](x, n_elements, BLOCK_SIZE=1024)
     return x
+
+
+def inplace_vjp(grad, x):
+    """Differentiate the overwritten vector from its original point."""
+    return overwrite_vjp(_erfinv_kernel, grad, x)

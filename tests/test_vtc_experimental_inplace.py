@@ -168,3 +168,9 @@ def test_vtc_gelu_inplace(dtype, approximate):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_erf_inplace(dtype):
     _check("erf", dtype)
+
+
+@pytest.mark.erfinv
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_erfinv_inplace(dtype):
+    _check("erfinv", dtype)
