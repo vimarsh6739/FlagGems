@@ -275,6 +275,15 @@ def test_addr_backward_fused_kernel_count():
         for event in prof.key_averages()
         if event.device_time_total > 0
     ]
-    backward = [(name, count) for name, count in launches if "addr" in name]
+    backward = [
+        (name, count) for name, count in launches if "revdiffeaddr_kernel" in name
+    ]
     assert len(backward) == 1 and backward[0][1] == 1, launches
-    assert sum(count for _, count in launches) == 1, launches
+    # Three FP16 inputs are widened, three gradients are narrowed. The
+    # affine linearization point and three fresh shadows are initialized.
+    other = [item for item in launches if item not in backward]
+    assert (
+        sum(n for name, n in other if "FillFunctor" in name or "Memset" in name) == 4
+    ), launches
+    assert sum(n for name, n in other if "copy" in name) == 6, launches
+    assert sum(n for _, n in other) == 10, launches

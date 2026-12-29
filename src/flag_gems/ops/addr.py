@@ -18,16 +18,12 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
-
-# Shared square tiles let the elementwise input gradient and both vector
-# reductions coexist in one backward launch without excessive registers.
-BACKWARD_BLOCK_M = 64
-BACKWARD_BLOCK_N = 64
 
 
 @libentry()
@@ -82,145 +78,41 @@ def addr_kernel(
     tl.store(output_ptrs, result, mask=mask_2d)
 
 
-@triton.jit(do_not_specialize=["alpha", "beta"])
-def addr_backward_kernel(
-    grad_output_ptr,
-    vec1_ptr,
-    vec2_ptr,
-    grad_input_ptr,
-    grad_vec1_ptr,
-    grad_vec2_ptr,
-    alpha,
-    beta,
-    stride_gm,
-    stride_gn,
-    stride_v1m,
-    stride_v2n,
-    stride_dim,
-    stride_din,
-    stride_dv1m,
-    stride_dv2n,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    NUM_SELF_COL_TILES: tl.constexpr,
-    NUM_SELF_TILES: tl.constexpr,
-    NUM_VEC1_TILES: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    pid = tl.program_id(0)
-
-    if pid < NUM_SELF_TILES:
-        pid_m = pid // NUM_SELF_COL_TILES
-        pid_n = pid % NUM_SELF_COL_TILES
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
-        grad = tl.load(
-            grad_output_ptr + offs_m[:, None] * stride_gm + offs_n[None, :] * stride_gn,
-            mask=mask,
-            other=0.0,
-        ).to(tl.float32)
-        tl.store(
-            grad_input_ptr
-            + offs_m[:, None] * stride_dim
-            + offs_n[None, :] * stride_din,
-            grad * beta,
-            mask=mask,
-        )
-    elif pid < NUM_SELF_TILES + NUM_VEC1_TILES:
-        pid_m = pid - NUM_SELF_TILES
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        mask_m = offs_m < M
-        accumulator = tl.zeros((BLOCK_M,), dtype=tl.float32)
-        for n_start in range(0, N, BLOCK_N):
-            offs_n = n_start + tl.arange(0, BLOCK_N)
-            mask_n = offs_n < N
-            grad = tl.load(
-                grad_output_ptr
-                + offs_m[:, None] * stride_gm
-                + offs_n[None, :] * stride_gn,
-                mask=mask_m[:, None] & mask_n[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            vec2 = tl.load(vec2_ptr + offs_n * stride_v2n, mask=mask_n, other=0.0).to(
-                tl.float32
-            )
-            accumulator += tl.sum(grad * vec2[None, :], axis=1)
-        tl.store(
-            grad_vec1_ptr + offs_m * stride_dv1m,
-            accumulator * alpha,
-            mask=mask_m,
-        )
-    else:
-        pid_n = pid - NUM_SELF_TILES - NUM_VEC1_TILES
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        mask_n = offs_n < N
-        accumulator = tl.zeros((BLOCK_N,), dtype=tl.float32)
-        for m_start in range(0, M, BLOCK_M):
-            offs_m = m_start + tl.arange(0, BLOCK_M)
-            mask_m = offs_m < M
-            grad = tl.load(
-                grad_output_ptr
-                + offs_m[:, None] * stride_gm
-                + offs_n[None, :] * stride_gn,
-                mask=mask_m[:, None] & mask_n[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            vec1 = tl.load(vec1_ptr + offs_m * stride_v1m, mask=mask_m, other=0.0).to(
-                tl.float32
-            )
-            accumulator += tl.sum(grad * vec1[:, None], axis=0)
-        tl.store(
-            grad_vec2_ptr + offs_n * stride_dv2n,
-            accumulator * alpha,
-            mask=mask_n,
-        )
+_reverse = vtc.autodiff(
+    addr_kernel.jit_function,
+    fast_math=True,
+    zeroed_grad_args=("input_ptr", "vec1_ptr", "vec2_ptr"),
+)
 
 
 def addr_backward(grad_output, vec1, vec2, beta=1.0, alpha=1.0):
-    """Compute all addr input gradients with one tiled Triton launch."""
+    """Evaluate the affine input term at zero. No matrix is saved."""
     logger.debug("GEMS ADDR_BACKWARD")
-    M, N = grad_output.shape
-    grad_input = torch.empty_like(grad_output)
-    grad_vec1 = torch.empty_like(vec1)
-    grad_vec2 = torch.empty_like(vec2)
-
-    num_self_row_tiles = triton.cdiv(M, BACKWARD_BLOCK_M)
-    num_self_col_tiles = triton.cdiv(N, BACKWARD_BLOCK_N)
-    num_self_tiles = num_self_row_tiles * num_self_col_tiles
-    # One masked reduction tile keeps the single-launch contract for empty axes.
-    num_vec1_tiles = max(1, num_self_row_tiles)
-    num_vec2_tiles = max(1, num_self_col_tiles)
-    grid = (num_self_tiles + num_vec1_tiles + num_vec2_tiles,)
-    with torch_device_fn.device(grad_output.device):
-        addr_backward_kernel[grid](
-            grad_output,
-            vec1,
-            vec2,
-            grad_input,
-            grad_vec1,
-            grad_vec2,
-            alpha,
-            beta,
-            grad_output.stride(0),
-            grad_output.stride(1),
-            vec1.stride(0),
-            vec2.stride(0),
-            grad_input.stride(0),
-            grad_input.stride(1),
-            grad_vec1.stride(0),
-            grad_vec2.stride(0),
-            M=M,
-            N=N,
-            NUM_SELF_COL_TILES=num_self_col_tiles,
-            NUM_SELF_TILES=num_self_tiles,
-            NUM_VEC1_TILES=num_vec1_tiles,
-            BLOCK_M=BACKWARD_BLOCK_M,
-            BLOCK_N=BACKWARD_BLOCK_N,
-            num_warps=4,
-        )
-    return grad_input, grad_vec1, grad_vec2
+    m, n = grad_output.shape
+    dtype = torch.float64 if grad_output.dtype == torch.float64 else torch.float32
+    seed = grad_output.contiguous().to(dtype)
+    point = torch.zeros_like(seed)
+    u, v = vec1.contiguous().to(dtype), vec2.contiguous().to(dtype)
+    dx, du, dv = torch.zeros_like(point), torch.zeros_like(u), torch.zeros_like(v)
+    if m and n:
+        with torch_device_fn.device(grad_output.device):
+            _reverse[(triton.cdiv(m, 32), triton.cdiv(n, 32))](
+                vtc.Duplicated(point, dx),
+                vtc.Duplicated(u, du),
+                vtc.Duplicated(v, dv),
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                beta,
+                alpha,
+                m,
+                n,
+                *point.stride(),
+                u.stride(0),
+                v.stride(0),
+                *seed.stride(),
+                BLOCK_SIZE_M=32,
+                BLOCK_SIZE_N=32,
+            )
+    return dx.to(grad_output.dtype), du.to(vec1.dtype), dv.to(vec2.dtype)
 
 
 class AddrFunction(torch.autograd.Function):
