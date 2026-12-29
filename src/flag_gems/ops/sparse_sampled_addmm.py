@@ -4,11 +4,13 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import accumulation_dtype, contiguous_cast
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +122,8 @@ def sparse_sampled_addmm_kernel(
     BLOCK_K: tl.constexpr,
     IS_FP64: tl.constexpr,
     MANUAL_DOT: tl.constexpr,
+    DENSE_OUT=None,
+    PRODUCT: tl.constexpr = True,
 ):
     pid = ext.program_id(0)
     num_pid_n = tl.cdiv(N, BLOCK_N)
@@ -134,56 +138,70 @@ def sparse_sampled_addmm_kernel(
     offs_k = tl.arange(0, BLOCK_K)
 
     b64 = b.to(tl.int64)
-    a_ptrs = (
-        mat1_ptr
-        + b64 * stride_mat1_b
-        + offs_m[:, None] * stride_mat1_m
-        + offs_k[None, :] * stride_mat1_k
-    )
-    b_ptrs = (
-        mat2_ptr
-        + b64 * stride_mat2_b
-        + offs_k[:, None] * stride_mat2_k
-        + offs_n[None, :] * stride_mat2_n
-    )
-
-    acc_dtype = tl.float64 if IS_FP64 else tl.float32
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=acc_dtype)
-    for k in range(0, tl.cdiv(K, BLOCK_K)):
-        a = tl.load(
-            a_ptrs,
-            mask=(offs_m[:, None] < M) & (offs_k[None, :] < K - k * BLOCK_K),
-            other=0.0,
-        )
-        b_val = tl.load(
-            b_ptrs,
-            mask=(offs_k[:, None] < K - k * BLOCK_K) & (offs_n[None, :] < N),
-            other=0.0,
-        )
-        if IS_FP64:
-            if MANUAL_DOT:
-                acc += tl.sum(a[:, :, None] * b_val[None, :, :], axis=1)
-            else:
-                acc += tl.dot(a, b_val, allow_tf32=False)
-        else:
-            acc += tl.dot(a, b_val, out_dtype=tl.float32, allow_tf32=False)
-        a_ptrs += BLOCK_K * stride_mat1_k
-        b_ptrs += BLOCK_K * stride_mat2_k
-
     offs_m64 = offs_m.to(tl.int64)
     offs_n64 = offs_n.to(tl.int64)
     tile_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
-    idx = tl.load(
-        idx_ptr + b64 * M * N + offs_m64[:, None] * N + offs_n64[None, :],
-        mask=tile_mask,
-        other=-1,
-    )
-    sampled_mask = idx >= 0
+    acc_dtype = tl.float64 if IS_FP64 else tl.float32
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=acc_dtype)
+    if PRODUCT:
+        a_ptrs = (
+            mat1_ptr
+            + b64 * stride_mat1_b
+            + offs_m[:, None] * stride_mat1_m
+            + offs_k[None, :] * stride_mat1_k
+        )
+        b_ptrs = (
+            mat2_ptr
+            + b64 * stride_mat2_b
+            + offs_k[:, None] * stride_mat2_k
+            + offs_n[None, :] * stride_mat2_n
+        )
 
-    val_offs = b64 * nnz_per_batch + idx.to(tl.int64)
+        for k in range(0, tl.cdiv(K, BLOCK_K)):
+            a = tl.load(
+                a_ptrs,
+                mask=(offs_m[:, None] < M) & (offs_k[None, :] < K - k * BLOCK_K),
+                other=0.0,
+            )
+            b_val = tl.load(
+                b_ptrs,
+                mask=(offs_k[:, None] < K - k * BLOCK_K) & (offs_n[None, :] < N),
+                other=0.0,
+            )
+            if IS_FP64:
+                if MANUAL_DOT:
+                    acc += tl.sum(a[:, :, None] * b_val[None, :, :], axis=1)
+                else:
+                    acc += tl.dot(a, b_val, allow_tf32=False)
+            else:
+                acc += tl.dot(a, b_val, out_dtype=tl.float32, allow_tf32=False)
+            a_ptrs += BLOCK_K * stride_mat1_k
+            b_ptrs += BLOCK_K * stride_mat2_k
+
+        idx = tl.load(
+            idx_ptr + b64 * M * N + offs_m64[:, None] * N + offs_n64[None, :],
+            mask=tile_mask,
+            other=-1,
+        )
+        sampled_mask = idx >= 0
+
+        if DENSE_OUT is not None:
+            acc = tl.where(sampled_mask, acc, 0.0)
+    # The original caller stores in place on the sparse pattern.
+    # ATen also accepts dense cotangents, including off-pattern entries
+    # for the additive input. Express the same primal on a dense grid
+    # with a masked product and a separate write-only output.
+    if DENSE_OUT is not None:
+        val_offs = b64 * M * N + offs_m64[:, None] * N + offs_n64[None, :]
+        sampled_mask = tile_mask
+    else:
+        val_offs = b64 * nnz_per_batch + idx.to(tl.int64)
     old = tl.load(val_ptr + val_offs, mask=sampled_mask, other=0.0)
     new = alpha * acc + beta * old.to(acc_dtype)
-    tl.store(val_ptr + val_offs, new.to(old.dtype), mask=sampled_mask)
+    if DENSE_OUT is not None:
+        tl.store(DENSE_OUT + val_offs, new.to(old.dtype), mask=sampled_mask)
+    else:
+        tl.store(val_ptr + val_offs, new.to(old.dtype), mask=sampled_mask)
 
 
 def _dot_block(size, max_block):
@@ -374,7 +392,7 @@ def _csr_grad_dense_kernel(
 
 
 @triton.jit
-def _sample_grad_kernel(
+def _pack_csr_values_kernel(
     Crow,
     Col,
     Grad,
@@ -393,7 +411,7 @@ def _sample_grad_kernel(
         col = tl.load(Col + batch * NNZ + entry, entry < end, other=0)
         ptr = (batch * M + row) * N + col
         value = tl.load(Grad + ptr, entry < end, other=0)
-        tl.store(Out + ptr, value, entry < end)
+        tl.store(Out + batch * NNZ + entry, value, entry < end)
 
 
 def _grad_to_dense(grad):
@@ -409,9 +427,9 @@ def _grad_to_dense(grad):
     if rows and grad._nnz() and batches:
         with torch_device_fn.device(grad.device):
             _csr_grad_dense_kernel[(batches * rows,)](
-                grad.crow_indices(),
-                grad.col_indices(),
-                grad.values(),
+                grad.crow_indices().contiguous(),
+                grad.col_indices().contiguous(),
+                grad.values().contiguous(),
                 dense,
                 rows,
                 cols,
@@ -419,6 +437,119 @@ def _grad_to_dense(grad):
                 BLOCK=256,
             )
     return dense
+
+
+def _sampled_vjp(grad, input, mat1, mat2, beta, alpha, needs):
+    from flag_gems.ops.sum import sum_dim
+
+    rows, cols = grad.shape[-2:]
+    batches = math.prod(grad.shape[:-2])
+    k = mat1.shape[-1]
+    nnz = input._nnz()
+    product = bool(alpha != 0 and k and nnz and any(needs[1:3]))
+    acc = accumulation_dtype(mat1.dtype)
+    seed = contiguous_cast(_grad_to_dense(grad).resolve_neg(), acc)
+    # The additive argument is affine. Zero is a valid evaluation
+    # point independent of the sparse entries and the incoming seed.
+    bias = torch.zeros_like(seed)
+    left = contiguous_cast(mat1.resolve_neg(), acc).reshape(batches, rows, k)
+    right = contiguous_cast(mat2.resolve_neg(), acc).reshape(batches, k, cols)
+    points = (bias, left, right)
+    active = (needs[0], product and needs[1], product and needs[2])
+    shadows = [torch.zeros_like(x) if use else None for x, use in zip(points, needs)]
+    if rows and cols and batches and any(active):
+        if product:
+            pattern = _broadcast_sparse_csr(input, grad.shape)
+            idx = torch.full(
+                (batches, rows * cols), -1, dtype=torch.int32, device=seed.device
+            )
+            _csr_value_index_kernel[(batches * rows,)](
+                pattern.crow_indices().contiguous(),
+                pattern.col_indices().contiguous(),
+                idx,
+                rows,
+                cols,
+                nnz,
+                BLOCK=256,
+            )
+        names = tuple(
+            n for n, use in zip(("val_ptr", "mat1_ptr", "mat2_ptr"), active) if use
+        )
+        args = [
+            vtc.Duplicated(x, d) if use else vtc.Const(x)
+            for x, d, use in zip(points, shadows, active)
+        ]
+        if product and any(
+            x.untyped_storage().data_ptr() == seed.untyped_storage().data_ptr()
+            for x in (left, right)
+        ):
+            seed = seed.clone()
+        manual = acc == torch.float64 and runtime_device.vendor_name == "metax"
+        # A joint 64x64 FP64 reverse requires 112 KiB shared memory.
+        # Keep the original forward tiles and bound just this launch.
+        side = 32 if acc == torch.float64 else 64
+        bm, bn, bk = (
+            _dot_block(i, 16 if manual else maximum)
+            for i, maximum in ((rows, side), (cols, side), (k, 32))
+        )
+        grid = (batches * triton.cdiv(rows, bm) * triton.cdiv(cols, bn),)
+        reverse = vtc.autodiff(
+            sparse_sampled_addmm_kernel.jit_function,
+            fast_math=True,
+            zeroed_grad_args=names,
+        )
+        reverse[grid](
+            args[1] if product else None,
+            args[2] if product else None,
+            vtc.Const(idx) if product else None,
+            args[0],
+            alpha if product else 0.0,
+            beta,
+            rows,
+            cols,
+            k,
+            nnz,
+            *left.stride(),
+            *right.stride(),
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            BLOCK_K=bk,
+            IS_FP64=acc == torch.float64,
+            MANUAL_DOT=manual,
+            DENSE_OUT=vtc.DuplicatedNoNeed.from_seed(seed),
+            PRODUCT=product,
+            num_warps=4,
+        )
+    db, dl, dr = shadows
+    if db is not None:
+        if input.ndim == 2 and grad.ndim > 2:
+            db = sum_dim(db, list(range(grad.ndim - 2)))
+        elif grad.layout == torch.sparse_csr:
+            # Keep the incoming support, even if it differs from input.
+            values = torch.empty(
+                grad.values().shape, device=db.device, dtype=input.dtype
+            )
+            if values.numel():
+                _pack_csr_values_kernel[(batches * rows,)](
+                    grad.crow_indices().contiguous(),
+                    grad.col_indices().contiguous(),
+                    db,
+                    values,
+                    rows,
+                    cols,
+                    grad._nnz(),
+                    BLOCK=256,
+                )
+            db = torch.sparse_csr_tensor(
+                grad.crow_indices(), grad.col_indices(), values, size=grad.shape
+            )
+        if db.layout == torch.strided:
+            db = contiguous_cast(db, input.dtype)
+    return (
+        db,
+        contiguous_cast(dl, mat1.dtype).reshape(mat1.shape) if dl is not None else None,
+        contiguous_cast(dr, mat2.dtype).reshape(mat2.shape) if dr is not None else None,
+    )
 
 
 class _SparseSampledAddmm(torch.autograd.Function):
@@ -435,54 +566,15 @@ class _SparseSampledAddmm(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        from flag_gems.ops.bmm import bmm
-        from flag_gems.ops.mul import mul
-        from flag_gems.ops.sum import sum_dim
-
-        input, mat1, mat2 = ctx.saved_tensors
-        grad_input = grad_mat1 = grad_mat2 = None
-        if ctx.needs_input_grad[0]:
-            if grad_output.layout == torch.strided:
-                grad_input = mul(grad_output, ctx.beta)
-            else:
-                grad_input = torch.sparse_csr_tensor(
-                    grad_output.crow_indices(),
-                    grad_output.col_indices(),
-                    mul(grad_output.values(), ctx.beta),
-                    size=grad_output.shape,
-                    device=input.device,
-                    dtype=input.dtype,
-                )
-            if input.dim() == 2 and grad_output.dim() > 2:
-                grad_input = sum_dim(
-                    _grad_to_dense(grad_input), list(range(grad_output.dim() - 2))
-                )
-        if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
-            grad_dense = _grad_to_dense(grad_output)
-            sampled = torch.zeros_like(grad_dense)
-            rows, cols = grad_dense.shape[-2:]
-            batches = math.prod(grad_dense.shape[:-2])
-            pattern = _broadcast_sparse_csr(input, grad_dense.shape)
-            if rows and pattern._nnz() and batches:
-                with torch_device_fn.device(input.device):
-                    _sample_grad_kernel[(batches * rows,)](
-                        pattern.crow_indices(),
-                        pattern.col_indices(),
-                        grad_dense,
-                        sampled,
-                        rows,
-                        cols,
-                        pattern._nnz(),
-                        BLOCK=256,
-                    )
-            sampled = mul(sampled, ctx.alpha).reshape(batches, rows, cols)
-            if ctx.needs_input_grad[1]:
-                right = mat2.reshape(batches, mat2.shape[-2], cols)
-                grad_mat1 = bmm(sampled, right.transpose(-1, -2)).reshape(mat1.shape)
-            if ctx.needs_input_grad[2]:
-                left = mat1.reshape(batches, rows, mat1.shape[-1])
-                grad_mat2 = bmm(left.transpose(-1, -2), sampled).reshape(mat2.shape)
-        return grad_input, grad_mat1, grad_mat2, None, None
+        with torch_device_fn.device(grad_output.device):
+            grads = _sampled_vjp(
+                grad_output,
+                *ctx.saved_tensors,
+                ctx.beta,
+                ctx.alpha,
+                ctx.needs_input_grad[:3],
+            )
+        return (*grads, None, None)
 
 
 def sparse_sampled_addmm(input, mat1, mat2, *, beta=1.0, alpha=1.0):

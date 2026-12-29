@@ -281,3 +281,68 @@ def test_sampled_addmm_structural_mask_dispatch(monkeypatch, sparse_grad, beta, 
     utils.gems_assert_close(result.to_dense(), ref.to_dense(), inp.dtype, atol=1e-5)
     for got, want in zip(actual, expected):
         utils.gems_assert_close(got.to_dense(), want.to_dense(), inp.dtype, atol=1e-5)
+
+
+@pytest.mark.sparse_sampled_addmm_backward
+@pytest.mark.parametrize("k", [0, 39])
+@pytest.mark.parametrize("csr_seed", [False, True])
+@pytest.mark.parametrize("active", [(0,), (1,), (2,), (0, 1, 2)])
+def test_vtc_sampled_addmm_mask(k, csr_seed, active):
+    device = flag_gems.device
+    m, n = 19, 35
+    bias = torch.zeros(m, n, device=device)
+    bias[::2, 1::3] = 1.25
+    bias[1::2, 2::4] = -0.75
+    pattern = bias != 0
+    x = bias.to_sparse_csr()
+    left = torch.randn(k, m, device=device).T
+    right = torch.randn(n, k, device=device).T
+    inputs = (x, left, right)
+    active_inputs = [inputs[i].requires_grad_() for i in active]
+    points = [p.detach().cpu().double().requires_grad_() for p in (bias, left, right)]
+    a, b, c = points
+    ref = -0.75 * a + 1.25 * (b @ c) * pattern.cpu()
+    out = flag_gems.sparse_sampled_addmm(*inputs, beta=-0.75, alpha=1.25)
+    torch.testing.assert_close(out.to_dense().cpu().double(), ref, rtol=2e-5, atol=1e-5)
+    seed = torch.randn(m, n, device=device)
+    if csr_seed:
+        # Include off-support entries and omit some of the stored ones.
+        seed[:, 1::4] = 0.0
+    for g in (seed, torch.zeros_like(seed), seed, -seed):
+        old = g.clone()
+        dy = g.to_sparse_csr() if csr_seed else g
+        observed = torch.autograd.grad(out, active_inputs, dy, retain_graph=True)
+        expected = torch.autograd.grad(
+            ref, [points[i] for i in active], g.cpu().double(), retain_graph=True
+        )
+        for i, got, want in zip(active, observed, expected):
+            if i == 0:
+                assert got.layout == dy.layout
+                if csr_seed:
+                    assert torch.equal(got.crow_indices(), dy.crow_indices())
+                    assert torch.equal(got.col_indices(), dy.col_indices())
+                    got = got.to_dense()
+            torch.testing.assert_close(got.cpu().double(), want, atol=1e-5, rtol=2e-5)
+        assert torch.equal(dy.to_dense(), old)
+        for arg, point in zip(inputs, points):
+            assert torch.equal(arg.to_dense().cpu().double(), point)
+
+
+@pytest.mark.sparse_sampled_addmm_backward
+@_SKIP_FP64
+def test_vtc_sampled_addmm_double_tile():
+    shape = (2, 64, 64)
+    device = flag_gems.device
+    bias = torch.eye(64, dtype=torch.float64, device=device).expand(shape).contiguous()
+    x = bias.to_sparse_csr().requires_grad_()
+    left = torch.randn_like(bias, requires_grad=True)
+    right = torch.randn_like(bias, requires_grad=True)
+    vals = [t.detach().cpu().requires_grad_() for t in (bias, left, right)]
+    expected = vals[0] + (vals[1] @ vals[2]) * bias.cpu()
+    out = flag_gems.sparse_sampled_addmm(x, left, right)
+    torch.testing.assert_close(out.to_dense().cpu(), expected, atol=1e-11, rtol=1e-11)
+    g = torch.randn_like(bias)
+    want = torch.autograd.grad(expected, vals, g.cpu())
+    actual = torch.autograd.grad(out, (x, left, right), g)
+    for grad, ref in zip(actual, want):
+        torch.testing.assert_close(grad.cpu(), ref, atol=1e-11, rtol=1e-11)
