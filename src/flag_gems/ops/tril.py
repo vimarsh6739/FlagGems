@@ -749,8 +749,11 @@ def _launch_tril_inplace_strided(
         block_size = 256
         grid = (triton.cdiv(total, block_size),)
         with torch_device_fn.device(input.device):
-            _tril_inplace_zero_strided_flat_kernel[grid](
+            _inplace_entry(
+                _tril_inplace_zero_strided_flat_kernel,
+                grid,
                 input,
+                seed,
                 total,
                 int(diagonal),
                 M,
@@ -1170,7 +1173,7 @@ def inplace_vjp(grad, point, diagonal=0, *, layout="tile"):
         or not torch.ops.aten.is_non_overlapping_and_dense(point)
     ):
         raise ValueError("Expected a non-overlapping dense floating matrix or batch")
-    if layout not in ("tile", "strided_tile"):
+    if layout not in ("tile", "strided_tile", "strided_flat"):
         raise ValueError("Unsupported in-place tril specialization")
     # The primal only stores constants. Reconstruct its exact address
     # map on private storage without reading or saving any primal values.
