@@ -147,13 +147,18 @@ def _true_div_generic(
     y6,
     y7,
     BLOCK: tl.constexpr,
+    STEPS: tl.constexpr = 0,
 ):
     pid = tl.program_id(0)
     step = tl.num_programs(0) * BLOCK
     base = pid * BLOCK
-    for start in range(base, n, step):
+    # The forward keeps the exact per-program trip count. For AD
+    # use a host-known upper bound and mask the final partial wave.
+    trips = STEPS if STEPS else 1 + (n - 1 - base) // step
+    for k in range(trips):
+        start = base + k * step
         offs = start + tl.arange(0, BLOCK)
-        mask = offs < n
+        mask = (offs >= 0) & (offs < n)
         rem = offs
         xoff = tl.zeros([BLOCK], dtype=tl.int32)
         yoff = tl.zeros([BLOCK], dtype=tl.int32)
@@ -356,9 +361,11 @@ def _launch_generic(x, y, n, sdims, xstrides, ydims, ystrides):
         ys[7],
     )
     dt = (x.dtype, y.dtype)
+    # The inner launcher also caches compiled specializations. Keep
+    # layout arguments in both keys, including unit vs zero stride.
     _plan(
         (_true_div_generic, blk, g, args, dt),
-        lambda: _launcher(_true_div_generic, g, _NUM_WARPS, (blk,), dt),
+        lambda: _launcher(_true_div_generic, g, _NUM_WARPS, (blk, 0), (dt, args)),
     )(x, y, *args)
 
 
@@ -554,3 +561,8 @@ def scalar_tensor_vjp(grad, x, y, needs=(True, True)):
     if y.numel() != 1:
         raise ValueError("Expected one tensor divisor")
     return _overwrite(_true_div_stensor, grad, x, y, needs)
+
+
+def generic_vjp(grad, x, y, needs=(True, True)):
+    """Explicit CUDA launch of the strided definition bypassed by run()."""
+    return _overwrite(_true_div_generic, grad, x, y, needs, generic=True)

@@ -144,3 +144,35 @@ def test_vtc_true_divide_iscalar(dtype, monkeypatch):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_true_divide_istensor(dtype, monkeypatch):
     _check("true_divide_", "scalar_tensor", dtype, monkeypatch)
+
+
+@pytest.mark.true_divide_
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_true_divide_igeneric(dtype, monkeypatch):
+    _check("true_divide_", "generic", dtype, monkeypatch)
+
+
+@pytest.mark.true_divide_
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_igeneric_broadcast(dtype, monkeypatch):
+    _check("true_divide_", "generic", dtype, monkeypatch, True)
+
+
+@pytest.mark.true_divide_
+def test_vtc_igeneric_expanded(monkeypatch):
+    _check("true_divide_", "generic", torch.float32, monkeypatch, "expanded")
+
+
+@pytest.mark.true_divide_
+def test_vtc_generic_changing_strides():
+    # One grid and dtype pair with different runtime strides. The
+    # pre-bound CUDA launcher specializes unit strides.
+    m = import_module("flag_gems.ops.true_divide_")
+    x = torch.ones(67, 73, device=flag_gems.device)
+    b = torch.arange(1.0, x.numel() + 1.0, device=x.device).view(73, 67).t()
+    for y in (b, b[:1], b, b[:1]):
+        z = x.clone()
+        m._launch_generic(z, y, z.numel(), z.shape, z.stride(), y.shape, y.stride())
+        torch.testing.assert_close(
+            z.cpu(), (x.cpu().double() / y.cpu().double()).float()
+        )
