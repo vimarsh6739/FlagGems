@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import layout_vjp
+
 
 @triton.jit
 def _unsqueeze_copy_kernel(
@@ -63,7 +65,9 @@ def _unsqueeze_copy_kernel(
     tl.store(dst_ptr + dst_off, vals, mask=mask)
 
 
-def _launch_unsqueeze_copy(src: torch.Tensor, dim: int, out: torch.Tensor):
+def _launch_unsqueeze_copy(
+    src: torch.Tensor, dim: int, out: torch.Tensor, *, _entry=_unsqueeze_copy_kernel
+):
     assert src.is_cuda and out.is_cuda, "Tensors must be on CUDA device"
     assert src.dtype == out.dtype, "Dtype mismatch between src and out"
 
@@ -77,7 +81,7 @@ def _launch_unsqueeze_copy(src: torch.Tensor, dim: int, out: torch.Tensor):
     dst_strides = torch.tensor(list(out.stride()), dtype=torch.int64, device=out.device)
 
     grid = lambda META: (triton.cdiv(n_elements, META["BLOCK_SIZE"]),)
-    _unsqueeze_copy_kernel[grid](
+    _entry[grid](
         src,
         out,
         sizes,
@@ -123,3 +127,15 @@ def unsqueeze_copy_out(x: torch.Tensor, dim: int, out: torch.Tensor):
 
     _launch_unsqueeze_copy(x, dim_normalized, out)
     return out
+
+
+def primal_vjp(grad, x, dim):
+    """Differentiate the materializing insertion, using passive strides."""
+    dim = dim if dim >= 0 else dim + x.ndim + 1
+    if not 0 <= dim <= x.ndim or grad.shape != x.unsqueeze(dim).shape:
+        raise ValueError("Invalid dimension or cotangent shape")
+
+    def launch(entry, a, g):
+        _launch_unsqueeze_copy(a, dim, g, _entry=entry)
+
+    return layout_vjp(_unsqueeze_copy_kernel, grad, x, launch)

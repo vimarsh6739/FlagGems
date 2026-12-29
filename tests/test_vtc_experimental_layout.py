@@ -125,3 +125,17 @@ def test_vtc_copy(dtype):
         lambda g, t: (source_vjp(g, t),),
         x,
     )
+
+
+@pytest.mark.view_copy
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_unsqueeze_copy(dtype):
+    from flag_gems.experimental_ops.unsqueeze_copy import primal_vjp, unsqueeze_copy
+
+    x = _rand(dtype, 17, 21, 11).transpose(1, 2)
+    _check(
+        lambda t: unsqueeze_copy(t, -2),
+        lambda t: t.unsqueeze(-2),
+        lambda g, t: (primal_vjp(g, t, -2),),
+        x,
+    )
