@@ -20,6 +20,7 @@ import warnings
 import torch
 import triton
 import triton.language as tl
+import vtc
 from packaging.version import Version
 
 from flag_gems.ops.prod import linear_offset
@@ -87,7 +88,7 @@ def _std_mean_row_kernel(
     out_std,
     out_mean,
     M,
-    N,
+    N: tl.constexpr,
     denominator,
     denominator_low_bits,
     denominator_high_bits,
@@ -2235,3 +2236,84 @@ def std_mean_correction_out(
         out0=out0,
         out1=out1,
     )
+
+
+def _moment_reverse(kernel, grid, point, saved, *sizes):
+    dx = torch.zeros_like(point)
+    reverse = vtc.autodiff(
+        kernel.jit_function,
+        fast_math=True,
+        strong_zero=True,
+        zeroed_grad_args=("inp",),
+        saved_output_args=("out_std", "out_mean"),
+    )
+    with torch_device_fn.device(point.device):
+        reverse[grid](vtc.Duplicated(point, dx), *saved, *sizes)
+    return dx
+
+
+class _StdMeanVTC(_StdMean):
+    @staticmethod
+    def forward(ctx, inp, dim, correction, keepdim, forward_impl):
+        ctx.axes = _normalize_dims(dim, inp.ndim)
+        return _StdMean.forward(ctx, inp, dim, correction, keepdim, forward_impl)
+
+    @staticmethod
+    def backward(ctx, grad_std, grad_mean):
+        x, mean, std = ctx.saved_tensors
+        if not x.numel():
+            return torch.zeros_like(x), None, None, None, None
+        if ctx.denominator <= 0 or ctx.native_empty_dim_correction_one:
+            raise NotImplementedError("Expected positive degrees of freedom")
+        if grad_std is None:
+            grad_std = torch.zeros_like(std)
+        if grad_mean is None:
+            grad_mean = torch.zeros_like(mean)
+
+        def pair(value, seed):
+            value = value.contiguous()
+            seed = seed.resolve_conj().resolve_neg().contiguous()
+            if value.is_complex():
+                value = torch.view_as_real(value)
+                seed = torch.view_as_real(seed)
+            return vtc.Duplicated(value, seed)
+
+        saved = (pair(std, grad_std), pair(mean, grad_mean))
+        wide = std.dtype == torch.float64
+        bits = _float64_as_int32_bits(ctx.denominator) if wide else (0, 0)
+        denom = (ctx.denominator, *bits, wide)
+        dx = _reverse_moments(x, ctx.axes, ctx.count, denom, saved)
+        if x.is_complex():
+            dx = torch.view_as_complex(dx)
+        return dx, None, None, None, None
+
+
+def std_mean_correction_vtc(inp, dim=None, *, correction=None, keepdim=False):
+    """Use the original forward with both output cotangents handled by VTC."""
+    return _StdMeanVTC.apply(
+        inp, dim, 1.0 if correction is None else correction, keepdim, _std_mean_impl
+    )
+
+
+def _reverse_moments(x, dims, n, denom, saved):
+    compact = x.resolve_conj().contiguous()
+    point = compact
+    complex_input = x.is_complex()
+    if complex_input:
+        point = torch.view_as_real(point)
+    block = min(triton.next_power_of_2(n), _BLOCK_SIZE)
+    m = x.numel() // n
+    if len(dims) == x.ndim:
+        if n > _GLOBAL_SINGLE_CTA_LIMIT:
+            raise NotImplementedError("Global merge requires replay")
+    elif len(dims) == 1:
+        d = dims[0]
+        k = math.prod(x.shape[d + 1 :])
+        if k > 1:
+            raise NotImplementedError("Expected a row reduction")
+    else:
+        raise NotImplementedError("Expected a single reduced axis")
+    if complex_input:
+        raise NotImplementedError("Expected a real input")
+    kernel = _std_mean_row_kernel
+    return _moment_reverse(kernel, (m,), point, saved, m, n, *denom, block)

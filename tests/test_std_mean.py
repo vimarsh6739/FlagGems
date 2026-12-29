@@ -1038,3 +1038,47 @@ def test_kunlun_std_mean_backward_group_layout_fp64(
     utils.gems_assert_close(
         actual_cpu, want, source.dtype, rtol=2e-4, atol=2e-5, equal_nan=True
     )
+
+
+@pytest.mark.parametrize("shape,dim,dtype", [((5, 73), 1, torch.float32)])
+def test_vtc_std_mean(shape, dim, dtype):
+    from flag_gems.ops.std_mean import std_mean_correction_vtc
+
+    torch.manual_seed(3100)
+    x = torch.randn(shape, device=flag_gems.device, dtype=dtype)
+    if dim is not None:
+        x[0] = 1.25
+    before = x.clone()
+    a = (
+        x.cpu()
+        .to(torch.complex128 if x.is_complex() else torch.float64)
+        .requires_grad_()
+    )
+    ref = torch.std_mean(a, dim=dim, correction=0.5, keepdim=True)
+    y = std_mean_correction_vtc(x.requires_grad_(), dim, correction=0.5, keepdim=True)
+
+    def check(v, w):
+        error = v.detach().cpu() - w
+        l2, peak = (0.002, 0.005) if dtype == torch.float16 else (3e-6, 1e-5)
+        assert error.norm() <= l2 * w.norm()
+        assert error.abs().max() <= peak * w.abs().max()
+
+    for v, w in zip(y, ref):
+        check(v, w)
+    seeds = tuple(torch.randn_like(v) for v in y)
+    copies = tuple(g.clone() for g in seeds)
+    for which in ((0, 1), (0,), (1,), (0, 1)):
+        incoming = tuple(seeds[i] for i in which)
+        (got,) = torch.autograd.grad(
+            tuple(y[i] for i in which), x, incoming, retain_graph=True
+        )
+        (want,) = torch.autograd.grad(
+            tuple(ref[i] for i in which),
+            a,
+            tuple(g.cpu().to(ref[i].dtype) for g, i in zip(incoming, which)),
+            retain_graph=True,
+        )
+        check(got, want)
+        assert torch.equal(before, x) and all(
+            torch.equal(g, c) for g, c in zip(seeds, copies)
+        )
