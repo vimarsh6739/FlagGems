@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc_experimental import overwrite_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -38,8 +39,8 @@ def hardswish_kernel_(x_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     zero = 0.0
 
     tmp = x + three
-    tmp = tl.maximum(tmp, zero)
-    tmp = tl.minimum(tmp, six)
+    # Keep saturation at both ties even when x + 3 rounds to six.
+    tmp = tl.where(x <= -three, zero, tl.where(x >= three, six, tmp))
     y = x * (tmp / six)
 
     tl.store(x_ptr + offsets, y, mask=mask)
@@ -76,3 +77,8 @@ def hardswish_(*args, **kwargs):
         orig.copy_(x_work)
 
     return orig
+
+
+def inplace_vjp(grad, x):
+    """Replay the overwritten vector from its pre-mutation point."""
+    return overwrite_vjp(hardswish_kernel_, grad, x)
