@@ -174,7 +174,7 @@ def test_vtc_matrix_exp(batch, n, dtype):
 
 @pytest.mark.linalg_matrix_exp_backward
 @pytest.mark.parametrize("dtype", MATRIX_EXP_BACKWARD_DTYPES)
-@pytest.mark.parametrize("stage", ["bmm"])
+@pytest.mark.parametrize("stage", ["bmm", "polynomial"])
 def test_vtc_matrix_stage(dtype, stage):
     import importlib
 
@@ -191,6 +191,18 @@ def test_vtc_matrix_stage(dtype, stage):
         u, v, w = points
         y = m._product(a, b, s, c, scale_b=True)
         ref = u @ (v * scale) + w
+
+    elif stage == "polynomial":
+        coeff = m._get_t18_coeff(dtype, s.device)
+        y = m._polynomial(*args, s, coeff)
+        basis = torch.stack(
+            [
+                torch.eye(33, dtype=torch.float64).expand(shape),
+                points[0] * scale,
+                *points[1:],
+            ]
+        )
+        ref = torch.einsum("ij,jbmn->ibmn", coeff.cpu().double(), basis)
 
     tol = 3e-6 if dtype == torch.float32 else 1e-11
     g = torch.randn_like(y)

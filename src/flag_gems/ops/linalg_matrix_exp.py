@@ -704,6 +704,22 @@ def _product(a, b, s, c=None, *, scale_a=False, scale_b=False):
     )
 
 
+def _polynomial(a, a2, a3, a6, s, coeff):
+    return _MatrixStage.apply(
+        _matrix_exp_lincomb_kernel,
+        6,
+        (5, *a.shape),
+        (a.shape[-1], a.numel()),
+        {},
+        a,
+        a2,
+        a3,
+        a6,
+        s,
+        coeff,
+    )
+
+
 def linalg_matrix_exp_backward(A, grad):
     """First-order VJP at A, using the same matrix size as the primal."""
     orig_shape = A.shape
