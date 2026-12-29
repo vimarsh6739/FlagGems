@@ -85,13 +85,17 @@ def test_index_select_backward_1d(dtype):
 @pytest.mark.index_select_backward
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("dim", [0, 1, -1])
-@pytest.mark.parametrize("compressed", [False])
+@pytest.mark.parametrize("compressed", [False, True])
 def test_index_select_vtc_layout(dtype, dim, compressed):
     from flag_gems.ops.index_select_backward import index_select_backward
 
     backward = index_select_backward
     x = torch.randn((7, 8, 11), device=flag_gems.device, dtype=dtype)
+    if compressed:
+        from flag_gems.ops.index_select_backward import compressed_index_select_vjp
 
+        x = x.transpose(0, 1)
+        backward = compressed_index_select_vjp
     idx = (
         torch.tensor([[1, 2, 0, 1, 3, 6, 6], [2, 0, 3, 1, 2, 2, 1]], device=x.device)
         .t()

@@ -21,8 +21,9 @@ import triton
 import vtc
 
 from flag_gems import runtime
-from flag_gems.ops.index_select import _select_dense
+from flag_gems.ops.index_select import _select_dense, index_select_kernel
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import dim_compress
 
 logger = logging.getLogger(__name__)
 
@@ -107,3 +108,41 @@ def index_select_backward(grad, self_sizes, dim, index):
             point, index, seed, dx, n, k, inner, count, index.stride(0), large
         )
     return dx.to(grad.dtype)
+
+
+_compressed_reverse = vtc.autodiff(
+    index_select_kernel.jit_function, fast_math=True, zeroed_grad_args=("inp",)
+)
+
+
+def compressed_index_select_vjp(grad, self_sizes, dim, index):
+    """Pull back the generic compressed layout. The ATen backward
+    schema receives sizes alone, so callers select this variant explicitly.
+    """
+    dim = dim % len(self_sizes)
+    if not grad.numel():
+        return grad.new_zeros(self_sizes)
+    dtype = (
+        torch.float32 if grad.dtype in (torch.float16, torch.bfloat16) else grad.dtype
+    )
+    seed = dim_compress(grad.resolve_neg().to(dtype), dim)
+    idx = index.reshape(-1).resolve_neg().contiguous()
+    n = self_sizes[dim]
+    k = idx.numel()
+    m = math.prod(self_sizes) // n
+    point = seed.new_zeros((*seed.shape[:-1], n))
+    dx = torch.zeros_like(point)
+    args = dict(inp=point, out=seed, M=m, N=n, index=idx, index_len=k)
+    options = {key: value(args) for key, value in index_select_kernel.fn.values.items()}
+    grid = (triton.cdiv(m, options["BLOCK_M"]), triton.cdiv(k, options["BLOCK_N"]))
+    with torch_device_fn.device(grad.device):
+        _compressed_reverse[grid](
+            vtc.Duplicated(point, dx),
+            vtc.DuplicatedNoNeed.from_seed(seed),
+            m,
+            n,
+            vtc.Const(idx),
+            k,
+            **options,
+        )
+    return dx.movedim(-1, dim).contiguous().to(grad.dtype)
