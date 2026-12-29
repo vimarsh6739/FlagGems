@@ -99,3 +99,37 @@ def test_norm_scalaropt_dim(shape, ord, dim, keepdim, dtype):
     res_out = flag_gems.norm_scalaropt_dim(inp, ord, dim, keepdim)
 
     gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.norm
+@pytest.mark.parametrize("p", [2, 1, float("inf"), -float("inf")])
+@pytest.mark.parametrize(
+    "shape,dim", [((7, 13, 17), (0, 2)), ((5, 2067), 1), ((17, 23), None)]
+)
+def test_norm_vtc(shape, dim, p):
+    from flag_gems.ops.norm import norm, norm_primal_vjp
+
+    x = (
+        torch.randn(shape, device=flag_gems.device)
+        .transpose(0, 1)
+        .contiguous()
+        .transpose(0, 1)
+    )
+    x[0] = 0
+    x[1] = 2
+    x[-1] = -2
+    a = x.cpu().double().requires_grad_()
+    gold = torch.linalg.vector_norm(a, p, dim)
+    y = norm(x, p, dim)
+    torch.testing.assert_close(y.cpu(), gold.float())
+    g = torch.randn_like(y)
+    before = y.clone(), g.clone()
+    for seed in (g, torch.zeros_like(g), g):
+        dx = norm_primal_vjp(seed, x, y, p, dim)
+        (ref,) = torch.autograd.grad(gold, a, seed.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(dx.cpu(), ref.float())
+    assert (
+        torch.equal(g, before[1])
+        and torch.equal(y, before[0])
+        and torch.equal(x.cpu().double(), a)
+    )

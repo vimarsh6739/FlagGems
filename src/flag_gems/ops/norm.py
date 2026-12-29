@@ -19,6 +19,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import tl_extra_shim
@@ -58,7 +59,7 @@ def _partials(
     col = chunk * B + tl.arange(0, B)
     off = linear_offset(row, OSH, OSTR) + linear_offset(col, RSH, RSTR)
     x = tl.load(X + off, col < N, other=0).to(tl.float32)
-    a = tl.abs(x)
+    a = tl.where(x == 0, 0.0, tl.abs(x))
     if P == float("inf"):
         v = tl.max(tl.where(col < N, a, 0), 0)
     elif P == -float("inf"):
@@ -87,7 +88,9 @@ def _finish(V, Y, CHUNKS: tl.constexpr, P: tl.constexpr, B: tl.constexpr):
     else:
         a = tl.load(V + row * CHUNKS + i, i < CHUNKS, other=0)
         value = tl.sum(a, 0)
-        if P != 0 and P != 1:
+        if P == 2:
+            value = tl.sqrt(value)
+        elif P != 0 and P != 1:
             value = tl_extra_shim.pow(value, 1.0 / P)
     tl.store(Y + row, value)
 
@@ -397,3 +400,61 @@ def _norm_raw(x, p=2, dim=None, keepdim=False):
     if isinstance(p, float) and math.isnan(p):
         raise ValueError("norm: p must not be NaN")
     return reduce_values(x, dim, keepdim, p=float(2 if p is None else p))
+
+
+def norm_primal_vjp(grad, x, y, p=2, dim=None, keepdim=False):
+    """Reverse the two-stage tensor norm from its original inputs and result."""
+    if p not in (1, 2, float("inf"), -float("inf")):
+        raise NotImplementedError(f"No VTC norm for order {p}")
+    point = x.contiguous()
+    dims, _, osh, rsh, ostr, rstr = reduction_plan(point, dim)
+    m, n = math.prod(osh), math.prod(rsh)
+    expected = (
+        tuple(1 if i in dims else v for i, v in enumerate(x.shape)) if keepdim else osh
+    )
+    if grad.shape != expected or y.shape != expected:
+        raise ValueError("Expected matching norm result and seed")
+    dx = torch.zeros_like(point)
+    if not x.numel():
+        return dx
+    block = 2048
+    if math.isinf(p):
+        # Use one flat maximum or minimum for uniform subgradients.
+        block = triton.next_power_of_2(n)
+        if block > 65536:
+            raise NotImplementedError("VTC extrema require one tile for equal ties")
+    chunks = triton.cdiv(n, block)
+    mid = torch.empty((m, chunks), dtype=torch.float32, device=x.device)
+    dmid = torch.zeros_like(mid)
+    sizes = (n, chunks, osh, ostr, rsh, rstr, float(p), block)
+    first = vtc.autodiff(
+        _partials,
+        fast_math=True,
+        strong_zero=True,
+        zeroed_grad_args=("X",),
+        saved_output_args=("V",),
+    )
+    last = vtc.autodiff(
+        _finish,
+        fast_math=True,
+        strong_zero=True,
+        zeroed_grad_args=("V",),
+        saved_output_args=("Y",),
+    )
+    with torch_device_fn.device(x.device):
+        _partials[(m, chunks)](point, mid, *sizes, enable_fp_fusion=False)
+        last[(m,)](
+            vtc.Duplicated(mid, dmid),
+            vtc.Duplicated(y.contiguous(), grad.resolve_neg().contiguous()),
+            chunks,
+            float(p),
+            triton.next_power_of_2(chunks),
+            enable_fp_fusion=False,
+        )
+        first[(m, chunks)](
+            vtc.Duplicated(point, dx),
+            vtc.Duplicated(mid, dmid),
+            *sizes,
+            enable_fp_fusion=False,
+        )
+    return dx
