@@ -536,7 +536,7 @@ class InstanceNorm(torch.autograd.Function):
                 elif N <= 4096:
                     TILE_N = triton.next_power_of_2(N)
                     grid = (M, 1, 1)
-                    instance_norm_persistent_kernel[grid](
+                    launch = instance_norm_persistent_kernel[grid](
                         x,
                         y,
                         weight,
@@ -550,6 +550,13 @@ class InstanceNorm(torch.autograd.Function):
                         TILE_N,
                         HAS_WEIGHT_BIAS=has_weight_bias,
                     )
+                    if getattr(ctx, "capture_vtc", False):
+                        ctx.launch = (
+                            instance_norm_persistent_kernel.jit_function,
+                            grid,
+                            (M, N, C, eps, TILE_N),
+                            dict(launch[1], HAS_WEIGHT_BIAS=has_weight_bias),
+                        )
                 else:
                     grid = (M, 1, 1)
                     instance_norm_loop_kernel[grid](
@@ -714,7 +721,7 @@ def instance_norm_vtc(
     cudnn_enable=False,
 ):
     """Use the original forward and apply AD only to normalization."""
-    if not use_input_stats or math.prod(input.shape[2:]) > 128:
+    if not use_input_stats or math.prod(input.shape[2:]) > 4096:
         raise NotImplementedError(
             "No generated kernel for the selected instance normalization"
         )
