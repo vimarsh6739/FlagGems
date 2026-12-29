@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable, libentry
@@ -41,7 +42,7 @@ def masked_select_single_pass_kernel(
     tl.store(out_ptr + out_offsets, inp, mask=(offsets < N) & mask)
 
 
-def masked_select_single_pass(inp, mask, out, N):
+def _single_geometry(N):
     BLOCK_SIZE = triton.next_power_of_2(N)
     max_warps = get_codegen_config().max_num_warps_per_cta
     if BLOCK_SIZE <= 512:
@@ -50,6 +51,11 @@ def masked_select_single_pass(inp, mask, out, N):
         num_warps = 8
     else:
         num_warps = min(16, max_warps)
+    return BLOCK_SIZE, num_warps
+
+
+def masked_select_single_pass(inp, mask, out, N):
+    BLOCK_SIZE, num_warps = _single_geometry(N)
     masked_select_single_pass_kernel[(1,)](
         inp, mask, out, N, BLOCK_SIZE=BLOCK_SIZE, num_warps=num_warps
     )
@@ -211,3 +217,31 @@ def masked_select(inp, mask):
         )
 
     return out
+
+
+def masked_select_vjp(grad, input, mask):
+    """Return the expanded input gradient as in masked_select_backward.
+
+    Assume the seed matches the selected length of this forward call.
+    Mask prefix counts are recomputed, never retained from forward.
+    """
+    shape = torch.broadcast_shapes(input.shape, mask.shape)
+    mask = mask.expand(shape).contiguous()
+    n = mask.numel()
+    dx = input.new_zeros(shape)
+    if not n or not grad.numel():
+        return dx
+    point = torch.zeros_like(dx)
+    with torch_device_fn.device(dx.device):
+        x = vtc.Duplicated(point, dx)
+        out = vtc.DuplicatedNoNeed.from_seed(grad.resolve_neg())
+        if n <= 4096:
+            block, warps = _single_geometry(n)
+            reverse = vtc.autodiff(
+                masked_select_single_pass_kernel.jit_function,
+                fast_math=True,
+                zeroed_grad_args=("inp_ptr",),
+            )
+            reverse[(1,)](x, vtc.Const(mask), out, n, block, num_warps=warps)
+            return dx
+        raise NotImplementedError("Expected single-block mask selection")

@@ -261,3 +261,36 @@ def test_masked_select_backward_conjugated_grad(dtype):
     grad = torch.randn(int(mask.sum()), dtype=dtype, device=inp.device).conj()
     assert grad.is_conj() and grad.is_contiguous()
     _assert_matches_reference(grad, inp, mask)
+
+
+@pytest.mark.parametrize("shape,mask_shape", [((5, 31), (1, 31)), ((1, 32), (128, 32))])
+def test_vtc_masked_select(shape, mask_shape):
+    from flag_gems.ops.masked_select import masked_select, masked_select_vjp
+
+    torch.manual_seed(552)
+    x = torch.randn(shape, device=flag_gems.device)
+    mask = torch.rand(mask_shape, device=x.device) > 0.4
+    z = (
+        x.cpu()
+        .double()
+        .expand(torch.broadcast_shapes(x.shape, mask.shape))
+        .clone()
+        .requires_grad_()
+    )
+    ref = torch.masked_select(z, mask.cpu())
+    old = (x.clone(), mask.clone())
+    y = masked_select(x, mask)
+    torch.testing.assert_close(y.cpu(), ref.float(), rtol=0, atol=0)
+    seed = torch.randn(y.numel(), 2, device=x.device)[:, 1]
+    before = seed.clone()
+    want = torch.autograd.grad(ref, z, seed.cpu().double())[0]
+    for g in (seed, torch.zeros_like(seed), seed):
+        dx = masked_select_vjp(g, x, mask)
+        torch.testing.assert_close(
+            dx.cpu(),
+            want.float() if g is seed else torch.zeros_like(want, dtype=x.dtype),
+            rtol=0,
+            atol=0,
+        )
+    assert torch.equal(seed, before)
+    assert torch.equal(x, old[0]) and torch.equal(mask, old[1])
