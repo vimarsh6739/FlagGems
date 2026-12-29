@@ -654,3 +654,22 @@ def test_cudnn_grid_sampler_backward_dispatch(monkeypatch):
     assert via_dispatch_out[0].data_ptr() == out0.data_ptr()
     assert via_dispatch_out[1].data_ptr() == out1.data_ptr()
     _assert_grads(via_dispatch_out[0], via_dispatch_out[1], *expected, dtype, shape[1])
+
+
+def test_vtc_cudnn_grid():
+    torch.manual_seed(593)
+    x = torch.randn(2, 3, 7, 9, device=flag_gems.device)
+    grid = (torch.rand(2, 5, 11, 2, device=x.device) - 0.5) * 3
+    a, b = [v.cpu().double().requires_grad_() for v in (x, grid)]
+    z = torch.nn.functional.grid_sample(a, b, align_corners=True)
+    y = flag_gems.cudnn_grid_sampler(x, grid)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=4e-6, atol=4e-6)
+    seed = torch.randn(*y.shape, 2, device=x.device)[..., 0]
+    old = [v.clone() for v in (x, grid, seed)]
+    for g in (seed, torch.zeros_like(seed), seed):
+        grads = flag_gems.cudnn_grid_sampler_backward(x, grid, g)
+        want = torch.autograd.grad(z, (a, b), g.cpu().double(), retain_graph=True)
+        for got, ref in zip(grads, want):
+            torch.testing.assert_close(got.cpu(), ref.float(), rtol=1e-5, atol=2e-5)
+    for v, v0 in zip((x, grid, seed), old):
+        assert torch.equal(v, v0)

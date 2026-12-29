@@ -83,8 +83,13 @@ def cudnn_grid_sampler_kernel(
     ``(n, c)`` plane; the neighbouring channels reload the same grid slice,
     which stays hot in cache.
     """
-    pid_spatial = tl.program_id(0)
-    pid_nc = tl.program_id(1)
+    # Keep double-precision operands and the wide addressing supported by
+    # the explicit backward API when evaluating the same sampling map.
+    acc: tl.constexpr = (
+        tl.float64 if inp_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
+    pid_spatial = tl.program_id(0).to(tl.int64)
+    pid_nc = tl.program_id(1).to(tl.int64)
     n = pid_nc // C
     c = pid_nc % C
 
@@ -97,8 +102,8 @@ def cudnn_grid_sampler_kernel(
 
     # Grid has shape (N, H_out, W_out, 2) and is contiguous
     grid_offsets = n * num_spatial * 2 + safe_idx * 2
-    grid_x = tl.load(grid_ptr + grid_offsets).to(tl.float32)
-    grid_y = tl.load(grid_ptr + grid_offsets + 1).to(tl.float32)
+    grid_x = tl.load(grid_ptr + grid_offsets).to(acc)
+    grid_y = tl.load(grid_ptr + grid_offsets + 1).to(acc)
     grid_x = tl.where(mask, grid_x, 0.0)
     grid_y = tl.where(mask, grid_y, 0.0)
 
@@ -150,21 +155,23 @@ def cudnn_grid_sampler_kernel(
     w11 = wx * wy
 
     # Input has shape (N, C, H_in, W_in) and is contiguous
-    plane_in = (n * C + c) * (H_in * W_in)
-    row0 = sy0 * W_in
-    row1 = sy1 * W_in
-    v00 = tl.load(inp_ptr + plane_in + row0 + sx0).to(tl.float32)
-    v01 = tl.load(inp_ptr + plane_in + row0 + sx1).to(tl.float32)
-    v10 = tl.load(inp_ptr + plane_in + row1 + sx0).to(tl.float32)
-    v11 = tl.load(inp_ptr + plane_in + row1 + sx1).to(tl.float32)
+    plane_in = (n * C + c) * H_in * W_in
+    row0 = sy0.to(tl.int64) * W_in
+    row1 = sy1.to(tl.int64) * W_in
+    v00 = tl.load(inp_ptr + plane_in + row0 + sx0).to(acc)
+    v01 = tl.load(inp_ptr + plane_in + row0 + sx1).to(acc)
+    v10 = tl.load(inp_ptr + plane_in + row1 + sx0).to(acc)
+    v11 = tl.load(inp_ptr + plane_in + row1 + sx1).to(acc)
     v00 = tl.where(m00, v00, 0.0)
     v01 = tl.where(m01, v01, 0.0)
     v10 = tl.where(m10, v10, 0.0)
     v11 = tl.where(m11, v11, 0.0)
 
     val = v00 * w00 + v01 * w01 + v10 * w10 + v11 * w11
-    # Propagate NaN for non-finite grid samples
-    val = tl.where(mask & non_finite, float("nan"), val)
+    # A fully missed finite sample is constant zero, even with a NaN
+    # cotangent. For non-finite coordinates the fractional weights
+    # already produce NaN and must remain in the expression.
+    val = tl.where(m00 | m01 | m10 | m11 | non_finite, val, 0.0)
 
     tl.store(out_ptr + pid_nc * num_spatial + safe_idx, val, mask=mask)
 
