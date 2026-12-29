@@ -18,6 +18,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
@@ -35,6 +36,8 @@ def renorm_kernel_norms(
     N,
     p_val,
     BLOCK_SIZE: tl.constexpr,
+    WIDTH: tl.constexpr = 0,
+    ORDER: tl.constexpr = 0.0,
 ):
     """Kernel to compute p-norms for each sub-tensor (one per row when dim=0)."""
     pid = tle.program_id(0)
@@ -52,19 +55,34 @@ def renorm_kernel_norms(
 
     _sum = tl.zeros([BLOCK_SIZE], dtype=cdtype)
 
-    for off in range(0, N, BLOCK_SIZE):
+    for off in range(0, WIDTH if WIDTH else N, BLOCK_SIZE):
         cols = off + tl.arange(0, BLOCK_SIZE)
         mask = cols < N
         x_vals = tl.load(x_ptr_row + cols, mask=mask, other=0.0).to(cdtype)
         abs_vals = tl.abs(x_vals)
-        if p_val == 2.0:
+        # Keep the public path intact. In reverse use the fixed
+        # order and expose positive powers without opaque pow calls.
+        if ORDER == 1.0:
+            powered = tl.where(x_vals == 0.0, 0.0, abs_vals)
+        elif ORDER == 2.0:
+            powered = x_vals * x_vals
+        elif ORDER > 0.0:
+            arg = tl.where(abs_vals > 0, abs_vals, 1.0)
+            powered = tl.where(abs_vals > 0, tl.exp2(ORDER * tl.log2(arg)), 0.0)
+        elif p_val == 2.0:
             powered = x_vals * x_vals
         else:
             powered = tl_extra_shim.pow(abs_vals, p_val)
         _sum += powered
 
     sum_val = tl.sum(_sum)
-    if p_val == 2.0:
+    if ORDER == 1.0:
+        norm = sum_val
+    elif ORDER == 2.0:
+        norm = tl.sqrt(sum_val)
+    elif ORDER > 0.0:
+        norm = tl.exp2(tl.log2(sum_val) * (1.0 / ORDER))
+    elif p_val == 2.0:
         norm = tl_extra_shim.sqrt(sum_val)
     else:
         norm = tl_extra_shim.pow(sum_val, 1.0 / p_val)
@@ -368,3 +386,47 @@ def renorm_(input, p, dim, maxnorm):
         result = renorm_(x_perm, p, 0, maxnorm)
         input.copy_(result.permute(inv_perm))
         return input
+
+
+def row_norms_vjp(grad, x, norms, p, *, accumulate=None):
+    """Use the original row norms when available. Otherwise pass the replay."""
+    rows = x.shape[0]
+    if (
+        grad.shape != (rows,)
+        or norms.shape != grad.shape
+        or grad.dtype != torch.float32
+        or norms.dtype != torch.float32
+    ):
+        raise ValueError("Expected the FP32 norms and one matching seed per row")
+    if (
+        x.device != grad.device
+        or x.device != norms.device
+        or not x.is_contiguous()
+        or not x.is_floating_point()
+        or not p > 0
+    ):
+        raise ValueError("Expected a contiguous floating matrix and positive order")
+    dx = torch.zeros_like(x) if accumulate is None else accumulate
+    if x.numel():
+        n = x.numel() // rows
+        block = min(triton.next_power_of_2(n), 128)
+        # Scale and norm both see X. Only a fresh input adjoint starts at zero.
+        reverse = vtc.autodiff(
+            renorm_kernel_norms.jit_function,
+            fast_math=True,
+            strong_zero=True,
+            zeroed_grad_args=("X",) if accumulate is None else (),
+            saved_output_args=("norms_out",),
+        )
+        with torch_device_fn.device(x.device):
+            reverse[(rows,)](
+                vtc.Duplicated(x, dx),
+                vtc.Duplicated(norms, grad.contiguous()),
+                rows,
+                n,
+                float(p),
+                BLOCK_SIZE=block,
+                WIDTH=n,
+                ORDER=float(p),
+            )
+    return dx
