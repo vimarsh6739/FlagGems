@@ -18,8 +18,8 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -28,33 +28,6 @@ logger = logging.getLogger(__name__)
 @triton.jit
 def log10_func(x):
     return tl.log(x.to(tl.float32)) * 0.4342944819032518
-
-
-@triton.jit
-def _log10_grad(grad_output, x):
-    # ATen rounds the denominator to the input dtype before division.
-    value = x if x.dtype == tl.float64 else x.to(tl.float32)
-    denominator = (value * 2.302585092994046).to(x.dtype)
-    return grad_output / denominator
-
-
-_log10_backward_strided = pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])(
-    _log10_grad
-)
-
-
-@triton.jit
-def _log10_backward_kernel(
-    grad_output, x, grad_input, n, BLOCK: tl.constexpr, LARGE: tl.constexpr
-):
-    pid = tl.program_id(0)
-    if LARGE:
-        pid = pid.to(tl.int64)
-    offsets = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offsets < n
-    grad = tl.load(grad_output + offsets, mask, other=0)
-    value = tl.load(x + offsets, mask, other=1)
-    tl.store(grad_input + offsets, _log10_grad(grad, value), mask)
 
 
 class Log10Function(torch.autograd.Function):
@@ -92,19 +65,5 @@ def log10_backward(grad_output, x):
         raise NotImplementedError(
             "FlagGems log10 backward does not support complex inputs"
         )
-    if not (x.is_contiguous() and grad_output.is_contiguous()):
-        return _log10_backward_strided(grad_output, x)
-    grad_input = torch.empty_like(x)
-    n = x.numel()
-    if n:
-        block_size = 512
-        with torch_device_fn.device(x.device):
-            _log10_backward_kernel[(triton.cdiv(n, block_size),)](
-                grad_output,
-                x,
-                grad_input,
-                n,
-                BLOCK=block_size,
-                LARGE=n > 2147483647,
-            )
+    (grad_input,) = pointwise_vjp(log10_func, grad_output, x)
     return grad_input
