@@ -177,3 +177,55 @@ def full_vjp(first, last, inp, outputs, seeds, *flags):
             vtc.Duplicated(x, dx), *middle, n, block, *flags, *passive
         )
     return dx
+
+
+@triton.jit
+def flat_extremum(values, mask, sums, counts_ptr, offset, LARGEST: tl.constexpr):
+    # Global max/min distribute ties including NaNs if the primal selects
+    # one. Unlike amax/amin, other input positions then play no part.
+    precision: tl.constexpr = tl.float64 if values.dtype == tl.float64 else tl.float32
+    values = values.to(precision)
+    if LARGEST:
+        has_nan = tl.sum((values != values).to(tl.int32), 0) > 0
+        peak = tl.where(has_nan, float("nan"), tl.max(values, 0))
+    else:
+        # Preserve FlagGems' existing tl.min NaN behavior.
+        peak = tl.min(values, 0)
+    selected = mask & ((values == peak) | ((values != values) & (peak != peak)))
+    scale = _sum_scale(peak)
+    if counts_ptr is None:
+        weights = tl.where(selected, 1.0, 0.0).to(tl.float64)
+        total = tl.sum(tl.where(selected, values, 0.0).to(tl.float64) * scale, 0)
+    else:
+        # Avoid rounding a distinct share for every tile. Only the final
+        # fold normalizes the sum of selected values across the entire input.
+        counts = tl.load(counts_ptr + offset, mask, other=0)
+        weights = tl.where(selected, counts.to(tl.float64), 0.0)
+        total = tl.sum(tl.where(selected, sums, 0.0), 0)
+    weight = tl.sum(weights, 0)
+    # A padded min tile containing only NaNs can return its sentinel.
+    mean = total / tl.where(weight == 0.0, 1.0, weight) / scale
+    return tl.where(weight == 0.0, float("inf"), mean), weight.to(tl.int32), total, peak
+
+
+def flat_vjp(fn, inp, result, seed):
+    x = inp.resolve_neg().contiguous()
+    dx = torch.zeros_like(x)
+    n = x.numel()
+    if n:
+        with torch_device_fn.device(x.device):
+            reverse = vtc.autodiff(
+                fn.jit_function,
+                fast_math=True,
+                zeroed_grad_args=("inp",),
+                saved_output_args=("mid",),
+            )
+            reverse[(1,)](
+                vtc.Duplicated(x, dx),
+                *_saved((result,), (seed,)),
+                n,
+                triton.next_power_of_2(n),
+                None,
+                None,
+            )
+    return dx

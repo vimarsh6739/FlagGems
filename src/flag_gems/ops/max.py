@@ -27,6 +27,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.limits import get_dtype_min
+from flag_gems.utils.vtc_extrema import flat_extremum, flat_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,8 @@ def max_kernel_1(
     mid,
     M,
     BLOCK_SIZE: tl.constexpr,
+    multiplicity=None,
+    peaks=None,
 ):
     pid = ext.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -59,7 +62,19 @@ def max_kernel_1(
     mask = offset < M
     min_value = get_dtype_min(inp.type.element_ty)
     inp_val = tl.load(inp_ptrs, mask=mask, other=min_value)
-    max_val = _reduce_max_with_nan(inp_val)
+    if (
+        inp.type.element_ty.is_floating()
+        and inp.type.element_ty.primitive_bitwidth >= 16
+    ):
+        max_val, count, total, peak = flat_extremum(
+            inp_val, mask, None, None, offset, True
+        )
+        if multiplicity is not None:
+            tl.store(multiplicity + pid, count)
+            tl.store(peaks + pid, peak)
+            max_val = total
+    else:
+        max_val = _reduce_max_with_nan(inp_val)
     mid_ptr = mid + pid
     tl.store(mid_ptr, max_val)
 
@@ -135,7 +150,7 @@ def max(inp):
     if runtime.device.vendor_name == "nvidia" and M <= 4096:
         out = torch.empty([], dtype=inp.dtype, device=inp.device)
         with torch_device_fn.device(inp.device):
-            max_kernel_1[(1,)](inp, out, M, triton.next_power_of_2(M))
+            max_kernel_1[(1,)](inp, out, M, triton.next_power_of_2(M), None, None)
         return out
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
     mid_size = triton.cdiv(M, block_size)
@@ -146,7 +161,7 @@ def max(inp):
     out = torch.empty([], dtype=dtype, device=inp.device)
 
     with torch_device_fn.device(inp.device):
-        max_kernel_1[(mid_size, 1, 1)](inp, mid, M, block_size)
+        max_kernel_1[(mid_size, 1, 1)](inp, mid, M, block_size, None, None)
         max_kernel_2[(1, 1, 1)](mid, out, mid_size, block_mid)
     return out
 
@@ -396,7 +411,7 @@ class MaxFunction(torch.autograd.Function):
         if not ctx.needs_input_grad[0]:
             return None
         inp, result = ctx.saved_tensors
-        return evenly_distribute_backward(grad_output, inp, result)
+        return evenly_distribute_backward(grad_output, inp, result, _maximum=True)
 
 
 class MaxDimFunction(torch.autograd.Function):
@@ -716,7 +731,7 @@ def max_backward(grad_output, self, result, indices=None, dim=None):
     result is freshly allocated in the standard layout.
     """
     if dim is None:
-        return evenly_distribute_backward(grad_output, self, result)
+        return evenly_distribute_backward(grad_output, self, result, _maximum=True)
     if indices is None:
         raise ValueError("max_backward requires indices when dim is specified")
     logger.debug("GEMS MAX_BACKWARD")
@@ -761,7 +776,7 @@ def max_backward(grad_output, self, result, indices=None, dim=None):
     return out
 
 
-def evenly_distribute_backward(grad_output, self, result):
+def evenly_distribute_backward(grad_output, self, result, *, _maximum=False):
     """Gradient of a full reduction such as ``torch.max(self)``.
 
     Every position holding the maximum receives an equal share of the upstream
@@ -774,6 +789,11 @@ def evenly_distribute_backward(grad_output, self, result):
     counts would not fit the second kernel's single-tile reduction, the same
     formula runs as a zero-initialized atomic count followed by a plain fill.
     """
+    # Only max has a known primal. The separate utility also accepts
+    # an arbitrary externally supplied scalar, with different semantics.
+    if _maximum:
+        if runtime.device.vendor_name == "nvidia" and self.numel() <= 4096:
+            return flat_vjp(max_kernel_1, self, result, grad_output)
     logger.debug("GEMS EVENLY_DISTRIBUTE_BACKWARD")
     inp = self.contiguous()
     n_elements = inp.numel()

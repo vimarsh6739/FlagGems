@@ -608,3 +608,23 @@ def test_max_backward_autograd_dispatch(dtype):
     assert calls["evenly_distribute_backward"] == 1, calls
     utils.gems_assert_close(res_dim_grad, ref_dim_grad, dtype)
     utils.gems_assert_close(res_full_grad, ref_full_grad, dtype)
+
+
+@pytest.mark.max_backward
+@pytest.mark.parametrize("fill", [0.0, float("-inf"), float("nan")])
+def test_vtc_max_single_ties(fill):
+    x = torch.full((73,), fill, device=flag_gems.device)
+    if fill == 0.0 or fill != fill:
+        x.zero_()
+        x[0] = x[1] = x[-1] = 32.0 if fill == 0.0 else fill
+    x.requires_grad_()
+    point = x.detach().cpu().double().requires_grad_()
+    out = flag_gems.max(x)
+    ref = point.max()
+    torch.testing.assert_close(out.cpu(), ref.float(), equal_nan=True)
+    seed = out.new_tensor(-3.75)
+    for dy in (seed, torch.zeros_like(seed), seed):
+        (grad,) = torch.autograd.grad(out, x, dy, retain_graph=True)
+        (gold,) = torch.autograd.grad(ref, point, dy.double().cpu(), retain_graph=True)
+        torch.testing.assert_close(grad.cpu(), gold.float())
+    torch.testing.assert_close(x.cpu(), point.float(), equal_nan=True)
