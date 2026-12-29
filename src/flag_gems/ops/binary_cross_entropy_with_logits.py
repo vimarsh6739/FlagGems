@@ -21,9 +21,13 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from flag_gems.ops.mean import mean as gems_mean
+from flag_gems.ops.mean import mean_kernel_1, mean_kernel_2
 from flag_gems.ops.sum import sum as gems_sum
+from flag_gems.ops.sum import sum_kernel_1, sum_kernel_2
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.vtc import pointwise_vjp
+from flag_gems.utils.vtc_reduce import full_reduction_vjp
 
 
 @triton.jit
@@ -41,11 +45,14 @@ logger = logging.getLogger(__name__)
 @triton.jit
 def _bce_value(x, target, weight, positive, HAS_W: tl.constexpr, HAS_P: tl.constexpr):
     # Accumulate in FP32, as in the existing high-precision forward contract.
-    # The backward separately reproduces ATen's dtype rounding boundaries.
+    # Use the same branch in both terms, including at zero. Recover the
+    # rounding error of 1 + e for small e without a libdevice log1p call.
     value, t = x.to(tl.float32), target.to(tl.float32)
-    log_sigmoid = tl.minimum(value, 0.0) - tl_extra_shim.log1p(
-        tl_extra_shim.exp(-tl.abs(value))
-    )
+    negative = value < 0.0
+    e = tl.exp(tl.where(negative, value, -value))
+    total = 1.0 + e
+    log_term = tl.log(total) + (e - (total - 1.0)) / total
+    log_sigmoid = tl.where(negative, value, 0.0) - log_term
     coefficient = 1.0
     if HAS_P:
         coefficient = 1.0 + (positive.to(tl.float32) - 1.0) * t
@@ -233,6 +240,30 @@ class BCEWithLogitsFunction(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad):
         x, target, weight, pos_weight = ctx.saved_tensors
+        if weight is None and pos_weight is None:
+            fn = binary_cross_entropy_with_logits_kernel
+            params = ()
+        else:
+            fn = None
+        if fn is not None:
+            if ctx.reduction == 1:
+                grad = full_reduction_vjp(
+                    grad,
+                    x.shape,
+                    grad.dtype,
+                    mean_kernel_1,
+                    mean_kernel_2,
+                    average=True,
+                )
+            elif ctx.reduction == 2:
+                grad = full_reduction_vjp(
+                    grad, x.shape, grad.dtype, sum_kernel_1, sum_kernel_2
+                )
+            active = tuple(i for i in (0, 1) if ctx.needs_input_grad[i])
+            derivatives = pointwise_vjp(fn, grad, x, target, *params, active=active)
+            grads = dict(zip(active, derivatives))
+            return grads.get(0), grads.get(1), None, None, None
+
         dx = (
             torch.empty(x.shape, dtype=x.dtype, device=x.device)
             if ctx.needs_input_grad[0]

@@ -245,3 +245,46 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.binary_cross_entropy_with_logits_backward
+@pytest.mark.parametrize("weighted, positive", [(False, False)])
+@pytest.mark.parametrize("active", [(0,), (1,), (0, 1)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_logits_vtc(dtype, active, weighted, positive):
+    # Use independent real-valued references even where ATen rounds
+    # the sigmoid and each subsequent operation at the operand dtype.
+    x = torch.linspace(-4.0, 4.0, 255, device=flag_gems.device, dtype=dtype).view(
+        15, 17
+    )
+    target = torch.linspace(0.05, 0.95, 255, device=x.device, dtype=dtype).view_as(x)
+    weight = (
+        torch.linspace(0.5, 1.5, 15, device=x.device, dtype=dtype)[:, None]
+        if weighted
+        else None
+    )
+    pos = (
+        torch.linspace(1.5, 0.5, 17, device=x.device, dtype=dtype) if positive else None
+    )
+    inputs = (x, target)
+    for i in active:
+        inputs[i].requires_grad_()
+    gold = [v.detach().cpu().double().requires_grad_(v.requires_grad) for v in inputs]
+    out = flag_gems.binary_cross_entropy_with_logits(x, target, weight, pos, 0)
+    expected = torch.nn.functional.binary_cross_entropy_with_logits(
+        *gold,
+        weight=weight.cpu().double() if weight is not None else None,
+        pos_weight=pos.cpu().double() if pos is not None else None,
+        reduction="none",
+    )
+    torch.testing.assert_close(out.cpu(), expected.to(dtype))
+    seed = torch.linspace(1.0, -0.75, 255, device=x.device, dtype=dtype).view_as(x)
+    for dy in (seed, torch.zeros_like(seed), seed):
+        got = torch.autograd.grad(
+            out, [inputs[i] for i in active], dy, retain_graph=True
+        )
+        ref = torch.autograd.grad(
+            expected, [gold[i] for i in active], dy.cpu().double(), retain_graph=True
+        )
+        for a, b in zip(got, ref):
+            torch.testing.assert_close(a.cpu(), b.to(dtype))
