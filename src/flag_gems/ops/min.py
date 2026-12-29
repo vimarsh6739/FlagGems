@@ -32,6 +32,7 @@ from flag_gems.utils.vtc_extrema import (
     full_vjp,
     global_storage,
 )
+from flag_gems.utils.vtc_selection import select_launch, selection_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -259,6 +260,7 @@ def _dense_extreme_rows(
     BM: tl.constexpr,
     BN: tl.constexpr,
     WIDE: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     if WIDE:
@@ -276,11 +278,18 @@ def _dense_extreme_rows(
     reduced, index = tl.reduce(
         (values, tl.broadcast_to(col[None, :], (BM, BN))), 1, _select_extreme
     )
+    # Use the selected input as the primal value. The discrete joint
+    # reduction determines its address, including first-index ties.
+    if REUSE_INDEX:
+        index = tl.load(Indices + row, row < M, other=0)
+    if X.dtype.element_ty.is_floating():
+        reduced = tl.load(X + row * N + index, row < M, other=0.0)
     tl.store(Values + row, reduced, row < M)
-    tl.store(Indices + row, index, row < M)
+    if not REUSE_INDEX:
+        tl.store(Indices + row, index, row < M)
 
 
-def min_dim(inp, dim=None, keepdim=False):
+def min_dim(inp, dim=None, keepdim=False, *, _ctx=None):
     if torch.is_grad_enabled() and inp.requires_grad and inp.is_floating_point():
         values, indices = MinDimFunction.apply(inp, dim, keepdim)
         return MinResult(values, indices)
@@ -307,7 +316,10 @@ def min_dim(inp, dim=None, keepdim=False):
                 if inner == 1 and n <= 8192:
                     bn = triton.next_power_of_2(n)
                     bm = builtins.max(1, builtins.min(32, 1024 // bn))
-                    _dense_extreme_rows[(triton.cdiv(outer, bm),)](
+                    select_launch(
+                        _ctx,
+                        _dense_extreme_rows,
+                        (triton.cdiv(outer, bm),),
                         inp,
                         values,
                         indices,
@@ -543,7 +555,9 @@ def _min_backward_global(grad_output, inp, result):
     )
 
 
-def _min_backward_dim(grad_output, inp, indices, dim):
+def _min_backward_dim(grad_output, inp, indices, dim, *, _ctx=None):
+    if hasattr(_ctx, "selection"):
+        return selection_vjp(_ctx, inp, None, indices, grad_output, dim)
     """Adjoint of `min.dim`: scatter `grad_output` at the saved argmin index."""
     if dim < 0:
         dim += inp.ndim
@@ -604,7 +618,7 @@ class MinFunction(torch.autograd.Function):
 class MinDimFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, dim, keepdim):
-        values, indices = min_dim(inp, dim, keepdim)
+        values, indices = min_dim(inp, dim, keepdim, _ctx=ctx)
         ctx.save_for_backward(inp, indices)
         ctx.dim = dim
         ctx.mark_non_differentiable(indices)
@@ -615,7 +629,11 @@ class MinDimFunction(torch.autograd.Function):
         if grad_values is None:
             return None, None, None
         inp, indices = ctx.saved_tensors
-        return _min_backward_dim(grad_values, inp, indices, ctx.dim), None, None
+        return (
+            _min_backward_dim(grad_values, inp, indices, ctx.dim, _ctx=ctx),
+            None,
+            None,
+        )
 
 
 def min_backward(grad_output, inp, result, indices=None, dim=None):
