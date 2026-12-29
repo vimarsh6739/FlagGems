@@ -18,6 +18,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -26,8 +27,7 @@ from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
-# A 32x32 tile keeps all three differently shaped gradient regions resident
-# without overcommitting registers; the reduction tile maps directly to tensor cores.
+# As before the backward uses fixed tiles, independent of the forward tuner.
 BACKWARD_BLOCK_M = 32
 BACKWARD_BLOCK_N = 32
 BACKWARD_BLOCK_K = 32
@@ -65,7 +65,7 @@ def addmm_kernel(
     beta,
     M,
     N,
-    K,
+    K: tl.constexpr,
     stride_am,
     stride_ak,
     stride_bk,
@@ -81,6 +81,7 @@ def addmm_kernel(
     BIAS_IS_SCALAR: tl.constexpr,
     HAS_K: tl.constexpr,
     IS_FP64: tl.constexpr = False,
+    WIDE_DOT: tl.constexpr = False,
 ):
     pid_m = ext.program_id(0)
     pid_n = ext.program_id(1)
@@ -107,12 +108,12 @@ def addmm_kernel(
                 mask=(offs_k[:, None] < K - k * BLOCK_SIZE_K) & (offs_n[None, :] < N),
                 other=0.0,
             )
-            accumulator = _accumulate_dot(
-                accumulator,
-                a,
-                b,
-                IS_FP64,
-            )
+            if WIDE_DOT:
+                # The FP64 derivative API promises a full precision product.
+                # The standard forward intentionally narrows for tl.dot.
+                accumulator += tl.sum(a[:, :, None] * b[None, :, :], axis=1)
+            else:
+                accumulator = _accumulate_dot(accumulator, a, b, IS_FP64)
             a_ptrs += BLOCK_SIZE_K * stride_ak
             b_ptrs += BLOCK_SIZE_K * stride_bk
 
@@ -138,181 +139,60 @@ def addmm_kernel(
     tl.store(c_ptrs, result.to(c_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=["alpha", "beta"])
-def addmm_backward_kernel(
-    grad_output_ptr,
-    mat1_ptr,
-    mat2_ptr,
-    grad_self_ptr,
-    grad_mat1_ptr,
-    grad_mat2_ptr,
-    alpha,
-    beta,
-    stride_gm,
-    stride_gn,
-    stride_a_m,
-    stride_a_k,
-    stride_b_k,
-    stride_b_n,
-    stride_ds_m,
-    stride_ds_n,
-    stride_da_m,
-    stride_da_k,
-    stride_db_k,
-    stride_db_n,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    NUM_SELF_TILES: tl.constexpr,
-    NUM_MAT1_TILES: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    pid = ext.program_id(0)
-    is_fp64: tl.constexpr = grad_output_ptr.dtype.element_ty == tl.float64
-    acc_dtype: tl.constexpr = tl.float64 if is_fp64 else tl.float32
-    # Scalar reduction steps preserve FP64 on targets without a double-precision dot.
-    reduction_step: tl.constexpr = 1 if is_fp64 else BLOCK_K
-
-    if pid < NUM_SELF_TILES:
-        num_pid_n = tl.cdiv(N, BLOCK_N)
-        pid_m = pid // num_pid_n
-        pid_n = pid % num_pid_n
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
-        grad = tl.load(
-            grad_output_ptr + offs_m[:, None] * stride_gm + offs_n[None, :] * stride_gn,
-            mask=mask,
-            other=0.0,
-        )
-        tl.store(
-            grad_self_ptr
-            + offs_m[:, None] * stride_ds_m
-            + offs_n[None, :] * stride_ds_n,
-            grad * beta,
-            mask=mask,
-        )
-    elif pid < NUM_SELF_TILES + NUM_MAT1_TILES:
-        local_pid = pid - NUM_SELF_TILES
-        num_pid_k = tl.cdiv(K, BLOCK_N)
-        pid_m = local_pid // num_pid_k
-        pid_k = local_pid % num_pid_k
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        offs_k = pid_k * BLOCK_N + tl.arange(0, BLOCK_N)
-        reduce_n = tl.arange(0, reduction_step)
-        accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=acc_dtype)
-        for n_start in range(0, N, reduction_step):
-            offs_n = n_start + reduce_n
-            grad = tl.load(
-                grad_output_ptr
-                + offs_m[:, None] * stride_gm
-                + offs_n[None, :] * stride_gn,
-                mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
-                other=0.0,
-            )
-            mat2_t = tl.load(
-                mat2_ptr + offs_n[:, None] * stride_b_n + offs_k[None, :] * stride_b_k,
-                mask=(offs_n[:, None] < N) & (offs_k[None, :] < K),
-                other=0.0,
-            )
-            if is_fp64:
-                accumulator += tl.sum(grad[:, :, None] * mat2_t[None, :, :], axis=1)
-            else:
-                accumulator += tl.dot(grad, mat2_t, allow_tf32=False)
-        mask = (offs_m[:, None] < M) & (offs_k[None, :] < K)
-        tl.store(
-            grad_mat1_ptr
-            + offs_m[:, None] * stride_da_m
-            + offs_k[None, :] * stride_da_k,
-            accumulator * alpha,
-            mask=mask,
-        )
-    else:
-        local_pid = pid - NUM_SELF_TILES - NUM_MAT1_TILES
-        num_pid_n = tl.cdiv(N, BLOCK_N)
-        pid_k = local_pid // num_pid_n
-        pid_n = local_pid % num_pid_n
-        offs_k = pid_k * BLOCK_M + tl.arange(0, BLOCK_M)
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        reduce_m = tl.arange(0, reduction_step)
-        accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=acc_dtype)
-        for m_start in range(0, M, reduction_step):
-            offs_m = m_start + reduce_m
-            mat1_t = tl.load(
-                mat1_ptr + offs_k[:, None] * stride_a_k + offs_m[None, :] * stride_a_m,
-                mask=(offs_k[:, None] < K) & (offs_m[None, :] < M),
-                other=0.0,
-            )
-            grad = tl.load(
-                grad_output_ptr
-                + offs_m[:, None] * stride_gm
-                + offs_n[None, :] * stride_gn,
-                mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
-                other=0.0,
-            )
-            if is_fp64:
-                accumulator += tl.sum(mat1_t[:, :, None] * grad[None, :, :], axis=1)
-            else:
-                accumulator += tl.dot(mat1_t, grad, allow_tf32=False)
-        mask = (offs_k[:, None] < K) & (offs_n[None, :] < N)
-        tl.store(
-            grad_mat2_ptr
-            + offs_k[:, None] * stride_db_k
-            + offs_n[None, :] * stride_db_n,
-            accumulator * alpha,
-            mask=mask,
-        )
+_reverse = vtc.autodiff(
+    addmm_kernel.jit_function,
+    fast_math=True,
+    zeroed_grad_args=("a_ptr", "b_ptr", "i_ptr"),
+)
 
 
 def addmm_backward(grad_output, mat1, mat2, beta=1.0, alpha=1.0):
-    """Compute all addmm input gradients with one tiled Triton launch."""
+    """Differentiate a full bias. PyTorch owns any broadcast reduction."""
     logger.debug("GEMS ADDMM_BACKWARD")
-    M, N = grad_output.shape
-    K = mat1.shape[1]
-    grad_self = torch.empty_like(grad_output)
-    grad_mat1 = torch.empty_like(mat1)
-    grad_mat2 = torch.empty_like(mat2)
-
-    num_self_tiles = triton.cdiv(M, BACKWARD_BLOCK_M) * triton.cdiv(N, BACKWARD_BLOCK_N)
-    num_mat1_tiles = triton.cdiv(M, BACKWARD_BLOCK_M) * triton.cdiv(K, BACKWARD_BLOCK_N)
-    num_mat2_tiles = triton.cdiv(K, BACKWARD_BLOCK_M) * triton.cdiv(N, BACKWARD_BLOCK_N)
-    grid = (num_self_tiles + num_mat1_tiles + num_mat2_tiles,)
-    with torch_device_fn.device(grad_output.device):
-        addmm_backward_kernel[grid](
-            grad_output,
-            mat1,
-            mat2,
-            grad_self,
-            grad_mat1,
-            grad_mat2,
-            alpha,
-            beta,
-            grad_output.stride(0),
-            grad_output.stride(1),
-            mat1.stride(0),
-            mat1.stride(1),
-            mat2.stride(0),
-            mat2.stride(1),
-            grad_self.stride(0),
-            grad_self.stride(1),
-            grad_mat1.stride(0),
-            grad_mat1.stride(1),
-            grad_mat2.stride(0),
-            grad_mat2.stride(1),
-            M=M,
-            N=N,
-            K=K,
-            NUM_SELF_TILES=num_self_tiles,
-            NUM_MAT1_TILES=num_mat1_tiles,
-            BLOCK_M=BACKWARD_BLOCK_M,
-            BLOCK_N=BACKWARD_BLOCK_N,
-            BLOCK_K=BACKWARD_BLOCK_K,
-            num_warps=4,
-            num_stages=2,
-        )
-    return grad_self, grad_mat1, grad_mat2
+    m, n = grad_output.shape
+    k = mat1.shape[1]
+    fp64 = mat1.dtype == torch.float64
+    dtype = torch.float64 if fp64 else torch.float32
+    a, b = mat1.contiguous().to(dtype), mat2.contiguous().to(dtype)
+    seed = grad_output.contiguous().to(dtype)
+    bias = torch.zeros_like(seed)
+    da, db, di = torch.zeros_like(a), torch.zeros_like(b), torch.zeros_like(bias)
+    tile_m = 8 if fp64 else BACKWARD_BLOCK_M
+    tile_n = 8 if fp64 else BACKWARD_BLOCK_N
+    tile_k = 8 if fp64 else BACKWARD_BLOCK_K
+    if m and n:
+        grid = (triton.cdiv(m, tile_m), triton.cdiv(n, tile_n))
+        with torch_device_fn.device(grad_output.device):
+            _reverse[grid](
+                vtc.Duplicated(a, da),
+                vtc.Duplicated(b, db),
+                vtc.Duplicated(bias, di),
+                # Empty inner products still have a bias. The omitted-output
+                # binding requires nonempty storage for all arguments.
+                (
+                    vtc.DuplicatedNoNeed.from_seed(seed)
+                    if k
+                    else vtc.Duplicated(torch.empty_like(seed), seed.clone())
+                ),
+                alpha,
+                beta,
+                m,
+                n,
+                k,
+                *a.stride(),
+                *b.stride(),
+                *bias.stride(),
+                *seed.stride(),
+                BLOCK_SIZE_M=tile_m,
+                BLOCK_SIZE_N=tile_n,
+                BLOCK_SIZE_K=tile_k,
+                BIAS_IS_VECTOR=False,
+                BIAS_IS_SCALAR=False,
+                HAS_K=k > 0,
+                IS_FP64=fp64,
+                WIDE_DOT=fp64,
+            )
+    return di.to(grad_output.dtype), da.to(mat1.dtype), db.to(mat2.dtype)
 
 
 class AddmmFunction(torch.autograd.Function):
