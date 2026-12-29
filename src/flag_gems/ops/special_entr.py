@@ -22,6 +22,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.kernel_utils import strided_offset
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +39,7 @@ def special_entr_func(x):
     xf = x if x.dtype == tl.float64 else x.to(tl.float32)
 
     # Compute -x * log(x) for x > 0
-    entr_positive = -xf * tl_extra_shim.log(xf)
+    entr_positive = -xf * tl.log(xf)
 
     # For x < 0, result is -inf (log of negative is nan, so entr is -inf)
     # For x == 0, result is 0
@@ -52,6 +53,13 @@ def special_entr_func(x):
     is_nan = xf != xf
     result = tl.where(is_nan, xf, result)
     return result
+
+
+def special_entr_primal_vjp(seed, x):
+    """Differentiate on x > 0. The separate ATen derivative also
+    specifies extended values at zero and outside this domain.
+    """
+    return pointwise_vjp(special_entr_func, seed, x)[0]
 
 
 @triton.jit

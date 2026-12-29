@@ -184,3 +184,27 @@ def test_special_entr_backward_fp64():
         [0.125, 0.5, 1.0, 1e60, 1e-80], dtype=torch.float64, device=flag_gems.device
     )
     _check_backward(x, torch.ones_like(x))
+
+
+@pytest.mark.special_entr_backward
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+def test_special_entr_vtc_signed_seeds(dtype):
+    from flag_gems.ops.special_entr import special_entr, special_entr_primal_vjp
+
+    x = torch.linspace(-3.0, 3.0, 517, device=flag_gems.device, dtype=dtype)
+    x[0:4] = torch.tensor([0.0, 1e-4, -1e-4, 0.25], device=x.device, dtype=dtype)
+    x = x.abs() + 0.125
+    a = x.detach().cpu().double().requires_grad_()
+    ref = torch.special.entr(a)
+    y = special_entr(x)
+    torch.testing.assert_close(y.cpu(), ref.to(dtype))
+    before = x.clone()
+    dy = torch.randn_like(y)
+    old = dy.clone()
+    for g in (dy, torch.zeros_like(dy), dy):
+        actual = special_entr_primal_vjp(g, x)
+        (gold,) = torch.autograd.grad(ref, a, g.double().cpu(), retain_graph=True)
+        torch.testing.assert_close(actual.cpu(), gold.to(dtype))
+    assert torch.equal(x, before) and torch.equal(dy, old)
