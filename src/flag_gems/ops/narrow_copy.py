@@ -20,115 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
-
-
-@triton.jit
-def _offset(index, shape: tl.constexpr, strides: tl.constexpr):
-    offset = tl.full(index.shape, 0, tl.int64)
-    for axis in tl.static_range(len(shape) - 1, -1, -1):
-        offset += index % shape[axis] * strides[axis]
-        index //= shape[axis]
-    return offset
-
-
-@triton.jit
-def _narrow_kernel(
-    G,
-    O,
-    N,
-    DIM: tl.constexpr,
-    POST: tl.constexpr,
-    START: tl.constexpr,
-    LENGTH: tl.constexpr,
-    GSHAPE: tl.constexpr,
-    GS: tl.constexpr,
-    CONTIGUOUS: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    if LENGTH == 0:
-        value = tl.full((BLOCK,), 0, tl.float32)
-    else:
-        row = i // (DIM * POST)
-        coordinate = i // POST % DIM
-        valid = (coordinate >= START) & (coordinate < START + LENGTH)
-        logical = row * (LENGTH * POST) + (coordinate - START) * POST + i % POST
-        offset = logical if CONTIGUOUS else _offset(logical, GSHAPE, GS)
-        value = tl.load(G + offset, (i < N) & valid, other=0)
-    tl.store(O + i, value, i < N)
-
-
-_NARROW_CODE = {}
-
-
-def _execute(kernel, cache, key, grid, args):
-    launch = cache.get(key)
-    if launch is None:
-        compiled = kernel[grid,](*args, num_warps=4)
-        cache[key] = compiled[grid, 1, 1]
-    else:
-        launch(*args)
-
-
-def _make_narrow_backward(inp, dim, start, length):
-    shape, dtype, device = (tuple(inp.shape), inp.dtype, inp.device)
-    dim %= len(shape)
-    size = shape[dim]
-    start = start % size if start < 0 else start
-    length = min(length, size - start)
-    post, n = (math.prod(shape[dim + 1 :]), inp.numel())
-    gshape = shape[:dim] + (length,) + shape[dim + 1 :]
-    block = 1024
-    grid = (n + block - 1) // block
-    base = (device, dtype, shape, dim, start, length)
-    common_key = (base, "contiguous")
-    contiguous_launch = _NARROW_CODE.get(common_key)
-    contiguous_args = (n, size, post, start, length, gshape, (), True, block)
-
-    def backward(grad):
-        nonlocal contiguous_launch
-        out = torch.empty(shape, dtype=dtype, device=device)
-        if not n:
-            return out
-        if grad.is_contiguous() and grad.data_ptr() & 15 == 0:
-            with torch_device_fn.device(device):
-                if contiguous_launch is None:
-                    compiled = _narrow_kernel[grid,](
-                        grad, out, *contiguous_args, num_warps=4
-                    )
-                    contiguous_launch = compiled[grid, 1, 1]
-                    _NARROW_CODE[common_key] = contiguous_launch
-                else:
-                    contiguous_launch(grad, out, *contiguous_args)
-            return out
-        contiguous = grad.is_contiguous()
-        strides = () if contiguous or length == 0 else tuple(grad.stride())
-        key = (base, strides, grad.data_ptr() & 15)
-        with torch_device_fn.device(device):
-            _execute(
-                _narrow_kernel,
-                _NARROW_CODE,
-                key,
-                grid,
-                (
-                    grad,
-                    out,
-                    n,
-                    size,
-                    post,
-                    start,
-                    length,
-                    gshape,
-                    strides,
-                    contiguous,
-                    block,
-                ),
-            )
-        return out
-
-    return backward
-
+from flag_gems.utils.vtc_linear import linear_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -233,10 +125,27 @@ class NarrowCopyFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, dim, start, length):
         result = _narrow_copy_forward(inp, dim, start, length)
-        ctx.backward_plan = _make_narrow_backward(inp, dim, start, length)
+        ctx.shape = inp.shape
+        ctx.dim = dim % inp.ndim
+        ctx.start = start % inp.size(dim) if start < 0 else start
         return result
 
     @staticmethod
     def backward(ctx, grad_out):
-        grad_in = ctx.backward_plan(grad_out)
+        point = grad_out.new_zeros(ctx.shape)
+        n = grad_out.numel()
+        grad_in = linear_vjp(
+            narrow_copy_kernel,
+            (triton.cdiv(n, 1024),),
+            grad_out,
+            point,
+            n,
+            point.numel(),
+            ctx.shape[ctx.dim],
+            math.prod(ctx.shape[ctx.dim + 1 :]),
+            ctx.start,
+            grad_out.size(ctx.dim),
+            output_first=True,
+            BLOCK_SIZE=1024,
+        )
         return grad_in, None, None, None

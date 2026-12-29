@@ -77,3 +77,22 @@ def test_narrow_copy_1d(dtype):
     ref_out = torch.narrow_copy(ref_inp, 0, 10, 20)
     res_out = flag_gems.narrow_copy(inp, 0, 10, 20)
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.narrow_copy
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_narrow_copy_linear_vjp(dtype):
+    x = torch.randn((17, 57, 3), device=flag_gems.device, dtype=dtype).requires_grad_()
+    ref = x.detach().cpu().double().requires_grad_()
+    result = flag_gems.narrow_copy(x, 1, -17, 13)
+    expected = torch.narrow_copy(ref, 1, -17, 13)
+    torch.testing.assert_close(result.cpu(), expected.to(dtype), atol=0, rtol=0)
+    seed = torch.randn((*result.shape, 2), device=x.device, dtype=dtype)[..., 1]
+    saved = seed.clone()
+    for dy in (seed, torch.zeros_like(seed), seed):
+        (grad,) = torch.autograd.grad(result, x, dy, retain_graph=True)
+        (gold,) = torch.autograd.grad(
+            expected, ref, dy.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(grad.cpu(), gold.to(dtype), atol=0, rtol=0)
+        assert torch.equal(seed, saved)
