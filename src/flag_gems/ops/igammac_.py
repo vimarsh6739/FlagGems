@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.triton_lang_helper import use_tl_extra
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -173,3 +174,28 @@ def igammac_(A, B):
             f"but got A.dtype={A.dtype}, B.dtype={B.dtype}"
         )
     return igammac_func(A, B, out0=A)
+
+
+def inplace_vjp(grad, a, x):
+    """Pull back the positive, finite in-place specialization to x.
+
+    The caller passes the shape parameter from before the overwrite.
+    Its own derivative is unavailable in the hand and torch interfaces.
+    """
+    if (
+        a.device != grad.device
+        or x.device != a.device
+        or a.shape != grad.shape
+        or torch.broadcast_shapes(a.shape, x.shape) != a.shape
+    ):
+        raise ValueError("Expected a broadcast-compatible argument and a matching seed")
+    if a.dtype != grad.dtype or a.dtype != x.dtype or a.dtype not in (torch.float32,):
+        raise TypeError("Expected matching real dtypes")
+
+    (dx,) = pointwise_vjp(igammac_func, grad, a, x, active=(1,), strong_zero=True)
+
+    if dx.shape != x.shape:
+        from flag_gems.ops.sum_to_size import sum_to_size
+
+        dx = sum_to_size(dx, x.shape)
+    return dx.to(x.dtype)

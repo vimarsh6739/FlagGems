@@ -65,3 +65,10 @@ def _check(name, dtype, broadcast):
 @pytest.mark.parametrize("broadcast", [False, True])
 def test_vtc_igamma_inplace(dtype, broadcast):
     _check("igamma", dtype, broadcast)
+
+
+@pytest.mark.igammac_
+@pytest.mark.parametrize("dtype", [torch.float32])
+@pytest.mark.parametrize("broadcast", [False, True])
+def test_vtc_igammac_inplace(dtype, broadcast):
+    _check("igammac", dtype, broadcast)
