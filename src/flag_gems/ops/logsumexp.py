@@ -66,7 +66,7 @@ def logsumexp_kernel_non_inner(
     output_ptr,
     input_ptr,
     M,
-    N,
+    N: tl.constexpr,
     K,
     TILE_N: tl.constexpr,
     TILE_K: tl.constexpr,
@@ -625,7 +625,8 @@ def _logsumexp_axis_vjp(grad, x, y, axis):
         primal = logsumexp_kernel_inner
         sizes = (m, n)
     else:
-        raise NotImplementedError("Only the innermost kernel is integrated")
+        primal = logsumexp_kernel_non_inner
+        sizes = (m, n, k)
     saved = y.contiguous()
     fn = primal.jit_function
     # Evaluate the original heuristic rules in insertion order.
