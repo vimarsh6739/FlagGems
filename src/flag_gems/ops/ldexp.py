@@ -412,6 +412,10 @@ def _backward(grad_output, self, other, needs):
     dtype = _result_dtype(self, other)
     if dtype in (torch.float16, torch.bfloat16, torch.float32):
         return _real_vjp(ldexp_func, grad_output, self, other, torch.float32, needs)
+    if dtype == torch.float64:
+        return _real_vjp(
+            ldexp_fp64_func, grad_output, self, other, torch.float64, needs
+        )
     scale = _ldexp_impl(torch.ones_like(self), other)
     grad_self = grad_output * scale
     if other.is_floating_point() and not self.is_complex():

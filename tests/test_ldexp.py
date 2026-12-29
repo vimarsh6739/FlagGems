@@ -517,7 +517,9 @@ def test_autograd_fallthrough_dispatch_registration(op_name):
 
 
 @pytest.mark.ldexp
-@pytest.mark.parametrize("dtype", [torch.float32])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
 @pytest.mark.parametrize("integer", [False, True])
 def test_vtc_ldexp(dtype, integer):
     x = torch.randn((5, 31), device=flag_gems.device, dtype=dtype)
