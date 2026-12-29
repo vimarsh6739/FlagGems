@@ -998,3 +998,65 @@ def prod_full_vjp(grad, x, y):
         )
         first[(groups,)](vtc.Duplicated(point, dx), vtc.Duplicated(mid, dmid), n, block)
     return dx
+
+
+def prod_primal_vjp(grad, x, y, dim=None, keepdim=False):
+    """Reverse the training path without keeping partials or zero counts."""
+    point = x.contiguous()
+    dims, _, osh, rsh, ostr, rstr = reduction_plan(point, dim)
+    m, n = math.prod(osh), math.prod(rsh)
+    expected = (
+        tuple(1 if i in dims else v for i, v in enumerate(x.shape)) if keepdim else osh
+    )
+    if grad.shape != expected or y.shape != expected:
+        raise ValueError("Expected matching product and seed")
+    dx = torch.zeros_like(point)
+    if not point.numel():
+        return dx
+    chunks = triton.cdiv(n, 2048)
+    mid = torch.empty((m, chunks), dtype=torch.float32, device=x.device)
+    z = torch.empty((m, chunks), dtype=torch.int32, device=x.device)
+    dmid = torch.zeros_like(mid)
+    nz = torch.empty((m,), dtype=torch.float32, device=x.device)
+    zeros = torch.empty((m,), dtype=torch.int32, device=x.device)
+    sizes = (
+        n,
+        chunks,
+        tuple(point.shape),
+        tuple(point.stride()),
+        osh,
+        ostr,
+        rsh,
+        rstr,
+        True,
+        2,
+        2048,
+    )
+    first = vtc.autodiff(
+        _partials, fast_math=True, zeroed_grad_args=("X",), saved_output_args=("V",)
+    )
+    last = vtc.autodiff(
+        _finish, fast_math=True, zeroed_grad_args=("V",), saved_output_args=("Y",)
+    )
+    with torch_device_fn.device(x.device):
+        _partials[(m, chunks)](point, mid, z, *sizes, enable_fp_fusion=False)
+        last[(m,)](
+            vtc.Duplicated(mid, dmid),
+            vtc.Const(z),
+            vtc.Duplicated(y.contiguous(), grad.resolve_neg().contiguous()),
+            vtc.Const(nz),
+            vtc.Const(zeros),
+            chunks,
+            True,
+            2,
+            triton.next_power_of_2(chunks),
+            enable_fp_fusion=False,
+        )
+        first[(m, chunks)](
+            vtc.Duplicated(point, dx),
+            vtc.Duplicated(mid, dmid),
+            vtc.Const(z),
+            *sizes,
+            enable_fp_fusion=False,
+        )
+    return dx
