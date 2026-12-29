@@ -254,6 +254,7 @@ def _fht_kernel_512_1d_native(
     stride_x_row,
     stride_out_row,
     SCALE: tl.constexpr,
+    GATHER: tl.constexpr = False,
 ):
     """FHT for dim=512, 1D native fp16/bf16, 9 hardcoded reversed butterfly stages."""
     pid = tl.program_id(0)
@@ -262,15 +263,15 @@ def _fht_kernel_512_1d_native(
     x = tl.load(X_ptr + pid * stride_x_row + col_offs)
 
     # Reversed butterfly: stride 256, 128, 64, 32, 16, 8, 4, 2, 1
-    x = _butterfly_stage_1d(x, 512, 256)
-    x = _butterfly_stage_1d(x, 512, 128)
-    x = _butterfly_stage_1d(x, 512, 64)
-    x = _butterfly_stage_1d(x, 512, 32)
-    x = _butterfly_stage_1d(x, 512, 16)
-    x = _butterfly_stage_1d(x, 512, 8)
-    x = _butterfly_stage_1d(x, 512, 4)
-    x = _butterfly_stage_1d(x, 512, 2)
-    x = _butterfly_stage_1d(x, 512, 1)
+    x = _butterfly_stage_1d(x, 512, 256, GATHER)
+    x = _butterfly_stage_1d(x, 512, 128, GATHER)
+    x = _butterfly_stage_1d(x, 512, 64, GATHER)
+    x = _butterfly_stage_1d(x, 512, 32, GATHER)
+    x = _butterfly_stage_1d(x, 512, 16, GATHER)
+    x = _butterfly_stage_1d(x, 512, 8, GATHER)
+    x = _butterfly_stage_1d(x, 512, 4, GATHER)
+    x = _butterfly_stage_1d(x, 512, 2, GATHER)
+    x = _butterfly_stage_1d(x, 512, 1, GATHER)
 
     x = x * SCALE
     tl.store(
@@ -756,6 +757,7 @@ def _launch_kernel(
             _fht_kernel_1d_native,
             _fht_kernel_256_1d_native,
             _fht_kernel_256_4row_native,
+            _fht_kernel_512_1d_native,
         ):
             raise NotImplementedError("No generated pullback for this Hadamard launch")
         # The linear transform needs no saved point. The incoming seed
