@@ -13,11 +13,14 @@
 # limitations under the License.
 
 import logging
+from importlib import import_module
 
 import torch
+import triton
+import vtc
 
-from flag_gems.ops.scatter import scatter
-from flag_gems.ops.zeros import zeros
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc import pack_operand
 
 logger = logging.getLogger(__name__)
 
@@ -58,9 +61,34 @@ def topk_backward(grad, indices, input_size, dim=None, largest=True, sorted=True
         grad_view = grad.unsqueeze(dim)
         index_view = indices.unsqueeze(dim)
 
-    return scatter(
-        zeros(tuple(input_size), dtype=grad.dtype, device=grad.device),
-        dim,
-        index_view,
-        grad_view,
-    )
+    return _reverse_selection(grad_view, index_view, input_size, dim, largest)
+
+
+def _reverse_selection(
+    grad, indices, input_size, dim, largest, *, entry=None, chunks=1, width=None
+):
+    # The public schema retains the selected locations but no inputs.
+    # With fixed positions, the value selection is linear in the input.
+    kernels = import_module("flag_gems.ops.topk")
+    shape = tuple(input_size)
+    dim = dim % len(shape)
+    n = shape[dim]
+    if not grad.numel() or not n:
+        return grad.new_zeros(shape)
+    with torch_device_fn.device(grad.device):
+        g = pack_operand(grad.movedim(dim, -1))
+        idx = pack_operand(indices.movedim(dim, -1))
+        x = grad.new_zeros((*g.shape[:-1], n))
+        dx = torch.zeros_like(x)
+        k = g.shape[-1] // chunks
+        batch = x.numel() // n
+        if entry is None:
+            entry = kernels.topk_single_stage_kernel
+        fn = entry.jit_function
+        point = vtc.Duplicated(x, dx)
+        out = vtc.DuplicatedNoNeed.from_seed(g)
+        selected = vtc.Const(idx)
+        reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("x_ptr",))
+        tile = triton.next_power_of_2(k)
+        reverse[(batch,)](out, selected, point, k, n, tile, largest, True)
+        return pack_operand(dx.movedim(-1, dim))

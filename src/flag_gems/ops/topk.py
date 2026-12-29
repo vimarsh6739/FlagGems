@@ -98,6 +98,7 @@ def _topk_single_stage_kernel_impl(
     N,
     BLOCK_SIZE: tl.constexpr,
     DESCENDING: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     cur_batch = tle.program_id(0)
     x_ptr += cur_batch * N
@@ -105,21 +106,24 @@ def _topk_single_stage_kernel_impl(
     index_ptr += cur_batch * k
 
     cols = tl.arange(0, BLOCK_SIZE)
-    mask = cols < N
-
-    pad_val = float("-inf") if DESCENDING else float("inf")
-    mask_index_val = _MIN_INT32_VAL if DESCENDING else _MAX_INT32_VAL
-
-    x_val = tl.load(x_ptr + cols, mask=mask, other=pad_val).to(tl.float32)
-    idx_val = tl.where(mask, cols, mask_index_val).to(tl.int32)
-
-    sorted_x, sorted_idx = argsort(x_val, idx_val, dim=0, descending=DESCENDING)
-
     out_mask = cols < k
-    out_val = sorted_x.to(tl.load(x_ptr).dtype)
-
-    tl.store(y_ptr + cols, out_val, mask=out_mask)
-    tl.store(index_ptr + cols, sorted_idx.to(tl.int64), mask=out_mask)
+    if REUSE_INDEX:
+        sorted_idx = tl.load(index_ptr + cols, out_mask, other=0)
+    else:
+        mask = cols < N
+        pad_val = float("-inf") if DESCENDING else float("inf")
+        mask_index_val = _MIN_INT32_VAL if DESCENDING else _MAX_INT32_VAL
+        x_val = tl.load(x_ptr + cols, mask=mask, other=pad_val).to(tl.float32)
+        idx_val = tl.where(mask, cols, mask_index_val).to(tl.int32)
+        sorted_x, sorted_idx = argsort(x_val, idx_val, dim=0, descending=DESCENDING)
+        tl.store(index_ptr + cols, sorted_idx.to(tl.int64), mask=out_mask)
+    valid = out_mask & (sorted_idx >= 0) & (sorted_idx < N)
+    value = tl.load(x_ptr + sorted_idx, valid, other=0.0)
+    if not REUSE_INDEX:
+        # Preserve the original bitonic float32 ordering precision and
+        # its padding behavior at sentinel values.
+        value = tl.where(valid, value.to(tl.float32), sorted_x)
+    tl.store(y_ptr + cols, value, mask=out_mask)
 
 
 @libentry()
@@ -132,6 +136,7 @@ def topk_single_stage_kernel(
     N: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     DESCENDING: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     _topk_single_stage_kernel_impl(
         y_ptr,
@@ -141,6 +146,7 @@ def topk_single_stage_kernel(
         N,
         BLOCK_SIZE,
         DESCENDING,
+        REUSE_INDEX,
     )
 
 
