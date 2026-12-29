@@ -878,3 +878,26 @@ def cumprod_flat_vjp(grad, x, y):
         1,
         _scan_block_size(max(1, n)),
     )
+
+
+def cumprod_axis_vjp(grad, x, y, dim):
+    """Reverse the ABC scan on an interior dimension."""
+    if not -x.ndim <= dim < x.ndim:
+        raise IndexError("Dimension out of range")
+    d = dim % x.ndim
+    a, b, c = math.prod(x.shape[:d]), x.shape[d], math.prod(x.shape[d + 1 :])
+    if b > CUDA_SMALL_SCAN_LIMIT:
+        raise NotImplementedError("Expected a single scan partition")
+    part = torch.empty((a, 1, c), device=x.device, dtype=_get_compute_dtype(y.dtype))
+    return _product_scan_vjp(
+        scan_part_product_abc_kernel.jit_function,
+        (a, 1, c),
+        x,
+        y,
+        grad,
+        vtc.Const(part),
+        b,
+        c,
+        1,
+        _scan_block_size(max(1, b)),
+    )
