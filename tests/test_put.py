@@ -844,3 +844,47 @@ def test_put_complex32_rejected():
         flag_gems.put(inp, index, source)
 
     assert str(ref_err.value) == str(res_err.value)
+
+
+@pytest.mark.parametrize("active", [(1,)])
+@pytest.mark.parametrize(
+    "dtype,accumulate,transpose",
+    [
+        (torch.float32, False, False),
+        (torch.float32, True, True),
+        (torch.complex64, False, True),
+        (torch.complex64, True, False),
+    ],
+)
+def test_vtc_put(dtype, accumulate, transpose, active):
+    from flag_gems.ops.put import put_vtc
+
+    torch.manual_seed(551)
+    x = torch.randn(7, 19, device=flag_gems.device, dtype=dtype)
+    if transpose:
+        x = x.T
+    idx = torch.tensor([-1, 3, 6, -4, 3 if accumulate else 11, 9], device=x.device)
+    src = torch.randn(3, 2, device=x.device, dtype=dtype).T
+    args = (x, src)
+    before = [a.clone() for a in (*args, idx)]
+    dtype64 = torch.complex128 if x.is_complex() else torch.float64
+    a, b = [v.cpu().to(dtype64).requires_grad_() for v in args]
+    z = torch.put(a, idx.cpu(), b, accumulate=accumulate)
+    points = [args[i].requires_grad_() for i in active]
+    y = put_vtc(x, idx, src, accumulate)
+    assert y.stride() == x.stride()
+    torch.testing.assert_close(y.cpu(), z.to(x.dtype))
+    seed = torch.randn(*reversed(z.shape), device=x.device, dtype=x.dtype).T
+    old = seed.clone()
+    want = torch.autograd.grad(z, [(a, b)[i] for i in active], seed.cpu().to(dtype64))
+    for g in (seed, torch.zeros_like(seed), seed):
+        got = torch.autograd.grad(y, points, g, retain_graph=True)
+        for value, w in zip(got, want):
+            torch.testing.assert_close(
+                value.cpu(),
+                w.to(x.dtype) if g is seed else torch.zeros_like(w, dtype=x.dtype),
+                rtol=0,
+                atol=0,
+            )
+    assert torch.equal(seed, old)
+    assert all(torch.equal(v, w) for v, w in zip((*args, idx), before))

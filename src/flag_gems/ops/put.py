@@ -18,8 +18,10 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 
@@ -596,8 +598,8 @@ def put_backward(grad_output, index, source_shape, accumulate, needs_input_grad)
         write_self,
         need_source,
         elems_per_slot,
-        tuple(grad.shape),
-        grad_strides,
+        tl.constexpr(tuple(grad.shape)),
+        tl.constexpr(grad_strides),
         grad_contiguous,
         block_size,
         index_block_size,
@@ -696,3 +698,86 @@ def put_out(self, index, source, accumulate=False, *, out=None):
 
     put_impl(out, index, source, accumulate)
     return out
+
+
+def _real(t):
+    return torch.view_as_real(t) if t.is_complex() else t
+
+
+class _PutScatterVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, out, index, source, accumulate):
+        ctx.mark_dirty(out)
+        ctx.save_for_backward(index)
+        ctx.source_shape = source.shape
+        ctx.accumulate = accumulate
+        return put_impl(out, index, source, accumulate)
+
+    @staticmethod
+    def backward(ctx, seed):
+        (index,) = ctx.saved_tensors
+        nx, _, ns, _ = ctx.needs_input_grad
+        n = index.numel()
+        src = seed.new_zeros(ctx.source_shape)
+        ds = torch.zeros_like(src) if ns else None
+        # Indexing is by logical row-major position. Replay with private
+        # contiguous buffers even when the primal used a strided layout.
+        shadow = (
+            seed.resolve_neg()
+            .resolve_conj()
+            .clone(memory_format=torch.contiguous_format)
+        )
+        if n:
+            block, warps = _put_block_config(n)
+            grid = (triton.cdiv(n, block),)
+            point = _real(src)
+            source = vtc.Duplicated(point, _real(ds)) if ns else vtc.Const(point)
+            output = _real(shadow)
+            dest = (
+                vtc.Duplicated(torch.zeros_like(output), output)
+                if nx or ctx.accumulate
+                else vtc.DuplicatedNoNeed.from_seed(output)
+            )
+            active = ("source_ptr",) if ns else ()
+            reverse = vtc.autodiff(
+                put_scatter_kernel.jit_function, fast_math=True, zeroed_grad_args=active
+            )
+            with torch_device_fn.device(seed.device):
+                reverse[grid](
+                    dest,
+                    vtc.Const(index),
+                    source,
+                    vtc.Const(index),
+                    seed.numel(),
+                    n,
+                    0,
+                    ctx.accumulate,
+                    True,
+                    2 if seed.is_complex() else 1,
+                    block,
+                    num_warps=warps,
+                )
+        return shadow if nx else None, None, ds, None
+
+
+def put_vtc(self, index, source, accumulate=False):
+    """VTC put for dense real and complex allocations and valid indices.
+
+    Overwrites need unique indices. Repeated indices are valid for accumulation.
+    """
+    _check_same_device(self, index, source)
+    _validate_put_args(self, index, source)
+    if (
+        not (self.is_floating_point() or self.is_complex())
+        or not _is_dense(self)
+        or self.is_conj()
+        or self.is_neg()
+    ):
+        raise NotImplementedError("Expected a dense floating or complex allocation")
+    if self.requires_grad:
+        raise NotImplementedError("Expected source activity only")
+    out = _flat_copy(torch.empty_like(self), self)
+    ind = index.contiguous().reshape(-1)
+    if accumulate and self.dtype == torch.bfloat16 and ind.numel():
+        raise NotImplementedError("The staged cast needs a separate reverse")
+    return _PutScatterVTC.apply(out, ind, source, accumulate)
