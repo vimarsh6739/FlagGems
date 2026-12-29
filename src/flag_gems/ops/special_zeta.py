@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.utils import tl_extra_shim
@@ -32,7 +33,16 @@ _MAX_FLAT_GRID = 65535
 
 
 @triton.jit
-def _zeta_compute(x, q):
+def _zeta_power(q, x, POSITIVE: tl.constexpr):
+    if POSITIVE:
+        # The original external pow lacks a reverse rule. On the
+        # positive half-line this is its real-valued definition.
+        return tl.exp(-x * tl.log(q))
+    return _pow(q, -x)
+
+
+@triton.jit
+def _zeta_compute(x, q, POSITIVE: tl.constexpr = False):
     """Cephes Euler--Maclaurin approximation used by ATen special_zeta."""
     # Scalar overloads pass one rank-0 kernel argument.  Materialize the common
     # lane shape without arithmetic so Inf/NaN inputs keep their bit semantics.
@@ -42,7 +52,7 @@ def _zeta_compute(x, q):
     # kernel also converts this constant to float instead of using float eps.
     machep = 1.11022302462515654042e-16
 
-    total = _pow(q, -x)
+    total = _zeta_power(q, x, POSITIVE)
     a = q
     b = total
     direct_done = x < x  # all-false vector, including NaN lanes
@@ -51,7 +61,7 @@ def _zeta_compute(x, q):
     for _ in range(9):
         active = ~direct_done
         next_a = a + 1.0
-        next_b = _pow(next_a, -x)
+        next_b = _zeta_power(next_a, x, POSITIVE)
         next_total = total + next_b
         converged = (-machep * next_total < next_b) & (next_b < machep * next_total)
         a = tl.where(active, next_a, a)
@@ -63,16 +73,29 @@ def _zeta_compute(x, q):
     # exact threshold without paying for dormant pow calls on the common q > 0
     # path; lanes that met the precision threshold above remain inactive.
     active = (~direct_done) & (a <= 9.0)
-    while tl.sum(tl.ravel(active.to(tl.int32)), axis=0) > 0:
+    if POSITIVE:
+        # Nine increments put any unfinished positive q at or above
+        # nine, even when rounding absorbs a tiny fractional part.
+        # One more guarded step suffices for the equality boundary.
         next_a = a + 1.0
-        next_b = _pow(next_a, -x)
+        next_b = _zeta_power(next_a, x, POSITIVE)
         next_total = total + next_b
         converged = (-machep * next_total < next_b) & (next_b < machep * next_total)
         a = tl.where(active, next_a, a)
         b = tl.where(active, next_b, b)
         total = tl.where(active, next_total, total)
         direct_done = direct_done | (active & converged)
-        active = (~direct_done) & (a <= 9.0)
+    else:
+        while tl.sum(tl.ravel(active.to(tl.int32)), axis=0) > 0:
+            next_a = a + 1.0
+            next_b = _zeta_power(next_a, x, POSITIVE)
+            next_total = total + next_b
+            converged = (-machep * next_total < next_b) & (next_b < machep * next_total)
+            a = tl.where(active, next_a, a)
+            b = tl.where(active, next_b, b)
+            total = tl.where(active, next_total, total)
+            direct_done = direct_done | (active & converged)
+            active = (~direct_done) & (a <= 9.0)
 
     direct_result = total
 
@@ -248,10 +271,18 @@ def special_zeta_flat_kernel(
     Q_IS_TENSOR: tl.constexpr,
     FP64: tl.constexpr,
     BLOCK: tl.constexpr,
+    POSITIVE_VISITS: tl.constexpr = 0,
 ):
     block_start = tl.program_id(0) * BLOCK
     grid_stride = tl.num_programs(0) * BLOCK
-    while block_start < n_elements:
+    # The ordinary launch preserves the number of iterations of
+    # each program. Bound the replay grid from the host for AD.
+    visits = (
+        POSITIVE_VISITS
+        if POSITIVE_VISITS
+        else tl.cdiv(n_elements - block_start, grid_stride)
+    )
+    for _ in range(visits):
         offsets = block_start + tl.arange(0, BLOCK)
         mask = offsets < n_elements
         if X_IS_TENSOR:
@@ -266,7 +297,9 @@ def special_zeta_flat_kernel(
             compute_dtype = tl.float64
         else:
             compute_dtype = tl.float32
-        result = _zeta_compute(x_value.to(compute_dtype), q_value.to(compute_dtype))
+        result = _zeta_compute(
+            x_value.to(compute_dtype), q_value.to(compute_dtype), POSITIVE_VISITS > 0
+        )
         tl.store(out + offsets, result, mask=mask)
         block_start += grid_stride
 
@@ -682,3 +715,52 @@ def special_zeta_scalar_tensor_out(x, q, out):
         x_is_tensor=False,
         q_is_tensor=True,
     )
+
+
+def positive_zeta_vjp(grad, x, q):
+    """Derivative with respect to q for finite x > 1 and finite q > 0.
+
+    These domain guarantees permit a bounded Euler--Maclaurin recurrence.
+    Keep the general autograd node and its negative-argument support
+    independent. The order is passive, just as in the original node.
+    """
+    if not (
+        x.dtype == q.dtype == grad.dtype
+        and q.dtype in _SUPPORTED_COMPUTE_DTYPES
+        and x.device == q.device == grad.device
+        and x.shape == q.shape == grad.shape
+    ):
+        raise ValueError("Expected matching real zeta orders, arguments and seed")
+    g = grad.resolve_neg().contiguous()
+    x = x.resolve_neg()
+    q = q.resolve_neg()
+    dq = torch.zeros_like(q)
+    if not g.numel():
+        return dq
+    if x.is_contiguous() and q.is_contiguous():
+        fn = special_zeta_flat_kernel
+        args = ()
+        opts = {}
+
+    else:
+        raise ValueError("Expected contiguous zeta arguments")
+
+    grid = min(triton.cdiv(g.numel(), _FLAT_BLOCK), _MAX_FLAT_GRID)
+    with runtime.torch_device_fn.device(g.device):
+        vtc.autodiff(fn, fast_math=True, strong_zero=True, zeroed_grad_args=("q",))[
+            (grid,)
+        ](
+            vtc.Const(x),
+            vtc.Duplicated(q, dq),
+            vtc.DuplicatedNoNeed.from_seed(g),
+            *args,
+            g.numel(),
+            X_IS_TENSOR=True,
+            Q_IS_TENSOR=True,
+            FP64=g.dtype == torch.float64,
+            BLOCK=_FLAT_BLOCK,
+            POSITIVE_VISITS=triton.cdiv(g.numel(), grid * _FLAT_BLOCK),
+            num_warps=4,
+            **opts,
+        )
+    return dq

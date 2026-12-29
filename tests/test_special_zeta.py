@@ -314,3 +314,33 @@ def test_special_zeta_x_gradient_is_not_implemented():
         output = torch.special.zeta(x, q)
         with pytest.raises(RuntimeError, match="derivative.*zeta|zeta.*derivative"):
             output.sum().backward()
+
+
+@pytest.mark.special_zeta
+@pytest.mark.parametrize("strided", [False])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_vtc_positive_zeta(strided, dtype):
+    from flag_gems.ops.special_zeta import positive_zeta_vjp
+
+    torch.manual_seed(35)
+    x = torch.rand(17, 43, dtype=dtype, device=flag_gems.device) * 3 + 1.25
+    q = torch.rand_like(x) * 2 + 0.5
+    if strided:
+        x, q = x.t(), q.t()
+    g = torch.randn(*x.shape, 2, device=x.device, dtype=dtype)[..., 1]
+    a = q.cpu().double().requires_grad_()
+    target = torch.special.zeta(x.cpu().double(), a)
+    before = [v.clone() for v in (x, q, g)]
+
+    def check(got, want):
+        err = (got.cpu().double() - want.detach()).abs()
+        l2, peak = (3e-6, 1e-5) if dtype == torch.float32 else (1e-11, 1e-10)
+        assert err.norm() <= l2 * want.norm()
+        assert err.max() <= peak * want.abs().max()
+
+    check(flag_gems.special_zeta(x, q), target)
+    for seed in (g, torch.zeros_like(g), g):
+        dx = positive_zeta_vjp(seed, x, q)
+        (want,) = torch.autograd.grad(target, a, seed.cpu().double(), retain_graph=True)
+        check(dx, want)
+    assert all(torch.equal(v, w) for v, w in zip((x, q, g), before))
