@@ -278,7 +278,7 @@ def test_segment_reduce_indices_unsupported():
 
 
 @pytest.mark.parametrize("reduce", ["sum", "mean", "prod"])
-@pytest.mark.parametrize("inner", [0])
+@pytest.mark.parametrize("inner", [0, 1])
 def test_vtc_segments(reduce, inner):
     torch.manual_seed(954)
     if inner == 0:

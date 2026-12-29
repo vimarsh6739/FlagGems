@@ -538,6 +538,39 @@ def _segment_reduce_uniform_lengths(data, reduce, lengths, axis):
     return torch.prod(reshaped, dim=reduce_dim)
 
 
+def _uniform_vjp(data, grad, reduce, lengths, axis, n, inner):
+    rows = _prod(lengths.shape)
+    count = lengths.shape[-1]
+    dx = torch.zeros_like(data)
+    if inner == 1:
+        fn = _segment_reduce_uniform_inner1_forward_kernel
+        m = 4 if data.device.type == "npu" else 32
+        block = min(_get_block_size(data.device), triton.next_power_of_2(n))
+        grid = (triton.cdiv(rows, m),)
+        sizes = ()
+        meta = {"BLOCK_M": m, "BLOCK_N": block}
+    with torch_device_fn.device(data.device):
+        reverse = vtc.autodiff(
+            fn.jit_function, fast_math=True, zeroed_grad_args=("data",)
+        )
+        reverse[grid](
+            vtc.Duplicated(data, dx),
+            vtc.DuplicatedNoNeed.from_seed(grad),
+            rows,
+            count,
+            n,
+            *sizes,
+            data.shape[axis],
+            reduce == "sum",
+            reduce == "mean",
+            False,
+            False,
+            reduce == "prod",
+            **meta,
+        )
+    return dx
+
+
 def _segment_reduce_uniform_sum_mean_backward(data, grad, reduce, lengths, axis):
     segment_count = lengths.shape[-1]
     segment_length = _get_uniform_segment_length(data, lengths, axis)
@@ -1032,6 +1065,19 @@ def _segment_reduce_backward(
         if _is_unit_lengths(data, lengths, axis):
             return grad.contiguous()
 
+        if reduce in ("sum", "mean", "prod"):
+            n = _get_uniform_segment_length(data, lengths, axis)
+            inner = _prod(data.shape[axis + 1 :])
+            if n is not None and n <= _UNIFORM_KERNEL_MAX_SEGMENT_LENGTH and inner == 1:
+                return _uniform_vjp(
+                    data.contiguous(),
+                    grad.contiguous(),
+                    reduce,
+                    lengths,
+                    axis,
+                    n,
+                    inner,
+                )
     if lengths is not None and offsets is None and reduce in ("sum", "mean"):
         _check_reduce_and_dtype(data, reduce)
         axis = _wrap_axis(axis, data.dim())
