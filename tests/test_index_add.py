@@ -821,3 +821,58 @@ def test_index_add_backward(shape, dim, dtype):
     # The public backward primitive computes the source gradient directly.
     res_direct = flag_gems.index_add_backward(out_grad, dim, index, alpha)
     utils.gems_assert_close(res_direct, ref_dsrc, dtype)
+
+
+@pytest.mark.parametrize(
+    "mode,dtype", [("dense", torch.float32), ("dense", torch.float16)]
+)
+@pytest.mark.parametrize("needs", [(False, True), (True, False), (True, True)])
+def test_vtc_index_add(mode, dtype, needs):
+    import importlib
+
+    mod = importlib.import_module("flag_gems.ops.index_add")
+    torch.manual_seed(558)
+    if mode == "unique":
+        shape = (4, 37, 513)
+        index = torch.randperm(37)[:33]
+    else:
+        shape = (5, 11, 17)
+        index = torch.tensor([3, 1, 6, 2, 3, 8])
+    x = torch.randn(shape, device=flag_gems.device, dtype=dtype)
+    src = torch.randn(shape[0], index.numel(), shape[2], device=x.device, dtype=dtype)
+    idx = index.to(x.device)
+    before = [v.clone() for v in (x, src, idx)]
+    a, b = [v.cpu().double().requires_grad_() for v in (x, src)]
+    alpha = -0.75
+    ref = torch.index_add(a, 1, index, b, alpha=alpha)
+    active = [i for i, on in enumerate(needs) if on]
+    y = mod.index_add_(x.clone(), 1, idx, src, alpha=alpha)
+    torch.testing.assert_close(
+        y.cpu(),
+        ref.to(dtype),
+        atol=(
+            0.032
+            if dtype == torch.bfloat16
+            else 0.004 if dtype == torch.float16 else 1e-6
+        ),
+        rtol=(
+            0.01
+            if dtype == torch.bfloat16
+            else 0.002 if dtype == torch.float16 else 1e-6
+        ),
+    )
+    seed = torch.randn(shape, device=x.device, dtype=dtype)
+    old = seed.clone()
+    want = torch.autograd.grad(ref, [(a, b)[i] for i in active], seed.cpu().double())
+    for g in (seed, torch.zeros_like(seed), seed):
+        result = mod.index_add_inplace_vjp(g, 1, idx, src, alpha, needs)
+        got = [result[i] for i in active]
+        for value, w in zip(got, want):
+            torch.testing.assert_close(
+                value.cpu(),
+                w.to(dtype) if g is seed else torch.zeros_like(w, dtype=dtype),
+                rtol=0,
+                atol=0,
+            )
+    assert torch.equal(seed, old)
+    assert all(torch.equal(x, b) for x, b in zip((x, src, idx), before))

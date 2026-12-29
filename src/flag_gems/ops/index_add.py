@@ -23,6 +23,7 @@ from typing import Any, Callable, List, Mapping, Tuple
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.ops.index_select import index_select
@@ -698,3 +699,74 @@ def index_add_(inp, dim, index, src, alpha=1):
     elif out is not inp:
         inp.copy_(out.to(inp.dtype) if needs_cast else out)
     return inp
+
+
+def _index_add_source(src, active):
+    point = src.new_zeros(src.shape)
+    ds = torch.zeros_like(point) if active else None
+    return (vtc.Duplicated(point, ds) if active else vtc.Const(point)), ds
+
+
+def index_add_inplace_vjp(grad, dim, index, src, alpha=1, needs=(True, True)):
+    """Reverse NVIDIA index_add_ on contiguous inputs, without mutating grad.
+
+    Like index_add_backward, this assumes the indices passed forward validation.
+    """
+    nx, ns = needs
+    dim = _validate_index_add_args(grad, dim, index, src)
+    if (
+        not grad.is_cuda
+        or runtime.device.vendor_name != "nvidia"
+        or not src.is_contiguous()
+        or not index.is_contiguous()
+        or not grad.ndim
+        or not grad.is_floating_point()
+    ):
+        raise NotImplementedError("Expected contiguous NVIDIA scatter operands")
+    alpha = _normalize_index_add_alpha(grad, alpha)
+    index = index.reshape(-1)
+    count = grad.numel()
+    n = src.numel()
+    d, k = grad.shape[dim], index.numel()
+    inner = math.prod(grad.shape[dim + 1 :])
+    source, ds = _index_add_source(src, ns)
+    shadow = grad.resolve_neg().clone(memory_format=torch.contiguous_format)
+    if not n or not any(needs):
+        return shadow if nx else None, ds
+    active = ("Src",) if ns else ()
+    with torch_device_fn.device(grad.device):
+        if n >= 65536 and k <= d <= 65536:
+            raise NotImplementedError(
+                "The unique-index dispatch requires a separate primal"
+            )
+
+        if shadow.dtype not in (torch.float16, torch.float32):
+            raise NotImplementedError("Expected float or half atomic addition")
+        block = 256 if n < 65536 else 512
+        check = (
+            triton.next_power_of_2(k)
+            if _can_check_in_scatter(shadow, index, src)
+            else 0
+        )
+        valid = grad.new_empty((), dtype=torch.bool)
+        reverse = vtc.autodiff(
+            _index_add_dense, fast_math=True, zeroed_grad_args=active
+        )
+        dest = vtc.Duplicated(torch.zeros_like(shadow), shadow)
+        reverse[(triton.cdiv(n, block),)](
+            vtc.Const(index),
+            source,
+            dest,
+            vtc.Const(valid),
+            n,
+            inner,
+            k,
+            d,
+            alpha,
+            max(n, count) >= 2**31,
+            block,
+            check,
+            num_warps=4,
+        )
+
+    return shadow if nx else None, ds
