@@ -183,6 +183,7 @@ def _topk_stage1_kernel_impl(
     N,
     CHUNK_SIZE: tl.constexpr,
     DESCENDING: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     cur_batch = tle.program_id(0)
     cur_chunk_idx = tle.program_id(1)
@@ -195,28 +196,43 @@ def _topk_stage1_kernel_impl(
     x_ptr += cur_batch * N + chunk_offset
 
     cols = tl.arange(0, CHUNK_SIZE)
-    mask = (chunk_offset + cols) < N
+    if REUSE_INDEX:
+        live = cols < k
+        loc = tl.load(index_ptr + cols, live, other=-1)
+        value = tl.load(
+            x_ptr + (loc - chunk_offset),
+            live & (loc >= chunk_offset) & (loc < N),
+            other=0.0,
+        )
+        tl.store(y_ptr + cols, value, live)
+    else:
+        mask = (chunk_offset + cols) < N
 
-    mask_val = float("-inf") if DESCENDING else float("inf")
-    x_val = tl.load(x_ptr + cols, mask=mask, other=mask_val).to(tl.float32)
-    available = mask
+        mask_val = float("-inf") if DESCENDING else float("inf")
+        x_val = tl.load(x_ptr + cols, mask=mask, other=mask_val).to(tl.float32)
+        available = mask
 
-    for k_idx in range(k):
-        if DESCENDING:
-            chunk_select_val = tl.max(x_val)
-        else:
-            chunk_select_val = tl.min(x_val)
-        is_candidate = available & (x_val == chunk_select_val)
-        candidate_indices = tl.where(is_candidate, cols, CHUNK_SIZE)
-        chunk_select_idx = tl.argmin(candidate_indices, axis=0)
+        for k_idx in range(k):
+            if DESCENDING:
+                chunk_select_val = tl.max(x_val)
+            else:
+                chunk_select_val = tl.min(x_val)
+            is_candidate = available & (x_val == chunk_select_val)
+            candidate_indices = tl.where(is_candidate, cols, CHUNK_SIZE)
+            chunk_select_idx = tl.argmin(candidate_indices, axis=0)
 
-        tl.store(y_ptr + k_idx, chunk_select_val)
-        tl.store(index_ptr + k_idx, chunk_select_idx + chunk_offset)
-        if DESCENDING:
-            x_val = tl.where(cols == chunk_select_idx, float("-inf"), x_val)
-        else:
-            x_val = tl.where(cols == chunk_select_idx, float("inf"), x_val)
-        available = available & (cols != chunk_select_idx)
+            # A short final chunk may run out of candidates.
+            found = tl.sum(is_candidate.to(tl.int32), 0) > 0
+            chosen = tl.load(x_ptr + chunk_select_idx, found, other=0.0)
+            tl.store(
+                y_ptr + k_idx, tl.where(found, chosen.to(tl.float32), chunk_select_val)
+            )
+            tl.store(index_ptr + k_idx, chunk_select_idx + chunk_offset)
+            if DESCENDING:
+                x_val = tl.where(cols == chunk_select_idx, float("-inf"), x_val)
+            else:
+                x_val = tl.where(cols == chunk_select_idx, float("inf"), x_val)
+            available = available & (cols != chunk_select_idx)
 
 
 """
@@ -237,6 +253,7 @@ def topk_stage1_kernel(
     N: tl.constexpr,
     CHUNK_SIZE: tl.constexpr,
     DESCENDING: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     _topk_stage1_kernel_impl(
         y_ptr,
@@ -246,6 +263,7 @@ def topk_stage1_kernel(
         N,
         CHUNK_SIZE,
         DESCENDING,
+        REUSE_INDEX,
     )
 
 

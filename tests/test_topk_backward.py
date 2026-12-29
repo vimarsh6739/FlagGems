@@ -116,3 +116,33 @@ def test_vtc_topk_single_stage_kernel_runtime():
         )
         assert torch.equal(dx.cpu(), want.float())
         assert torch.equal(idx.cpu(), order)
+
+
+@pytest.mark.topk_backward
+def test_vtc_topk_stage1_kernel():
+    from importlib import import_module
+
+    from flag_gems.ops.topk_backward import _reverse_selection
+
+    mod = import_module("flag_gems.ops.topk")
+    entry = mod.topk_stage1_kernel
+    n, k = 256, 7
+    x = torch.randn((5, n), device=flag_gems.device).argsort(dim=-1).float()
+    y = x.new_empty((5, 4 * k))
+    idx = y.new_empty(y.shape, dtype=torch.int64)
+    entry[(5, 4)](y, idx, x, k, n, 64, True)
+    ref = x.cpu().double().requires_grad_()
+    expected, order = ref.view(5, 4, 64).topk(k)
+    expected = expected.reshape(5, -1)
+    order = (order + torch.arange(4).view(1, 4, 1) * 64).reshape(5, -1)
+    opts = dict(chunks=4, width=64)
+    assert torch.equal(y.cpu(), expected.float())
+    assert torch.equal(idx.cpu(), order)
+    g = torch.randn_like(y)
+    for dy in (g, torch.zeros_like(g), -g):
+        dx = _reverse_selection(dy, idx, x.shape, 1, True, entry=entry, **opts)
+        (want,) = torch.autograd.grad(
+            expected, ref, dy.cpu().double(), retain_graph=True
+        )
+        assert torch.equal(dx.cpu(), want.float())
+        assert torch.equal(idx.cpu(), order)

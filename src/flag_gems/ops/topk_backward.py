@@ -89,6 +89,9 @@ def _reverse_selection(
         out = vtc.DuplicatedNoNeed.from_seed(g)
         selected = vtc.Const(idx)
         reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("x_ptr",))
-        tile = triton.next_power_of_2(k)
-        reverse[(batch,)](out, selected, point, k, n, tile, largest, True)
+        if "stage1_kernel" in fn.__name__:
+            reverse[(batch, chunks)](out, selected, point, k, n, width, largest, True)
+        else:
+            tile = triton.next_power_of_2(k)
+            reverse[(batch,)](out, selected, point, k, n, tile, largest, True)
         return pack_operand(dx.movedim(-1, dim))
