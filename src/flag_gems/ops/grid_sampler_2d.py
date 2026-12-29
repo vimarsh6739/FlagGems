@@ -77,13 +77,16 @@ def _reflect_coord(coord, n, align_corners: tl.constexpr):
         span = n * 1.0
     # Degenerate span (n == 1 with align_corners): every coord maps to 0.
     in_abs = tl.abs(coord - min)
-    extra = in_abs % span
-    flips = tl.floor(in_abs / span)
+    # Use the same positive period for the quotient and remainder,
+    # including unit axes. Keep the value at a clipped endpoint constant.
+    period = tl.maximum(span, 1.0)
+    flips = tl.floor(in_abs / period)
+    extra = in_abs - flips * period
     ref = tl.where(flips % 2 == 0, extra, span - extra) + min
     ref = tl.where(span == 0, 0.0, ref)
     # Clip to [0, n-1] to bring values landing just outside the range
     # back in bounds.
-    return tl.minimum(tl.maximum(ref, 0.0), n - 1)
+    return tl.where(ref <= 0.0, 0.0, tl.where(ref >= n - 1, n - 1.0, ref))
 
 
 @libentry()
@@ -129,6 +132,11 @@ def grid_sampler_2d_kernel(
         y = gy * (IH / 2) + (IH - 1) / 2
 
     if interpolation_mode == 0:  # Bilinear
+        if padding_mode == 1:
+            # Clipping the coordinate before choosing the two border
+            # taps also fixes the convention at an exact endpoint.
+            x = tl.where(x <= 0.0, 0.0, tl.where(x >= IW - 1, IW - 1.0, x))
+            y = tl.where(y <= 0.0, 0.0, tl.where(y >= IH - 1, IH - 1.0, y))
         if padding_mode == 2:  # Reflection: reflect fractional coords first
             x_ref = _reflect_coord(x, IW, align_corners)
             y_ref = _reflect_coord(y, IH, align_corners)
