@@ -90,21 +90,28 @@ def _true_div_scalar(x_ptr, val, n, BLOCK: tl.constexpr, EVEN: tl.constexpr):
 
 
 @triton.jit(do_not_specialize=["n"])
-def _true_div_stensor(x_ptr, y_ptr, n, BLOCK: tl.constexpr, EVEN: tl.constexpr):
+def _true_div_stensor(
+    x_ptr, y_ptr, n, BLOCK: tl.constexpr, EVEN: tl.constexpr, STEPS: tl.constexpr = 0
+):
     val = tl.load(y_ptr).to(tl.float32)
     pid = tl.program_id(0)
     step = tl.num_programs(0) * BLOCK
     base = pid * BLOCK
-    if EVEN:
-        for start in range(base, n, step):
+    # The forward keeps the exact per-program trip count. For AD
+    # use a host-known upper bound and mask the final partial wave.
+    trips = STEPS if STEPS else 1 + (n - 1 - base) // step
+    if EVEN and not STEPS:
+        for k in range(trips):
+            start = base + k * step
             offs = start + tl.arange(0, BLOCK)
             x = tl.load(x_ptr + offs)
             z = x.to(tl.float32) / val
             tl.store(x_ptr + offs, z.to(x_ptr.dtype.element_ty))
     else:
-        for start in range(base, n, step):
+        for k in range(trips):
+            start = base + k * step
             offs = start + tl.arange(0, BLOCK)
-            mask = offs < n
+            mask = (offs >= 0) & (offs < n)
             x = tl.load(x_ptr + offs, mask=mask, other=0.0)
             z = x.to(tl.float32) / val
             tl.store(x_ptr + offs, z.to(x_ptr.dtype.element_ty), mask=mask)
@@ -303,7 +310,7 @@ def _launch_stensor(x, y, n):
     dt = (x.dtype, y.dtype)
     _plan(
         (_true_div_stensor, blk, even, g, dt),
-        lambda: _launcher(_true_div_stensor, g, _NUM_WARPS, (blk, even), dt),
+        lambda: _launcher(_true_div_stensor, g, _NUM_WARPS, (blk, even, 0), dt),
     )(x, y, n)
 
 
@@ -540,3 +547,10 @@ def scalar_vjp(grad, x, value):
     return _overwrite(
         _true_div_scalar, grad, x, float(value), (True, False), scalar=True
     )[0]
+
+
+def scalar_tensor_vjp(grad, x, y, needs=(True, True)):
+    """The single device value is a differentiable tensor."""
+    if y.numel() != 1:
+        raise ValueError("Expected one tensor divisor")
+    return _overwrite(_true_div_stensor, grad, x, y, needs)
