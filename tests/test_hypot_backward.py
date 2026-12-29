@@ -159,3 +159,32 @@ def test_hypot_backward_single_input_grad():
     actual = torch.autograd.grad(flag_gems.hypot(a, b), a, grad)[0]
     expected = grad * a / torch.hypot(a, b)
     utils.gems_assert_close(actual, utils.to_reference(expected), actual.dtype)
+
+
+@pytest.mark.parametrize("needs", [(True, True), (False, True), (True, False)])
+def test_vtc_hypot(needs):
+    torch.manual_seed(442)
+    vals = [torch.randn(33, 37, device=flag_gems.device) for _ in range(2)]
+    vals[0][0, :3] = torch.tensor([0.0, 3.0, -4.0], device=flag_gems.device)
+    vals[1][0, :3] = torch.tensor([-7.0, 3.0, 4.0], device=flag_gems.device)
+    args = [x.requires_grad_(active) for x, active in zip(vals, needs)]
+    points = [x.detach().cpu().double().requires_grad_(x.requires_grad) for x in args]
+    y = flag_gems.hypot(*args)
+    z = torch.hypot(*points)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=2e-6, atol=1e-6)
+    seed = torch.randn(*y.shape, 2, device=y.device)[..., 1]
+    old = [v.clone() for v in (*args, seed, y)]
+    for g in (seed, torch.zeros_like(seed), seed):
+        ref = torch.autograd.grad(
+            z,
+            [x for x in points if x.requires_grad],
+            g.cpu().double(),
+            retain_graph=True,
+        )
+        got = torch.autograd.grad(
+            y, [x for x in args if x.requires_grad], g, retain_graph=True
+        )
+        for a, b in zip(got, ref):
+            torch.testing.assert_close(a.cpu(), b.float(), rtol=3e-6, atol=1e-6)
+    for v, v0 in zip((*args, seed, y), old):
+        assert torch.equal(v, v0)

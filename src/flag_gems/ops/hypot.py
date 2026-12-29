@@ -18,6 +18,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops.sum_to_size import sum_to_size
 from flag_gems.runtime import torch_device_fn
@@ -42,14 +43,17 @@ def _hypot_kernel(
     x_ptr,
     y_ptr,
     out_ptr,
-    n_elements,
+    n_elements: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     OUT_DTYPE: tl.constexpr,
     COMPUTE_DTYPE: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
     step = tl.num_programs(axis=0) * BLOCK_SIZE
-    for block_start in tl.range(pid * BLOCK_SIZE, n_elements, step):
+    # At most 65535 blocks run concurrently. The tail mask covers the
+    # last partially occupied pass through this grid.
+    for turn in range(tl.cdiv(n_elements, 65535 * BLOCK_SIZE)):
+        block_start = pid * BLOCK_SIZE + turn * step
         offsets = block_start + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_elements
 
@@ -61,13 +65,27 @@ def _hypot_kernel(
 
         ax = tl.abs(xf)
         ay = tl.abs(yf)
-        t = tl.maximum(ax, ay)
-        m = tl.minimum(ax, ay)
-        t_nz = tl.where(t > 0, t, 1).to(COMPUTE_DTYPE)
-        r = m / t_nz
-        res = tl.where(t > 0, t * tl.sqrt(1 + r * r), m)
-        # Native hypot returns inf even when the other operand is nan or inf.
-        res = tl.where((ax == float("inf")) | (ay == float("inf")), float("inf"), res)
+        # Keep both operands when the magnitudes tie. Select the same
+        # larger component for the scale and the complementary smaller one.
+        left = ax >= ay
+        t = tl.where(left, ax, ay)
+        m = tl.where(left, ay, ax)
+        inf = (ax == float("inf")) | (ay == float("inf"))
+        origin = (ax == 0.0) & (ay == 0.0)
+        exceptional = inf | origin
+        hi = tl.where(exceptional, 1.0, t)
+        lo = tl.where(exceptional, 0.0, m)
+        r = lo / hi
+        scaled = hi * tl.sqrt(1 + r * r)
+
+        # Use the unscaled norm at its singularities. An infinite input
+        # dominates even a NaN in the other operand.
+        ex = tl.where(exceptional, xf, 1.0)
+        ey = tl.where(exceptional, yf, 1.0)
+        xx = ex * ex
+        yy = ey * ey
+        square = tl.where(inf, tl.maximum(xx, yy), xx + yy)
+        res = tl.where(exceptional, 1.0 / tl.rsqrt(square), scaled)
 
         out_val = res.to(OUT_DTYPE)
         tl.store(out_ptr + offsets, out_val, mask=mask)
@@ -112,44 +130,39 @@ def _launch_hypot_kernel(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor):
         )
 
 
-@triton.jit
-def _hypot_backward_kernel(
-    grad_ptr,
-    input_ptr,
-    result_ptr,
-    out_ptr,
-    n_elements,
-    BLOCK_SIZE: tl.constexpr,
-):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-    grad = tl.load(grad_ptr + offsets, mask, other=0)
-    value = tl.load(input_ptr + offsets, mask, other=0)
-    result = tl.load(result_ptr + offsets, mask, other=1)
-    # ATen evaluates (grad * input) / result using the promoted result dtype.
-    # Round the intermediate product accordingly (including half/bfloat16),
-    # while leaving 0/0 and inf/inf to produce NaN naturally.
-    product = (grad.to(tl.float64) * value.to(tl.float64)).to(result.dtype)
-    derivative = product.to(tl.float64) / result.to(tl.float64)
-    tl.store(out_ptr + offsets, derivative, mask)
-
-
-def _hypot_backward(grad, value, result):
-    out = torch.empty(result.shape, dtype=value.dtype, device=value.device)
-    if out.numel():
-        block_size = 1024
-        with torch_device_fn.device(value.device):
-            _hypot_backward_kernel[(triton.cdiv(out.numel(), block_size),)](
-                grad.contiguous(),
-                value.expand(result.shape).contiguous(),
-                result.contiguous(),
-                out,
-                out.numel(),
-                block_size,
+def _hypot_vjp(a, b, grad, result, needs):
+    points = [value.expand(result.shape).contiguous() for value in (a, b)]
+    shadows = [
+        torch.zeros_like(x) if active else None for x, active in zip(points, needs)
+    ]
+    n = result.numel()
+    if n:
+        args = [
+            vtc.Duplicated(x, dx) if dx is not None else vtc.Const(x)
+            for x, dx in zip(points, shadows)
+        ]
+        names = tuple(key for key, active in zip(("x_ptr", "y_ptr"), needs) if active)
+        rev = vtc.autodiff(
+            _hypot_kernel,
+            fast_math=True,
+            zeroed_grad_args=names,
+            saved_output_args=("out_ptr",),
+        )
+        with torch_device_fn.device(result.device):
+            rev[(min(triton.cdiv(n, 1024), 65535),)](
+                *args,
+                vtc.Duplicated(result, grad.contiguous().clone()),
+                n,
+                BLOCK_SIZE=1024,
+                OUT_DTYPE=_torch_dtype_to_triton(result.dtype),
+                COMPUTE_DTYPE=(
+                    tl.float64 if result.dtype == torch.float64 else tl.float32
+                ),
             )
-    if out.shape != value.shape:
-        out = sum_to_size(out, value.shape)
-    return out
+    return tuple(
+        sum_to_size(g, v.shape) if g is not None and g.shape != v.shape else g
+        for v, g in zip((a, b), shadows)
+    )
 
 
 class _HypotAutograd(torch.autograd.Function):
@@ -162,9 +175,7 @@ class _HypotAutograd(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         a, b, result = ctx.saved_tensors
-        grad_a = _hypot_backward(grad, a, result) if ctx.needs_input_grad[0] else None
-        grad_b = _hypot_backward(grad, b, result) if ctx.needs_input_grad[1] else None
-        return grad_a, grad_b
+        return _hypot_vjp(a, b, grad, result, ctx.needs_input_grad)
 
 
 def _hypot_forward(a: torch.Tensor, b: torch.Tensor):
