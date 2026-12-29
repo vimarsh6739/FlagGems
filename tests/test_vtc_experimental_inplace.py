@@ -125,3 +125,9 @@ def test_vtc_rsqrt_inplace(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_relu_inplace(dtype):
     _check("relu", dtype)
+
+
+@pytest.mark.leaky_relu
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_leaky_relu_inplace(dtype):
+    _check("leaky_relu", dtype, negative_slope=0.125)

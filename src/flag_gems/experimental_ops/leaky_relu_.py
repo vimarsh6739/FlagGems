@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import overwrite_vjp
+
 
 @triton.jit
 def leaky_relu_(
@@ -30,7 +32,8 @@ def leaky_relu_(
     mask = offsets < n_elements
 
     x = tl.load(x_ptr + offsets, mask=mask)
-    y = tl.where(x >= 0, x, x * negative_slope)
+    # ATen selects the scaled branch at the kink.
+    y = tl.where(x > 0, x, x * negative_slope)
     tl.store(x_ptr + offsets, y, mask=mask)
 
 
@@ -81,3 +84,8 @@ def leaky_relu_(*args, **kwargs):
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     _leaky_relu_kernel[grid](x, n_elements, negative_slope, BLOCK_SIZE=1024)
     return x
+
+
+def inplace_vjp(grad, x, negative_slope=0.01):
+    """Differentiate the overwritten vector from its original point."""
+    return overwrite_vjp(_leaky_relu_kernel, grad, x, float(negative_slope))
