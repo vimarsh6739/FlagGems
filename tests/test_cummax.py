@@ -140,7 +140,7 @@ def test_vtc_cummax(shape, dim):
 
 
 @pytest.mark.cummax
-@pytest.mark.parametrize("abc", [False])
+@pytest.mark.parametrize("abc", [False, True])
 def test_vtc_cummax_partial(abc):
     from importlib import import_module
 
