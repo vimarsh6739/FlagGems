@@ -119,51 +119,6 @@ def _nested_from_padded_kernel(
     tl.store(values + tl.load(out_starts + b) + pos, val, mask=mask)
 
 
-@libentry()
-@triton.jit
-def _nested_from_padded_bwd_scatter_kernel(
-    gvalues,
-    sizes,  # [B, NDIM] int64 component extents; entry 0 is the ragged length
-    pstrides,  # [NDIM] int64 stride of padded dimension j + 1
-    out_starts,  # [B] int64 element offset of each component in `gvalues`
-    grad_input,  # zero-initialized dense gradient, same layout as `padded`
-    stride_b,  # int64 stride of padded dimension 0
-    NDIM: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    """Scatter one component's prefix box of ``gvalues`` into ``grad_input``.
-
-    The general case, where a component's prefix box is not a contiguous run of
-    the padded tensor, so the destination position has to be rebuilt from the
-    per-dimension coordinates exactly like the forward copy does. Padding keeps
-    the zero written by the caller.
-    """
-    b = tle.program_id(0)
-    chunk = tle.program_id(1)
-
-    sizes_b = sizes + b * NDIM
-    total = tl.load(sizes_b)
-    for d in tl.static_range(1, NDIM):
-        total *= tl.load(sizes_b + d)
-
-    pos = chunk * BLOCK + tl.arange(0, BLOCK)
-    mask = pos < total
-
-    dst = b.to(tl.int64) * stride_b
-    rem = pos.to(tl.int64)
-    for d in tl.static_range(NDIM - 1, 0, -1):
-        extent = tl.load(sizes_b + d)
-        # Guard the empty component (extent 0 makes `mask` all-false anyway) so
-        # the index arithmetic never divides by zero.
-        extent = tl.where(extent == 0, 1, extent)
-        dst += (rem % extent) * tl.load(pstrides + d)
-        rem = rem // extent
-    dst += rem * tl.load(pstrides)
-
-    val = tl.load(gvalues + tl.load(out_starts + b) + pos, mask=mask)
-    tl.store(grad_input + dst, val, mask=mask)
-
-
 def _nested_from_padded_dense_grad(
     grad_values: torch.Tensor,
     plan,
@@ -203,23 +158,26 @@ def _nested_from_padded_dense_grad(
             )
         return dx
 
-    grad_input = torch.zeros(
-        dense_shape, dtype=grad_values.dtype, device=grad_values.device
-    )
-    if plan.max_total > 0:
-        scatter_blocks = (plan.max_total + plan.block - 1) // plan.block
-        with torch_device_fn.device(grad_values.device):
-            _nested_from_padded_bwd_scatter_kernel[(B, scatter_blocks)](
-                grad_values,
-                plan.sizes,
-                plan.pstrides,
-                plan.starts,
-                grad_input,
+    dx = grad_values.new_zeros(dense_shape)
+    if plan.max_total:
+        grid = (B, triton.cdiv(plan.max_total, plan.block))
+        reverse = vtc.autodiff(
+            _nested_from_padded_kernel.jit_function,
+            fast_math=True,
+            zeroed_grad_args=("padded",),
+        )
+        with torch_device_fn.device(dx.device):
+            reverse[grid](
+                vtc.Duplicated(torch.zeros_like(dx), dx),
+                vtc.Const(plan.sizes),
+                vtc.Const(plan.pstrides),
+                vtc.Const(plan.starts),
+                vtc.DuplicatedNoNeed.from_seed(grad_values.resolve_neg()),
                 plane,
                 plan.ndim,
-                BLOCK=plan.block,
+                plan.block,
             )
-    return grad_input
+    return dx
 
 
 class _NestedFromPaddedBackwardPlan(NamedTuple):

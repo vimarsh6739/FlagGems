@@ -441,7 +441,7 @@ def test_nested_from_padded_backward_grad_fn(dtype):
     assert plain.values().grad_fn is None
 
 
-@pytest.mark.parametrize("trim", [False])
+@pytest.mark.parametrize("trim", [False, True])
 def test_vtc_nested_prefix(trim):
     rows = [(0, 37), (11, 37), (41, 37), (29, 37)]
     if trim:
