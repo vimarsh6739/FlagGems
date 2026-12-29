@@ -364,13 +364,7 @@ def test_var_mean_host_rejects_unsupported_dtype(dtype, error, message):
         assert str(caught.value) == str(native.value)
 
 
-@pytest.mark.parametrize(
-    "dim",
-    [
-        1,
-        (0, 2),
-    ],
-)
+@pytest.mark.parametrize("dim", [1, (0, 2), None])
 def test_vtc_var_mean(dim):
     from flag_gems.ops.var_mean import var_mean, var_mean_primal_vjp
 
@@ -394,3 +388,28 @@ def test_vtc_var_mean(dim):
         torch.testing.assert_close(got.cpu(), want.float(), rtol=1e-5, atol=2e-6)
         assert torch.equal(x, before)
         assert all(torch.equal(g, b) for g, b in zip(gs, old))
+
+
+@pytest.mark.parametrize(
+    "dtype,limit",
+    [(torch.float32, 1e-5), (torch.float16, 5e-3), (torch.bfloat16, 1.6e-2)],
+)
+def test_vtc_var_mean_no_anchor_cancellation(dtype, limit):
+    from flag_gems.ops.var_mean import var_mean_primal_vjp
+
+    torch.manual_seed(42)
+    x = torch.randn(32, 1024).to(dtype)
+    x[0] = 0.75
+    a = x.double().requires_grad_()
+    v, m = torch.var_mean(a, correction=0.5)
+    rng = torch.Generator().manual_seed(43)
+    gv, gm = (torch.randn((), generator=rng).to(dtype) for _ in range(2))
+    (want,) = torch.autograd.grad((v, m), a, (gv.double(), gm.double()))
+    got = var_mean_primal_vjp(
+        gv.to(flag_gems.device),
+        gm.to(flag_gems.device),
+        x.to(flag_gems.device),
+        None,
+        0.5,
+    ).cpu()
+    assert (got.double() - want).abs().max() <= limit * want.abs().max()

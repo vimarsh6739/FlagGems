@@ -93,15 +93,22 @@ def var_mean_kernel_1(
     Count,
     N,
     BLOCK_N: tl.constexpr,
+    WIDE: tl.constexpr = False,
 ):
     # Map the program id to the row of X it should compute.
     cdtype: tl.constexpr = (
-        tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+        tl.float64 if WIDE or X.dtype.element_ty == tl.float64 else tl.float32
     )
     pid = ext.program_id(0)
     offset = pid * BLOCK_N + tl.arange(0, BLOCK_N)
 
-    shift = variance_shift(tl.load(X).to(cdtype))
+    # In wide arithmetic a zero reference is safe even at the FP32
+    # extrema. Avoid the common X[0] load whose VJP would accumulate
+    # and then cancel many low-precision contributions at one address.
+    if WIDE:
+        shift = tl.full((), 0.0, tl.float64)
+    else:
+        shift = variance_shift(tl.load(X).to(cdtype))
     mask = offset < N
     x = tl.load(X + offset, mask, other=0.0).to(cdtype)
     centered = tl.where(mask, x - shift, 0.0)
@@ -131,6 +138,7 @@ def var_mean_kernel_2(
     correction,
     BLOCK_NUM,
     BLOCK_N: tl.constexpr,
+    SCALAR_MERGE: tl.constexpr = False,
 ):
     cdtype: tl.constexpr = (
         tl.float64 if Average.dtype.element_ty == tl.float64 else tl.float32
@@ -144,14 +152,25 @@ def var_mean_kernel_2(
     average = tl.load(Average, mask, other=0.0).to(cdtype)
     count = tl.load(Count, mask, other=0)
 
-    offset_mean, _, nvar = tl.reduce(
-        (average, count, acc), axis=0, combine_fn=welford_combine
-    )
-    direct_average = tl.load(Direct_average + offset, mask, other=0.0).to(cdtype)
-    direct_mean = tl.sum(direct_average * (count.to(cdtype) / N))
-    mean = variance_mean_from_shift(
-        variance_shift(tl.load(X).to(cdtype)), offset_mean, direct_mean
-    )
+    if SCALAR_MERGE:
+        # The same pooled second moment, expressed as scalar reductions.
+        # Empty lanes contribute neither a deviation nor a weight.
+        weight = count.to(cdtype)
+        offset_mean = tl.sum(average * weight) / N
+        delta = tl.where(mask, average - offset_mean, 0.0)
+        nvar = tl.sum(acc + weight * delta * delta)
+    else:
+        offset_mean, _, nvar = tl.reduce(
+            (average, count, acc), axis=0, combine_fn=welford_combine
+        )
+    if SCALAR_MERGE:
+        mean = offset_mean
+    else:
+        direct_average = tl.load(Direct_average + offset, mask, other=0.0).to(cdtype)
+        direct_mean = tl.sum(direct_average * (count.to(cdtype) / N))
+        mean = variance_mean_from_shift(
+            variance_shift(tl.load(X).to(cdtype)), offset_mean, direct_mean
+        )
     var = nvar / tl.maximum(N - correction, 0.0)
     tl.store(Mean, mean)
     tl.store(Var, var)
@@ -272,7 +291,7 @@ def var_mean_primal_vjp(
     if not x.numel():
         return torch.zeros_like(x)
     if len(dims) == x.ndim:
-        raise NotImplementedError("Expected at least one unreduced dimension")
+        return _full_vjp(grad_var, grad_mean, x, c)
 
     order = [d for d in range(x.ndim) if d not in dims] + list(dims)
     point = x.permute(order).contiguous()
@@ -293,3 +312,68 @@ def var_mean_primal_vjp(
             n,
         )
     return dx.permute([order.index(d) for d in range(x.ndim)])
+
+
+def _full_vjp(grad_var, grad_mean, x, correction):
+    point = x.contiguous()
+    n = point.numel()
+    groups = triton.cdiv(n, 1024)
+    dx = torch.zeros_like(point)
+    dtype = torch.float64
+    acc = torch.empty((groups,), device=x.device, dtype=dtype)
+    avg = torch.empty_like(acc)
+    direct = torch.empty_like(acc)
+    count = torch.empty((groups,), device=x.device, dtype=torch.int64)
+    slots = (acc, avg)
+    partials = [vtc.Duplicated(a, torch.zeros_like(a)) for a in slots]
+    first = vtc.autodiff(
+        var_mean_kernel_1.jit_function,
+        fast_math=True,
+        zeroed_grad_args=("X",),
+        saved_output_args=("Acc", "Average"),
+    )
+    last = vtc.autodiff(
+        var_mean_kernel_2.jit_function,
+        fast_math=True,
+        zeroed_grad_args=("Acc", "Average"),
+    )
+    with torch_device_fn.device(x.device):
+        var_mean_kernel_1[(groups,)](point, *slots, direct, count, n, 1024, True)
+        fn = var_mean_kernel_2
+        args = (
+            point,
+            *slots,
+            direct,
+            count,
+            grad_var,
+            grad_mean,
+            n,
+            correction,
+            groups,
+        )
+        params = dict(zip(fn.jit_function.arg_names, args))
+        for key, rule in fn.fn.values.items():
+            params[key] = rule(params)
+        last[(1,)](
+            vtc.Const(point),
+            *partials,
+            vtc.Const(direct),
+            vtc.Const(count),
+            vtc.DuplicatedNoNeed.from_seed(grad_var.resolve_neg()),
+            vtc.DuplicatedNoNeed.from_seed(grad_mean.resolve_neg()),
+            n,
+            correction,
+            groups,
+            params["BLOCK_N"],
+            True,
+        )
+        first[(groups,)](
+            vtc.Duplicated(point, dx),
+            *partials,
+            vtc.Const(direct),
+            vtc.Const(count),
+            n,
+            1024,
+            True,
+        )
+    return dx
