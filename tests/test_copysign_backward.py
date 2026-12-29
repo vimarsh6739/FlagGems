@@ -121,7 +121,7 @@ def test_copysign_backward_grad_other_is_zero(dtype):
     assert torch.count_nonzero(ref_dother) == 0
 
 
-@pytest.mark.parametrize("kind", ["both", "sign", "magnitude"])
+@pytest.mark.parametrize("kind", ["both", "sign", "magnitude", "scalar"])
 def test_vtc_copysign(kind):
     torch.manual_seed(306)
     x = torch.randn(3, 59, device=flag_gems.device)

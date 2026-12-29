@@ -57,7 +57,7 @@ def copysign_func(input, other):
 @triton.jit
 def copysign_func_scalar(input, other):
     # Scalar `other` specializes the sign branch at trace time.
-    abs_val = tl.abs(input)
+    abs_val = tl.where(input == 0.0, 0.0, tl.abs(input))
     num_bits: tl.constexpr = input.dtype.primitive_bitwidth
     uint_dtype = _get_uint_dtype(num_bits)
     sign_bit_mask: tl.constexpr = _get_sign_bit_mask(num_bits)
