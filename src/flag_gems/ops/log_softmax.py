@@ -92,7 +92,7 @@ def log_softmax_kernel(
     output_ptr,
     input_ptr,
     M,
-    N,
+    N: tl.constexpr,
     K,
     BLOCK_M: tl.constexpr = 8,
     BLOCK_N: tl.constexpr = 256,
@@ -516,3 +516,10 @@ def log_softmax_backward_optimized(grad_output, output, dim, input_dtype):
     with torch_device_fn.device(output.device):
         _launch(grad_output, output, grad_input, N, inner, rows)
     return grad_input
+
+
+def log_softmax_inner_vjp(grad_output, x, output, dim=-1):
+    """VTC pullback of log_softmax_kernel with its actual logits and result."""
+    from flag_gems.utils.vtc_softmax import softmax_vjp
+
+    return softmax_vjp(log_softmax_kernel, grad_output, x, output, dim, inner=True)
