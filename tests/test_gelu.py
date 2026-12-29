@@ -508,7 +508,8 @@ def test_gelu_more_than_65535_tiles(
 
 @pytest.mark.gelu_backward
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-def test_gelu_exact_small_derivative(dtype):
+@pytest.mark.parametrize("approximate", ["none", "tanh"])
+def test_gelu_small_derivative(dtype, approximate):
     # The two derivative contributions almost cancel around -0.75.
     x = torch.linspace(-0.9, -0.6, 517, device=flag_gems.device, dtype=dtype)
     dy = torch.linspace(-2, 3, x.numel(), device=x.device, dtype=dtype)

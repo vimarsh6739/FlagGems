@@ -20,7 +20,6 @@ import triton.language as tl
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.vtc import pointwise_vjp
 
-pow = tl_extra_shim.pow
 tanh = tl_extra_shim.tanh
 
 
@@ -42,22 +41,11 @@ def gelu_none(x):
 def gelu_tanh(x):
     x_fp32 = x.to(tl.float32)
     output = (
-        0.5 * x * (1 + tanh(x_fp32 * 0.79788456 * (1 + 0.044715 * pow(x_fp32, 2.0))))
+        0.5
+        * x_fp32
+        * (1 + tanh(x_fp32 * 0.79788456 * (1 + 0.044715 * (x_fp32 * x_fp32))))
     )
     return output
-
-
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def gelu_backward_tanh(x, dy):
-    x_fp32 = x.to(tl.float32)
-    # 0.79788456 = math.sqrt(2 / math.pi)
-    tanh_out = tanh(0.79788456 * x_fp32 * (1 + 0.044715 * pow(x_fp32, 2.0)))
-    dydx = 0.5 * x_fp32 * (
-        (1 - pow(tanh_out, 2.0)) * (0.79788456 + 0.1070322243 * pow(x_fp32, 2.0))
-    ) + 0.5 * (1 + tanh_out)
-    dx = dydx * dy
-    return dx
 
 
 def gelu(self, *, approximate="none"):
@@ -72,7 +60,7 @@ def gelu(self, *, approximate="none"):
 def gelu_backward(grad_output, self, *, approximate="none"):
     logger.debug("GEMS GELU_BACKWARD")
     if approximate == "tanh":
-        in_grad = gelu_backward_tanh(self, grad_output)
+        (in_grad,) = pointwise_vjp(gelu_tanh, grad_output, self)
     else:
         (in_grad,) = pointwise_vjp(gelu_none, grad_output, self)
     return in_grad
