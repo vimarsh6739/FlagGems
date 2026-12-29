@@ -983,9 +983,11 @@ def _launch_dim1_3d_kernel(input, other, output, *, needs=None):
     other_batch_stride = 0 if other.shape[0] == 1 else other.stride(0)
     with torch_device_fn.device(output.device):
         if output.is_complex():
-            if needs is not None:
-                raise NotImplementedError("Unintegrated complex_dim1_3d specialization")
-            _linalg_cross_complex_dim1_3d_kernel[grid](
+            return _cross_launch(
+                _linalg_cross_complex_dim1_3d_kernel,
+                grid,
+                needs,
+                True,
                 torch.view_as_real(input),
                 torch.view_as_real(other),
                 torch.view_as_real(output),
