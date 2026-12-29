@@ -18,64 +18,114 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.sum_to_size import sum_to_size
+from flag_gems.runtime import device
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import pack_operand, pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
 
 @triton.jit
-def _xlogy_compute(x, y):
-    # Follows PyTorch aten semantics (in this precedence):
-    #   NaN if y is NaN; 0 if x == 0; otherwise x * log(y)
-    x_f32 = x.to(tl.float32)
-    y_f32 = y.to(tl.float32)
-    y_is_nan = y_f32 != y_f32
-    prod = x_f32 * tl.log(y_f32)
-    res = tl.where(x_f32 == 0.0, 0.0, prod)
-    return tl.where(y_is_nan, float("nan"), res)
+def _xlogy_compute(x, y, inactive_x, weight, REVERSE: tl.constexpr):
+    dtype: tl.constexpr = (
+        tl.float64 if x.dtype == tl.float64 or y.dtype == tl.float64 else tl.float32
+    )
+    a = x.to(dtype)
+    b = y.to(dtype)
+    if REVERSE:
+        # Only x has strong-zero semantics, and NaN y takes
+        # precedence. Use the *same* read-only x on inactive lanes.
+        # Leave y active even at zero weight to preserve 0/0.
+        quiet = (weight == 0.0) & (b == b)
+        a = tl.where(quiet, inactive_x.to(dtype), a)
+    # On the positive domain the ordinary product already gives
+    # zero at x=0. Do not drop its slope there.
+    zero = (a == 0.0) & (b <= 0.0)
+    a = tl.where(zero, 0.0, a)
+    value = a * tl.log(b)
+    if not REVERSE:
+        zero = zero | ((a == 0.0) & (b == float("inf")))
+    return tl.where(zero, 0.0, value)
 
 
-@pointwise_dynamic(is_tensor=[True, True], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
+def _binary(fn):
+    # Extra inputs are aliases, never saved intermediates. The
+    # ordinary forward does not need either load.
+    def forward(a, b, **kwargs):
+        filler = a if isinstance(a, torch.Tensor) else b
+        return fn(a, b, a, filler, False, **kwargs)
+
+    forward.materialize = fn.materialize
+    return forward
+
+
+@_binary
+@pointwise_dynamic(
+    is_tensor=[True, True, True, True, False],
+    dtypes=[None, None, None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "INT_TO_FLOAT")],
+)
 @triton.jit
-def xlogy_func(x, y):
-    return _xlogy_compute(x, y)
+def xlogy_func(x, y, inactive_x, weight, REVERSE: tl.constexpr):
+    return _xlogy_compute(x, y, inactive_x, weight, REVERSE)
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
 @triton.jit
 def xlogy_func_tensor_scalar(x, y):
-    return _xlogy_compute(x, y)
+    return _xlogy_compute(x, y, x, x, False)
 
 
 @pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
 @triton.jit
 def xlogy_func_scalar_tensor(x, y):
-    return _xlogy_compute(x, y)
+    return _xlogy_compute(x, y, x, x, False)
+
+
+def _reverse(fn, grad, x, y, needs):
+    args = (x, y)
+    active = tuple(i for i, v in enumerate(needs) if v)
+    wide = any(
+        isinstance(v, torch.Tensor) and v.dtype == torch.float64 for v in (x, y, grad)
+    )
+    broadcast = any(isinstance(v, torch.Tensor) and v.shape != grad.shape for v in args)
+    dtype = torch.float64 if wide else torch.float32 if broadcast else grad.dtype
+
+    def pack(t):
+        return pack_operand(t, dtype) if isinstance(t, torch.Tensor) else t
+
+    a, b, g = pack(x), pack(y), pack(grad)
+    partials = pointwise_vjp(fn, g, a, b, a, g, True, active=active)
+    result = [None, None]
+    for i, partial in zip(active, partials):
+        operand = args[i]
+        if partial.shape != operand.shape:
+            if not partial.numel():
+                partial = torch.zeros_like(operand)
+            else:
+                # Even an exactly antisymmetric row of partials
+                # can leave a residual after the parallel FP32 sum.
+                if (
+                    partial.dtype == torch.float32
+                    and operand.dtype == torch.float32
+                    and device.support_fp64
+                ):
+                    partial = pack_operand(partial, torch.float64)
+                partial = sum_to_size(partial, operand.shape)
+        result[i] = pack_operand(partial, operand.dtype)
+    return tuple(result)
 
 
 class XlogyFunction(torch.autograd.Function):
-    """Autograd node for ``torch.xlogy(self, other)``.
-
-    ATen masks ``xlogy(grad, other)`` to zero where ``self == 0`` and
-    ``other <= 0``. The other gradient is ``grad * self / other``. Each is
-    reduced to its operand's shape and dtype. There is no
-    ``aten::xlogy_backward`` schema, so the formula lives in
-    ``flag_gems.ops.xlogy_backward`` and runs as Triton kernels. The
-    ``("xlogy.Tensor", ..., Autograd fallthrough)`` entry in ``_FULL_CONFIG`` is
-    what makes ``torch.xlogy`` reach this node instead of ATen's.
-    """
+    @staticmethod
+    def forward(ctx, x, y):
+        ctx.save_for_backward(x, y)
+        return xlogy_func(x, y)
 
     @staticmethod
-    def forward(ctx, self, other):
-        ctx.save_for_backward(self, other)
-        return xlogy_func(self, other)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        self_t, other = ctx.saved_tensors
-        from flag_gems.ops.xlogy_backward import xlogy_backward
-
-        return xlogy_backward(grad_output, self_t, other)
+    def backward(ctx, g):
+        return _reverse(xlogy_func, g, *ctx.saved_tensors, ctx.needs_input_grad)
 
 
 def xlogy(self, other):

@@ -399,3 +399,35 @@ def test_xlogy_backward_keeps_cpu_autograd():
             f"CPU autograd was lost for torch.sin while only the target op "
             f"was enabled: grad_fn={out.grad_fn!r}"
         )
+
+
+@pytest.mark.xlogy_backward
+@pytest.mark.parametrize("form", ["tt"])
+def test_vtc_xlogy(form):
+    x = torch.linspace(-1.0, 1.0, 129, device=flag_gems.device)
+    y = torch.linspace(0.125, 2.0, 129, device=x.device)
+    args = (x, y) if form == "tt" else (x, 1.75) if form == "ts" else (-0.75, y)
+    fn = {
+        "tt": flag_gems.xlogy,
+        "ts": flag_gems.xlogy_tensor_scalar,
+        "st": flag_gems.xlogy_scalar_tensor,
+    }[form]
+    active = tuple(v.requires_grad_() for v in args if isinstance(v, torch.Tensor))
+    ref = tuple(
+        v.detach().cpu().double().requires_grad_() if isinstance(v, torch.Tensor) else v
+        for v in args
+    )
+    ract = tuple(v for v in ref if isinstance(v, torch.Tensor))
+    before = [v.detach().clone() for v in active]
+    result = fn(*args)
+    want = torch.xlogy(*ref)
+    torch.testing.assert_close(result.cpu(), want.float(), rtol=3e-6, atol=2e-6)
+    g = torch.cos(x.detach() * 3.7) + 0.25
+    for seed in (g, torch.zeros_like(g), -g, g):
+        saved = seed.clone()
+        got = torch.autograd.grad(result, active, seed, retain_graph=True)
+        dx = torch.autograd.grad(want, ract, seed.cpu().double(), retain_graph=True)
+        for a, b in zip(got, dx):
+            torch.testing.assert_close(a.cpu(), b.float(), rtol=3e-6, atol=2e-6)
+        assert torch.equal(saved, seed)
+        assert all(torch.equal(v, o) for v, o in zip(active, before))
