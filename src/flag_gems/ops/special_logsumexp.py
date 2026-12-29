@@ -35,7 +35,7 @@ def logsumexp_kernel_non_inner(
     output_ptr,
     input_ptr,
     M,
-    N,
+    N: tl.constexpr,
     K,
     TILE_N: tl.constexpr,
     TILE_K: tl.constexpr,
@@ -262,8 +262,7 @@ def special_logsumexp_primal_vjp(grad, x, saved, dim, keepdim=False):
         raise ValueError(
             "Expected the original special_logsumexp result and matching gradient"
         )
-    if any(n > 1 for n in x.shape[axis + 1 :]):
-        raise NotImplementedError("Only the innermost kernel is integrated")
+
     return _logsumexp_axis_vjp(
         grad,
         x,

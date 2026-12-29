@@ -156,7 +156,7 @@ def test_special_logsumexp_extreme_mixed(dtype):
 
 
 @pytest.mark.special_logsumexp
-@pytest.mark.parametrize("dim", [-1])
+@pytest.mark.parametrize("dim", [-1, 1])
 def test_special_logsumexp_vtc(dim):
     from flag_gems.ops.special_logsumexp import (
         special_logsumexp,
