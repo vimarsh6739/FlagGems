@@ -124,3 +124,17 @@ def test_vtc_cumsum_flat_long():
     y = torch.empty_like(x)
     m.scan_then_fan_col(x, y, x.numel(), x.dtype)
     _check(x, y, lambda a: a.cumsum(0), lambda g: m.flat_with_carry_vjp(g, x))
+
+
+@pytest.mark.cumprod
+def test_vtc_cumprod_flat_long():
+    torch.manual_seed(8)
+    m = import_module("flag_gems.ops.cumprod")
+    x = torch.randn((5111,), device=flag_gems.device)
+    x = x.sign()
+    x.movedim(0, -1)[..., ::254] *= 0.5
+    x.movedim(0, -1)[..., 127::254] *= 2
+    x[2221] = 0
+    y = torch.empty_like(x)
+    m.scan_then_fan_col(x, y, x.numel(), x.dtype)
+    _check(x, y, lambda a: a.cumprod(0), lambda g: m.flat_with_carry_vjp(g, x))
