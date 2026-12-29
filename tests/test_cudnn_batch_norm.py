@@ -532,3 +532,46 @@ def test_vtc_cudnn_batch_norm(shape, training, dtype, layout):
                 assert not torch.count_nonzero(a)
     assert all(torch.equal(a, v) for a, v in zip((seed, rm, rv, *out), saved))
     assert all(torch.equal(a, v) for a, v in zip(pts, original))
+
+
+# NVIDIA generated tests
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="NVIDIA dispatch")
+@pytest.mark.parametrize("shape", [(3, 5, 1027), (3, 5, 4099)])
+@pytest.mark.parametrize("affine_only", [False, True])
+def test_vtc_nvidia_norm(shape, affine_only):
+    from flag_gems.runtime.backend._nvidia.ops.cudnn_batch_norm import (
+        cudnn_batch_norm_vtc,
+    )
+
+    torch.manual_seed(871)
+    x = torch.randn(shape, device=flag_gems.device)
+    w, b, rm, rv = (torch.randn(shape[1], device=x.device) for _ in range(4))
+    rv = rv.abs() + 0.5
+    pts = [v.requires_grad_() for v in (x, w, b)]
+    before = [a.clone() for a in pts]
+    ref = [a.detach().cpu().double().requires_grad_() for a in pts]
+    mu, var = rm.cpu().double(), rv.cpu().double()
+    eps = 1e-4
+    z = torch.nn.functional.batch_norm(ref[0], mu, var, *ref[1:], True, 0.13, eps)
+    if affine_only:
+        x.requires_grad_(False)
+        pts = pts[1:]
+        ref = ref[1:]
+    y, mean, inv, reserve = cudnn_batch_norm_vtc(x, w, b, rm, rv, True, 0.13, eps)
+    assert not reserve.numel()
+    for a, v in zip((y, rm, rv), (z, mu, var)):
+        torch.testing.assert_close(a.cpu(), v.float(), rtol=1e-5, atol=2e-6)
+    seed = torch.randn_like(y)
+    saved = tuple(v.clone() for v in (seed, rm, rv, mean, inv))
+    gold = torch.autograd.grad(z, ref, seed.cpu().double())
+    for g in (seed, torch.zeros_like(seed), seed):
+        grads = torch.autograd.grad(y, pts, g, retain_graph=True)
+        for a, v in zip(grads, gold):
+            if g is seed:
+                d = a.cpu().double() - v
+                assert d.norm() <= 3e-6 * v.norm()
+                assert d.abs().max() <= 1e-5 * v.abs().max()
+            else:
+                assert not torch.count_nonzero(a)
+    assert all(torch.equal(a, v) for a, v in zip((seed, rm, rv, mean, inv), saved))
+    assert all(torch.equal(a, v) for a, v in zip((x, w, b), before))

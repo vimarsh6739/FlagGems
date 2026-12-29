@@ -18,12 +18,15 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops.cudnn_batch_norm import (
     _cudnn_batch_norm_impl,
     _cudnn_batch_norm_out_impl,
+    _CudnnBatchNorm,
 )
 from flag_gems.ops.cudnn_batch_norm import _forward as _generic_forward
+from flag_gems.ops.cudnn_batch_norm import cudnn_batch_norm_vtc as _generic_vtc
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -50,11 +53,18 @@ def _train_fused(
     FACTOR: tl.constexpr,
     EPS: tl.constexpr,
     B: tl.constexpr,
+    Origin=None,
 ):
     # One CTA per channel computes stable statistics and writes the output.
     c = tl.program_id(0)
     lane = tl.arange(0, B)
-    anchor = tl.load(X + c * S).to(tl.float32)
+    # The normalization is invariant to the chosen origin. The
+    # forward centers at the first sample. Reverse uses the saved
+    # channel mean as a fixed origin to avoid cancellation at X[0].
+    if Origin is None:
+        anchor = tl.load(X + c * S).to(tl.float32)
+    else:
+        anchor = tl.load(Origin + c).to(tl.float32)
     anchor = tl.where(tl.abs(anchor) < float("inf"), anchor, 0)
     sums = tl.full((B,), 0, tl.float32)
     for block in range(tl.cdiv(M, B)):
@@ -300,3 +310,89 @@ def cudnn_batch_norm_out(
         out3=out3,
         forward_fn=_forward,
     )
+
+
+class _NvidiaNormVTC(_CudnnBatchNorm):
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad, *_):
+        x, w, mean, stat, _ = ctx.saved_tensors
+        n, c = x.shape[:2]
+        s = math.prod(x.shape[2:])
+        m = n * s
+        needs = ctx.needs_input_grad[:3]
+        point = x.float()
+        bias = torch.zeros(ctx.bias_shape, dtype=w.dtype, device=w.device)
+        args = point, w, bias
+        dx, dw, db = grads = tuple(
+            torch.zeros_like(a) if need else None for a, need in zip(args, needs)
+        )
+        names = tuple(k for k, a in zip(("X", "W", "Bias"), needs) if a)
+
+        def bind(a, g=None):
+            return vtc.Duplicated(a, g) if g is not None else vtc.Const(a)
+
+        active = tuple(bind(a, g) for a, g in zip(args, grads))
+        seed = vtc.DuplicatedNoNeed.from_seed(grad.contiguous().float())
+        # Only the forward updates the running buffers.
+        prefix = (*active, None, None, seed)
+        sizes = (m, c, s, False, 0.0, ctx.epsilon)
+        with torch_device_fn.device(x.device):
+            reverse = vtc.autodiff(
+                _train_fused.jit_function, fast_math=True, zeroed_grad_args=names
+            )
+            reverse[(c,)](
+                *prefix,
+                bind(torch.empty_like(mean)),
+                bind(torch.empty_like(stat)),
+                *sizes,
+                min(triton.next_power_of_2(m), 8192),
+                bind(mean),
+                num_warps=8,
+            )
+        return (
+            dx.to(x.dtype) if dx is not None else None,
+            dw,
+            db,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def cudnn_batch_norm_vtc(
+    input,
+    weight,
+    bias,
+    running_mean,
+    running_var,
+    training,
+    exponential_average_factor,
+    epsilon,
+):
+    """Use the NVIDIA training selection and the generic VTC entry elsewhere."""
+    count = input.shape[0] * math.prod(input.shape[2:])
+    args = (
+        input,
+        weight,
+        bias,
+        running_mean,
+        running_var,
+        training,
+        exponential_average_factor,
+        epsilon,
+    )
+    if (
+        training
+        and 2048 < count <= 131072
+        and input.dtype != torch.float64
+        and input.is_contiguous()
+    ):
+        if count > 32768:
+            raise NotImplementedError("Expected a single training launch")
+        return _NvidiaNormVTC.apply(*args, _forward, None)
+    return _generic_vtc(*args)
