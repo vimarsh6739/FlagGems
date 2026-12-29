@@ -541,3 +541,34 @@ def test_conv_depthwise3d_backward_partial_grad_request(dtype):
         all_grads[1], ref_grads[1].cpu(), dtype, reduce_dim=reduce_dim
     )
     utils.gems_assert_close(all_grads[2], ref_grads[2].cpu(), dtype)
+
+
+@pytest.mark.conv_depthwise3d_backward
+@pytest.mark.parametrize("active", [(0,), (1,), (2,), (0, 1), (0, 1, 2)])
+def test_vtc_depthwise_vjp(active):
+    x = torch.randn(2, 3, 5, 7, 4, device=flag_gems.device).transpose(-1, -2)
+    w = torch.randn(3, 1, 2, 2, 3, device=x.device).transpose(-1, -2)
+    b = None if active == (0, 1) else torch.randn(3, device=x.device)
+    args = (x, w, b)
+    leaves = [args[i].requires_grad_() for i in active]
+    points = [
+        t.detach().cpu().double().requires_grad_() if t is not None else None
+        for t in args
+    ]
+    st, pad, dl = (2, 1, 1), (0, 1, 1), (1, 1, 2)
+    y = flag_gems.conv_depthwise3d(x, w, w.shape[2:], b, st, pad, dl)
+    ref = torch.nn.functional.conv3d(*points, st, pad, dl, groups=3)
+    torch.testing.assert_close(y.cpu().double(), ref, rtol=1e-5, atol=1e-5)
+    g = torch.randn_like(y)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        actual = torch.autograd.grad(y, leaves, seed, retain_graph=True)
+        expect = torch.autograd.grad(
+            ref, [points[i] for i in active], seed.cpu().double(), retain_graph=True
+        )
+        for r, e in zip(actual, expect):
+            torch.testing.assert_close(r.cpu().double(), e, rtol=1e-5, atol=1e-5)
+        assert torch.equal(seed, old)
+        for t, point in zip(args, points):
+            if t is not None:
+                assert torch.equal(t.cpu().double(), point)

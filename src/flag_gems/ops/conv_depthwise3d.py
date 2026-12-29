@@ -23,6 +23,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.ops.conv3d import conv3d_output_size
 from flag_gems.utils import libentry
+from flag_gems.utils.vtc_conv import conv_launch, conv_operand, conv_results
 
 logger = logging.getLogger(__name__)
 
@@ -90,8 +91,12 @@ def conv_depthwise3d_kernel(
     dilation_height: tl.constexpr,
     dilation_width: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    ACC64: tl.constexpr = False,
+    SPLIT_GRID: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
+    if SPLIT_GRID:
+        pid += tl.program_id(1) * tl.num_programs(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offset < total_elements
 
@@ -105,7 +110,8 @@ def conv_depthwise3d_kernel(
     c = tmp % in_c
     n = tmp // in_c
 
-    accum = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+    acc_dtype: tl.constexpr = tl.float64 if ACC64 else tl.float32
+    accum = tl.zeros((BLOCK_SIZE,), dtype=acc_dtype)
 
     input_base = input_n_stride * n + input_c_stride * c
     weight_base = weight_c_stride * c
@@ -128,7 +134,7 @@ def conv_depthwise3d_kernel(
                     + ih * input_height_stride
                     + iw * input_width_stride
                 )
-                inp = tl.load(input_ptr, mask=load_mask, other=0.0).to(tl.float32)
+                inp = tl.load(input_ptr, mask=load_mask, other=0.0).to(acc_dtype)
 
                 weight_ptr = (
                     weight_pointer
@@ -137,12 +143,12 @@ def conv_depthwise3d_kernel(
                     + kh * weight_height_stride
                     + kw * weight_width_stride
                 )
-                wgt = tl.load(weight_ptr, mask=mask, other=0.0).to(tl.float32)
+                wgt = tl.load(weight_ptr, mask=mask, other=0.0).to(acc_dtype)
 
                 accum += inp * wgt
 
     if HAS_BIAS:
-        bias = tl.load(bias_pointer + c, mask=mask, other=0.0).to(tl.float32)
+        bias = tl.load(bias_pointer + c, mask=mask, other=0.0).to(acc_dtype)
         accum += bias
 
     output_ptr = (
@@ -164,8 +170,7 @@ class ConvDepthwise3DFunction(torch.autograd.Function):
     input, the weight and the bias, so this wrapper must produce all three --
     returning ``None`` for the parameter gradients silently drops them.
 
-    The three gradients are computed by the Triton kernels in
-    ``flag_gems.ops.conv_depthwise3d_backward``.
+    One VTC reverse of the chosen primal computes the active gradients.
     """
 
     @staticmethod
@@ -179,7 +184,7 @@ class ConvDepthwise3DFunction(torch.autograd.Function):
         ctx.padding = padding
         ctx.dilation = dilation
         return conv_depthwise3d_impl(
-            input, weight, kernel_size, bias, stride, padding, dilation
+            input, weight, kernel_size, bias, stride, padding, dilation, ctx=ctx
         )
 
     @staticmethod
@@ -187,28 +192,17 @@ class ConvDepthwise3DFunction(torch.autograd.Function):
         input, weight, bias = ctx.saved_tensors
         from flag_gems.ops.conv_depthwise3d_backward import conv_depthwise3d_backward
 
-        # ``None`` marks "this input does not need its gradient" for the
-        # autograd engine; ATen returns None for the same slots.
-        needs_input, needs_weight = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
-        needs_bias = bias is not None and ctx.needs_input_grad[3]
-        grad_input = grad_weight = grad_bias = None
-        if needs_input or needs_weight or needs_bias:
-            gi, gw, gb = conv_depthwise3d_backward(
-                grad_output,
-                input,
-                weight,
-                ctx.kernel_size,
-                ctx.stride,
-                ctx.padding,
-                ctx.dilation,
-                bias=bias if needs_bias else None,
-            )
-            if needs_input:
-                grad_input = gi
-            if needs_weight:
-                grad_weight = gw
-            if needs_bias:
-                grad_bias = gb
+        grad_input, grad_weight, grad_bias = conv_depthwise3d_backward(
+            grad_output,
+            input,
+            weight,
+            ctx.kernel_size,
+            ctx.stride,
+            ctx.padding,
+            ctx.dilation,
+            bias=bias,
+            _ctx=ctx,
+        )
         return grad_input, grad_weight, None, grad_bias, None, None, None
 
 
@@ -235,7 +229,20 @@ def conv_depthwise3d(input, weight, kernel_size, bias, stride, padding, dilation
     )
 
 
-def conv_depthwise3d_impl(input, weight, kernel_size, bias, stride, padding, dilation):
+def conv_depthwise3d_impl(
+    input,
+    weight,
+    kernel_size,
+    bias,
+    stride,
+    padding,
+    dilation,
+    *,
+    grad_output=None,
+    needs=None,
+    ctx=None,
+    max_grid=65535,
+):
     logger.debug("GEMS CONV_DEPTHWISE3D")
     assert (
         input.ndim == 5
@@ -271,13 +278,39 @@ def conv_depthwise3d_impl(input, weight, kernel_size, bias, stride, padding, dil
         input_width, weight_width, stride_width, padding_width, dilation_width
     )
 
+    dtype = input.dtype
+    math_dtype = dtype
+    if needs is not None:
+        if input.numel() == 0:
+            return tuple(
+                (
+                    torch.zeros_like(t, memory_format=torch.contiguous_format)
+                    if use
+                    else None
+                )
+                for t, use in zip((input, weight, bias), needs)
+            )
+        # Atomic fp32 addition stops counting ones at 2**24. Long
+        # reductions cannot rely on the small-window accumulation type.
+        if any(needs[1:]) and grad_output.numel() // in_c >= (1 << 24):
+            math_dtype = torch.float64
+        input, weight, bias = (
+            conv_operand(t, math_dtype) for t in (input, weight, bias)
+        )
     input = input.contiguous()
     weight = weight.contiguous()
 
-    output = torch.empty(
-        (in_n, in_c, out_depth, out_height, out_width),
-        device=input.device,
-        dtype=input.dtype,
+    shape = (in_n, in_c, out_depth, out_height, out_width)
+    if needs is not None and grad_output.shape != shape:
+        raise ValueError("conv_depthwise3d_backward: inconsistent output shape")
+    output = (
+        conv_operand(grad_output, math_dtype)
+        if needs is not None
+        else torch.empty(
+            (in_n, in_c, out_depth, out_height, out_width),
+            device=input.device,
+            dtype=input.dtype,
+        )
     )
 
     has_bias = bias is not None
@@ -291,7 +324,7 @@ def conv_depthwise3d_impl(input, weight, kernel_size, bias, stride, padding, dil
 
     grid = lambda META: (triton.cdiv(total_elements, META["BLOCK_SIZE"]),)
 
-    conv_depthwise3d_kernel[grid](
+    args = (
         input,
         weight,
         bias_pointer,
@@ -310,6 +343,8 @@ def conv_depthwise3d_impl(input, weight, kernel_size, bias, stride, padding, dil
         weight.stride(3),
         weight.stride(4),
         *output.stride(),
+    )
+    opts = dict(
         HAS_BIAS=has_bias,
         weight_depth=weight_depth,
         weight_height=weight_height,
@@ -325,4 +360,21 @@ def conv_depthwise3d_impl(input, weight, kernel_size, bias, stride, padding, dil
         dilation_width=dilation_width,
     )
 
-    return output
+    if needs is None:
+        _, chosen = conv_depthwise3d_kernel[grid](*args, **opts)
+        if ctx is not None:
+            ctx.tile = chosen
+        return output
+    # Use the selected forward layout. Standalone calls have no prior
+    # autotuning result and can use a valid member of the forward family.
+    tile = ctx.tile if ctx is not None else dict(BLOCK_SIZE=256, num_warps=4)
+    # The original standalone backward promises double accumulation even
+    # though the public forward has historically accumulated in float.
+    opts.update(tile)
+    opts["ACC64"] = math_dtype == torch.float64
+    reverse_grid = grid(tile)
+    if reverse_grid[0] > max_grid:
+        reverse_grid = (max_grid, triton.cdiv(reverse_grid[0], max_grid))
+        opts["SPLIT_GRID"] = True
+    grads = conv_launch(conv_depthwise3d_kernel, reverse_grid, needs, *args, **opts)
+    return conv_results(grads, dtype)
