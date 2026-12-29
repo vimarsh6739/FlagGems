@@ -22,7 +22,6 @@ import triton.language as tl
 import vtc
 
 from flag_gems.ops.exp import exp, exp_func
-from flag_gems.ops.matrix_exp_backward import _extract_kernel
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -322,7 +321,7 @@ def _matrix_exp_square_kernel(
     C_OUT,
     S,
     STEP,
-    N,
+    N: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -385,49 +384,6 @@ class LinalgMatrixExpFunction(torch.autograd.Function):
             return None
         (A,) = ctx.saved_tensors
         return linalg_matrix_exp_backward(A.contiguous(), grad_output.contiguous())
-
-
-@libentry()
-@triton.jit
-def _matrix_exp_backward_assemble_kernel(
-    OUT,  # (B, 2n, 2n): block matrix [[A^T, G], [0, A^T]]
-    A,  # (B, n, n): forward input
-    G,  # (B, n, n): upstream gradient
-    B,
-    N,
-    N2,
-    BLOCK_SIZE: tl.constexpr,
-):
-    # The differential of the matrix exponential exponentiates the block
-    # matrix M = [[A^T, G], [0, A^T]]; the top-right block of exp(M) is the
-    # returned gradient. A^T is gathered here instead of materialising a
-    # transposed copy with PyTorch.
-    pid = tle.program_id(0)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    total = B * N2 * N2
-    mask = offs < total
-
-    col = offs % N2
-    tmp = offs // N2
-    row = tmp % N2
-    b = tmp // N2
-
-    top = row < N
-    left = col < N
-    r_in = tl.where(top, row, row - N)
-    c_in = tl.where(left, col, col - N)
-
-    # A^T[r_in, c_in] = A[c_in, r_in]; G is used row-major in the top-right
-    # quadrant, where (r_in, c_in) is exactly its local coordinate.
-    a_val = tl.load(A + b * N * N + c_in * N + r_in, mask=mask, other=0.0)
-    g_val = tl.load(G + b * N * N + r_in * N + c_in, mask=mask, other=0.0)
-
-    val = tl.where(
-        top & left,
-        a_val,
-        tl.where(top & (~left), g_val, tl.where((~top) & (~left), a_val, 0.0)),
-    )
-    tl.store(OUT + offs, val, mask=mask)
 
 
 def linalg_matrix_exp(A):
@@ -726,6 +682,38 @@ def _sum_terms(x, y):
     )
 
 
+def _square(x, s, step):
+    return _MatrixStage.apply(
+        _matrix_exp_square_kernel,
+        1,
+        x.shape,
+        (step, x.shape[-1]),
+        dict(BLOCK_K=True),
+        x,
+        s,
+    )
+
+
+def _replay(a):
+    batch, n, _ = a.shape
+    s = torch.empty(batch, dtype=torch.int32, device=a.device)
+    coeff = _get_t18_coeff(a.dtype, a.device)
+    # The exponent is a discrete scheduling choice for each matrix.
+    _matrix_exp_norm_kernel[(batch,)](
+        a, s, n, _THETA_18[a.dtype], BLOCK_M=64, BLOCK_N=64, num_warps=4
+    )
+    a2 = _product(a, a, s, scale_a=True, scale_b=True)
+    a3 = _product(a2, a, s, scale_b=True)
+    a6 = _product(a3, a3, s)
+    b0, b1, b2, b3, b4 = _polynomial(a, a2, a3, a6, s, coeff).unbind(0)
+    # The original in-place accumulator would overwrite a graph input.
+    b3 = _product(b0, b4, s, b3)
+    r = _product(_sum_terms(b2, b3), b3, s, b1)
+    for step in range(max(s.tolist())):
+        r = _square(r, s, step)
+    return r
+
+
 def linalg_matrix_exp_backward(A, grad):
     """First-order VJP at A, using the same matrix size as the primal."""
     orig_shape = A.shape
@@ -733,7 +721,6 @@ def linalg_matrix_exp_backward(A, grad):
     if n == 0:
         return grad.clone()
 
-    n2 = 2 * n
     a_flat = A.reshape(-1, n, n)
     g_flat = grad.reshape(-1, n, n)
     batch_count = a_flat.shape[0]
@@ -767,26 +754,10 @@ def linalg_matrix_exp_backward(A, grad):
                 )
         return result.reshape(orig_shape)
 
-    dtype = A.dtype
-    device = A.device
-    block = torch.empty((batch_count, n2, n2), dtype=dtype, device=device)
-    total = block.numel()
-
-    def grid(meta):
-        return (triton.cdiv(total, meta["BLOCK_SIZE"]),)
-
-    with torch_device_fn.device(device):
-        _matrix_exp_backward_assemble_kernel[grid](
-            block, a_flat, g_flat, batch_count, n, n2, BLOCK_SIZE=1024
-        )
-
-    expm = _linalg_matrix_exp_impl(block)
-
-    out = torch.empty((batch_count, n, n), dtype=dtype, device=device)
-
-    def grid_out(meta):
-        return (triton.cdiv(out.numel(), meta["BLOCK_SIZE"]),)
-
-    with torch_device_fn.device(device):
-        _extract_kernel[grid_out](out, expm, batch_count, n, n2, BLOCK_SIZE=1024)
-    return out.reshape(orig_shape)
+    # Rebuild the polynomial inside this call. Nothing survives the
+    # forward/backward boundary except A. Each stage uses a combined VJP.
+    with torch_device_fn.device(A.device), torch.enable_grad():
+        point = a_flat.contiguous().detach().requires_grad_()
+        y = _replay(point)
+        (dx,) = torch.autograd.grad(y, point, g_flat)
+    return dx.reshape(orig_shape)

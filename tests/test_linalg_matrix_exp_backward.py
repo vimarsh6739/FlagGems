@@ -141,7 +141,9 @@ def test_linalg_matrix_exp_backward_no_grad_input(dtype):
 
 @pytest.mark.linalg_matrix_exp_backward
 @pytest.mark.parametrize("dtype", MATRIX_EXP_BACKWARD_DTYPES)
-@pytest.mark.parametrize("batch,n", [(3, 1), (3, 5), (17, 8), (3, 16)])
+@pytest.mark.parametrize(
+    "batch,n", [(3, 1), (3, 5), (17, 8), (3, 16), (3, 17), (3, 33), (3, 65)]
+)
 def test_vtc_matrix_exp(batch, n, dtype):
     torch.manual_seed(42)
     x = _scaled_randn((batch, n, n), dtype).transpose(-2, -1)
@@ -174,7 +176,7 @@ def test_vtc_matrix_exp(batch, n, dtype):
 
 @pytest.mark.linalg_matrix_exp_backward
 @pytest.mark.parametrize("dtype", MATRIX_EXP_BACKWARD_DTYPES)
-@pytest.mark.parametrize("stage", ["bmm", "polynomial", "add"])
+@pytest.mark.parametrize("stage", ["bmm", "polynomial", "add", "square"])
 def test_vtc_matrix_stage(dtype, stage):
     import importlib
 
@@ -207,6 +209,11 @@ def test_vtc_matrix_stage(dtype, stage):
     elif stage == "add":
         y = m._sum_terms(*args)
         ref = points[0] + points[1]
+
+    elif stage == "square":
+        y = m._square(args[0], s, 1)
+        u = points[0]
+        ref = torch.stack([u[0], u[1] @ u[1]])
 
     tol = 3e-6 if dtype == torch.float32 else 1e-11
     g = torch.randn_like(y)
