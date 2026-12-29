@@ -95,7 +95,7 @@ def _pdist_forward_p1_kernel(
     x_ptr,
     out_ptr,
     N: tl.constexpr,
-    M,
+    M: tl.constexpr,
     stride_x,
     BLOCK_M: tl.constexpr,
 ):
@@ -127,7 +127,7 @@ def _pdist_forward_p1_kernel(
         )
 
         diff = xi - xj
-        sum_abs += tl.sum(tl.abs(diff))
+        sum_abs += tl.sum(tl.where(diff == 0.0, 0.0, tl.abs(diff)))
 
     tl.store(out_ptr + pid, sum_abs)
 

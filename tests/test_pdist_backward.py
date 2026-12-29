@@ -150,7 +150,7 @@ def test_pdist_backward_general(shape, dtype, p):
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
-@pytest.mark.parametrize("power", [2.0])
+@pytest.mark.parametrize("power", [2.0, 1.0])
 def test_vtc_pdist_schema(power):
     torch.manual_seed(305)
     x = torch.randn(9, 79, device=flag_gems.device)
