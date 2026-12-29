@@ -37,6 +37,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
@@ -112,6 +113,7 @@ def _arccosh_flat(
     EVEN: tl.constexpr,
     FAST: tl.constexpr,
     BLOCK: tl.constexpr,
+    STEPS: tl.constexpr,
 ):
     pid = tl.program_id(0)
     if LONG:
@@ -121,20 +123,19 @@ def _arccosh_flat(
         base = pid * BLOCK
         step = tl.num_programs(0) * BLOCK
     arange = tl.arange(0, BLOCK)
-    if EVEN:
-        while base < n:
-            offs = base + arange
-            y = _acosh_vec(tl.load(ptr + offs), FAST)
-            tl.store(ptr + offs, y.to(ptr.dtype.element_ty))
-            base += step
-    else:
-        while base < n:
-            offs = base + arange
+    # Preserve the grid stride with a statically bounded trip count.
+    for k in range(STEPS):
+        start = base + k * step
+        offs = start + arange
+        if EVEN:
+            if start < n:
+                y = _acosh_vec(tl.load(ptr + offs), FAST)
+                tl.store(ptr + offs, y.to(ptr.dtype.element_ty))
+        else:
             mask = offs < n
             x = tl.load(ptr + offs, mask=mask, other=1.0)
             y = _acosh_vec(x, FAST)
             tl.store(ptr + offs, y.to(ptr.dtype.element_ty), mask=mask)
-            base += step
 
 
 @triton.jit(do_not_specialize=["n"])
@@ -287,16 +288,25 @@ def _collapse(shape, strides):
     return merged
 
 
-def _launch_flat(t, n):
+def _flat_config(t, n):
     block = _BLOCK_WIDE if t.element_size() <= 2 else _BLOCK
     fast = t.element_size() <= 2
     if n < block:
         # launch-latency bound: one program, tile shrunk to the tensor
         block = max(1024, triton.next_power_of_2(n))
     grid = (min(triton.cdiv(n, block), _MAX_GRID),)
-    consts = (n >= 2147483648, (n % block) == 0, fast, block)
-    # the grid is part of the plan: two sizes can share consts (both launch the
-    # same compiled kernel) but must not share the launch geometry
+    consts = (
+        n >= 2147483648,
+        (n % block) == 0,
+        fast,
+        block,
+        triton.cdiv(n, block * grid[0]),
+    )
+    return grid, consts
+
+
+def _launch_flat(t, n):
+    grid, consts = _flat_config(t, n)
     _plan(
         (_arccosh_flat, consts, grid, t.dtype),
         lambda: _launcher(_arccosh_flat, grid, _NUM_WARPS, consts, t.dtype),
@@ -371,3 +381,33 @@ def rank_vjp(grad, x):
     from flag_gems.utils.vtc import pointwise_vjp
 
     return pointwise_vjp(arccosh_func, grad, x)[0]
+
+
+def _buffers(grad, x):
+    if grad.shape != x.shape or grad.dtype != x.dtype or grad.device != x.device:
+        raise ValueError("Expected a matching point and seed")
+    if not x.is_floating_point() or not x.is_cuda:
+        raise TypeError("Expected a real CUDA tensor")
+
+    # Keep gaps when the strided launcher uses physical offsets.
+    def copy(t):
+        return torch.empty_strided(
+            x.shape, x.stride(), device=x.device, dtype=x.dtype
+        ).copy_(t)
+
+    return copy(x), copy(grad)
+
+
+def flat_vjp(grad, x):
+    """Seed the read/write pointer and reuse the full dense launch plan."""
+    if not x.is_contiguous():
+        raise ValueError("The flat launch requires contiguous input")
+    point, dx = _buffers(grad, x)
+    if x.numel():
+        grid, consts = _flat_config(point, x.numel())
+        with torch_device_fn.device(x.device):
+            reverse = vtc.autodiff(_arccosh_flat, fast_math=True, strong_zero=True)
+            reverse[grid](
+                vtc.Duplicated(point, dx), x.numel(), *consts, num_warps=_NUM_WARPS
+            )
+    return dx
