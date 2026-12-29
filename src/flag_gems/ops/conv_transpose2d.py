@@ -1588,11 +1588,10 @@ def _conv_transpose2d_stride2_pad1_3x3(input, weight, *, plan=None):
         triton.cdiv(batch * compact_height * compact_width, block_nhw) * 4,
         triton.cdiv(output_channels, block_co),
     )
-    if plan is not None:
-        raise NotImplementedError(
-            "Missing VTC derivative for _conv_transpose2d_stride2_pad1_3x3_kernel"
-        )
-    _conv_transpose2d_stride2_pad1_3x3_kernel[grid](
+    deconv_launch(
+        plan,
+        _conv_transpose2d_stride2_pad1_3x3_kernel,
+        grid,
         input,
         weight,
         output,
