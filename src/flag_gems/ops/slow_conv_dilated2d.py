@@ -105,7 +105,7 @@ def _scd2d_fwd_kernel(
     W,
     HW_OUT,
     W_OUT,
-    K_TOT,
+    K_TOT: tl.constexpr,
     XSN,
     XSC,
     XSH,
@@ -659,7 +659,10 @@ def _launch(x, weight, bias, out, dims, needs=None):
         is_fp32, c_out, hw_out * n, k_tot
     )
     grid = (triton.cdiv(hw_out, block_m), n, triton.cdiv(c_out, block_co))
-    _scd2d_fwd_kernel[grid](
+    return conv_launch(
+        _scd2d_fwd_kernel,
+        grid,
+        needs,
         x,
         weight,
         b_arg,
@@ -700,7 +703,6 @@ def _launch(x, weight, bias, out, dims, needs=None):
         num_warps=warps,
         num_stages=3,
     )
-    return out
 
 
 def _reverse(x, w, b, g, dims, needs):
@@ -780,7 +782,6 @@ def _run(self, weight, kernel_size, bias, stride, padding, dilation, out):
 
     if (
         x.dtype != torch.float64
-        and dims[:6] == (1, 1, 1, 1, 0, 0)
         and out is None
         and torch.is_grad_enabled()
         and any(t is not None and t.requires_grad for t in (x, weight, bias))
