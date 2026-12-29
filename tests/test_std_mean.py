@@ -1048,6 +1048,7 @@ def test_kunlun_std_mean_backward_group_layout_fp64(
         ((3, 17, 13), (0, 2), torch.float32),
         ((5, 73), 1, torch.complex64),
         ((32, 64, 128), 1, torch.complex64),
+        ((3, 17, 13), (0, 2), torch.complex64),
     ],
 )
 def test_vtc_std_mean(shape, dim, dtype):

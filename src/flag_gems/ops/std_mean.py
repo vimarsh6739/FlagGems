@@ -683,7 +683,7 @@ def _std_mean_strided_complex_kernel(
     inp,
     out_std,
     out_mean,
-    N,
+    N: tl.constexpr,
     denominator,
     denominator_low_bits,
     denominator_high_bits,
@@ -2349,9 +2349,11 @@ def _reverse_moments(x, dims, n, denom, saved):
                 True,
             )
     else:
-        if complex_input:
-            raise NotImplementedError("Expected a real input")
-        kernel = _std_mean_strided_kernel
+        kernel = (
+            _std_mean_strided_complex_kernel
+            if complex_input
+            else _std_mean_strided_kernel
+        )
         batch = [d for d in range(x.ndim) if d not in dims]
         if max(len(batch), len(dims)) > _MAX_STRIDED_NDIM:
             raise NotImplementedError("Expected at most eight dimensions per group")
