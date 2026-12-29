@@ -4,6 +4,9 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
+
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -116,3 +119,54 @@ def diagonal_scatter(input, src, offset=0, dim1=0, dim2=1):
     for i, p in enumerate(perm):
         inv_perm[p] = i
     return output.permute(inv_perm).contiguous()
+
+
+class _DiagonalScatterVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, src, offset, d1, d2):
+        y = diagonal_scatter(x, src, offset, d1, d2)
+        ctx.geometry = (src.shape, offset, d1 % x.ndim, d2 % x.ndim)
+        return y
+
+    @staticmethod
+    def backward(ctx, grad):
+        shape, offset, d1, d2 = ctx.geometry
+        need_x, need_src = ctx.needs_input_grad[:2]
+        order = [i for i in range(grad.ndim) if i not in (d1, d2)] + [d1, d2]
+        inverse = [order.index(i) for i in range(len(order))]
+        # The primal starts with a private copy of x. Ordinary overwritten
+        # stores consume the corresponding output cotangents. The shadow
+        # left after reverse belongs to the initial contents of that copy.
+        shadow = (
+            grad.resolve_neg()
+            .permute(order)
+            .clone(memory_format=torch.contiguous_format)
+        )
+        src = grad.new_zeros(shape)
+        ds = torch.zeros_like(src) if need_src else None
+        if src.numel():
+            out = torch.zeros_like(shadow)
+            initial = (
+                vtc.Duplicated(out, shadow)
+                if need_x
+                else vtc.DuplicatedNoNeed.from_seed(shadow)
+            )
+            source = vtc.Duplicated(src, ds) if need_src else vtc.Const(src)
+            reverse = vtc.autodiff(
+                scatter_diag_kernel,
+                fast_math=True,
+                zeroed_grad_args=("src_ptr",) if need_src else (),
+            )
+            h, w = shadow.shape[-2:]
+            grid = (triton.cdiv(src.numel(), 1024),)
+            with torch_device_fn.device(grad.device):
+                reverse[grid](
+                    initial, source, w, h * w, offset, shape[-1], src.numel(), 1024
+                )
+        return shadow.permute(inverse) if need_x else None, ds, None, None, None
+
+
+def diagonal_scatter_vtc(input, src, offset=0, dim1=0, dim2=1):
+    if input.dtype != src.dtype or not input.is_floating_point():
+        raise TypeError("Expected matching real floating inputs")
+    return _DiagonalScatterVTC.apply(input, src, offset, dim1, dim2)

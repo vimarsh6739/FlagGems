@@ -171,3 +171,36 @@ def test_diagonal_scatter_backward_use_gems_entry():
 
     utils.gems_assert_equal(res_input, ref_input)
     utils.gems_assert_equal(res_src, ref_src)
+
+
+@pytest.mark.parametrize(
+    "offset,d1,d2", [(1, 1, 2), (-3, 2, 0), (0, 0, 1), (47, -2, -1)]
+)
+@pytest.mark.parametrize("active", [(0,), (1,), (0, 1)])
+def test_vtc_diagonal_scatter(offset, d1, d2, active):
+    from flag_gems.ops.diagonal_scatter import diagonal_scatter_vtc
+
+    torch.manual_seed(920)
+    x = torch.randn(13, 5, 41, device=flag_gems.device)
+    src = torch.randn(x.diagonal(offset, d1, d2).shape, device=x.device)
+    args = (x, src)
+    before = [t.clone() for t in args]
+    ref = [t.cpu().double().requires_grad_() for t in args]
+    z = torch.diagonal_scatter(*ref, offset, d1, d2)
+    pts = [args[i].requires_grad_() for i in active]
+    y = diagonal_scatter_vtc(*args, offset, d1, d2)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=0, atol=0)
+    seed = torch.randn_like(y)
+    old = seed.clone()
+    want = torch.autograd.grad(z, [ref[i] for i in active], seed.cpu().double())
+    for g in (seed, torch.zeros_like(seed), seed):
+        grads = torch.autograd.grad(y, pts, g, retain_graph=True)
+        for a, b in zip(grads, want):
+            torch.testing.assert_close(
+                a.cpu(),
+                b.float() if g is seed else torch.zeros_like(b, dtype=a.dtype),
+                rtol=0,
+                atol=0,
+            )
+    assert torch.equal(seed, old)
+    assert all(torch.equal(a, z0) for a, z0 in zip(args, before))
