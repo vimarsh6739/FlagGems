@@ -113,6 +113,20 @@ def _reflector_vjp(a, tau, other, grad, left, transpose, needs, selected=False):
         for p in (a, tau)
     ):
         x = _private(x)
+    if selected:
+        fn = None
+        if m <= 128 and n <= 128 and left:
+            fn, grid, opts = (
+                _householder_left_fused_kernel,
+                (batch,),
+                dict(
+                    BLOCK_M=triton.next_power_of_2(m), BLOCK_N=triton.next_power_of_2(n)
+                ),
+            )
+        if fn is not None:
+            return _inplace_vjp(
+                fn.jit_function, grid, opts, x, a, tau, bound, g, da, dt, need_c, order
+            )
     fn = _reflect
     grid = (batch,)
     rows, cols = (m, n) if left else (n, m)
@@ -160,6 +174,33 @@ def _reflector_vjp(a, tau, other, grad, left, transpose, needs, selected=False):
 def ormqr_backward(a, tau, other, grad, left, transpose):
     with torch_device_fn.device(a.device):
         return _reflector_vjp(a, tau, other, grad, left, transpose, (True, True, True))
+
+
+def _inplace_vjp(fn, grid, opts, x, a, tau, bound, g, da, dt, need_c, order):
+    # Primal stores cover only the trailing submatrix. Seed the whole
+    # private in/out shadow so the unchanged prefix flows through.
+    m, n = x.shape[-2:]
+    args = (m, n)
+    strides = (
+        m * n,
+        *x.stride()[-2:],
+        math.prod(a.shape[-2:]),
+        *a.stride()[-2:],
+        tau.shape[-1],
+    )
+    states = [_private(x)]
+    for j in order[:-1]:
+        y = _private(states[-1])
+        fn[grid](y, a, tau, *args, j, *strides, **opts)
+        states.append(y)
+    active = tuple(
+        k for k, v in zip(("input_ptr", "tau_ptr"), (da, dt)) if v is not None
+    )
+    for r, (j, point) in enumerate(zip(reversed(order), reversed(states))):
+        vtc.autodiff(fn, fast_math=True, zeroed_grad_args=active if r == 0 else ())[
+            grid
+        ](vtc.Duplicated(point, g), *bound, *args, j, *strides, **opts)
+    return da, dt, g if need_c else None
 
 
 logger = logging.getLogger(__name__)

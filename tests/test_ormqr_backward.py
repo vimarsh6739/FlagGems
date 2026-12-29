@@ -523,7 +523,11 @@ def test_backward_private_buffer_does_not_mutate_caller(
 @pytest.mark.ormqr
 @pytest.mark.ormqr_backward
 @pytest.mark.parametrize(
-    "left,tiled,standalone", [pytest.param(True, False, True, id="replay")]
+    "left,tiled,standalone",
+    [
+        pytest.param(True, False, True, id="replay"),
+        pytest.param(True, False, False, id="left"),
+    ],
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_vtc_householder(left, tiled, standalone, dtype):
