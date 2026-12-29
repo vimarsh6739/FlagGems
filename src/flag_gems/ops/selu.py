@@ -39,7 +39,8 @@ def selu_kernel(x_ptr, y_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     scale = 1.0507009873554804934193349852946
 
     zero = 0.0
-    x_neg = tl.minimum(x_f32, zero)  # clamp to non-positive to avoid exp overflow
+    # The negative branch owns zero and positive lanes cannot overflow.
+    x_neg = tl.where(x_f32 <= zero, x_f32, zero)
     neg_part = alpha * (tl.exp(x_neg) - 1.0)
     out_f32 = tl.where(x_f32 > 0.0, x_f32, neg_part)
     out_f32 = scale * out_f32
@@ -76,3 +77,9 @@ def selu(*args, **kwargs):
     with torch_device_fn.device(x_contig.device):
         selu_kernel[grid](x_contig, y, n_elements, BLOCK_SIZE=BLOCK_SIZE)
     return y
+
+
+def primal_vjp(grad, x):
+    from flag_gems.utils.vtc_experimental import unary_vjp
+
+    return unary_vjp(selu_kernel, grad, x)
