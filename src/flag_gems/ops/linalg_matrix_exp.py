@@ -19,6 +19,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops.exp import exp, exp_func
 from flag_gems.ops.matrix_exp_backward import _extract_kernel
@@ -118,7 +119,8 @@ def _matrix_exp_small_kernel(
     s = tl.maximum(tl.ceil(tl.log2(norm / THETA)), 0.0)
     s = tl.minimum(s, 4096.0)
     s = tl.where(norm != norm, 0.0, s)
-    s_i = s.to(tl.int32)
+    # Make the existing cap visible after the cast for reverse loop sizing.
+    s_i = tl.minimum(s.to(tl.int32), 4096)
     scale = tl.exp2(-s)
 
     a_s = a * scale
@@ -653,6 +655,30 @@ def linalg_matrix_exp_backward(A, grad):
 
     if n == 1:
         return pointwise_vjp(exp_func, grad, A)[0]
+
+    if n <= _MATRIX_EXP_SMALL_N_MAX and runtime_device.vendor_name != "metax":
+        point = a_flat.contiguous()
+        seed = g_flat.contiguous()
+        result = torch.zeros_like(point)
+        coeff = _get_t18_coeff(A.dtype, A.device)
+        reverse = vtc.autodiff(
+            _matrix_exp_small_kernel.jit_function,
+            fast_math=True,
+            zeroed_grad_args=("A",),
+        )
+        # Bound temporary storage for the 4096-step worst case.
+        with torch_device_fn.device(A.device):
+            for x, dx, g in zip(point.split(16), result.split(16), seed.split(16)):
+                reverse[(len(x),)](
+                    vtc.Duplicated(x, dx),
+                    vtc.DuplicatedNoNeed.from_seed(g),
+                    vtc.Const(coeff),
+                    n,
+                    _THETA_18[A.dtype],
+                    BLOCK_N=16,
+                    num_warps=1,
+                )
+        return result.reshape(orig_shape)
 
     dtype = A.dtype
     device = A.device

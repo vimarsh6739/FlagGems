@@ -141,7 +141,7 @@ def test_linalg_matrix_exp_backward_no_grad_input(dtype):
 
 @pytest.mark.linalg_matrix_exp_backward
 @pytest.mark.parametrize("dtype", MATRIX_EXP_BACKWARD_DTYPES)
-@pytest.mark.parametrize("batch,n", [(3, 1)])
+@pytest.mark.parametrize("batch,n", [(3, 1), (3, 5), (17, 8), (3, 16)])
 def test_vtc_matrix_exp(batch, n, dtype):
     torch.manual_seed(42)
     x = _scaled_randn((batch, n, n), dtype).transpose(-2, -1)
