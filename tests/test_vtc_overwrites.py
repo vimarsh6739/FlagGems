@@ -111,3 +111,9 @@ def test_vtc_atanh_inplace(dtype):
 )
 def test_vtc_asinh_inplace(dtype):
     _check("asinh", dtype, *())
+
+
+@pytest.mark.log1p
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_log1p_inplace(dtype):
+    _check("log1p", dtype, *())

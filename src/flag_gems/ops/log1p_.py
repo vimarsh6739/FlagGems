@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc_experimental import overwrite_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -68,3 +69,8 @@ def log1p_(*args, **kwargs):
     with torch_device_fn.device(x.device):
         log1p_kernel_[grid](x, n_elements, BLOCK_SIZE=1024)
     return x
+
+
+def inplace_vjp(grad, x):
+    """Replay the overwritten vector from its pre-mutation point."""
+    return overwrite_vjp(log1p_kernel_, grad, x)
