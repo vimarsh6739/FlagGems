@@ -269,6 +269,30 @@ def test_addbmm_backward_fused_kernel_count():
         for event in prof.key_averages()
         if event.device_time_total > 0
     ]
-    backward = [(name, count) for name, count in launches if "addbmm_backward" in name]
+    backward = [
+        (name, count) for name, count in launches if "revdiffe_addbmm_kernel" in name
+    ]
     assert len(backward) == 1 and backward[0][1] == 1, launches
-    assert sum(count for _, count in launches) == 1, launches
+    # Three FP16 inputs are widened, three gradients are narrowed. The
+    # affine linearization point and three fresh shadows are initialized.
+    other = [item for item in launches if item not in backward]
+    assert (
+        sum(n for name, n in other if "FillFunctor" in name or "Memset" in name) == 4
+    ), launches
+    assert sum(n for name, n in other if "copy" in name) == 6, launches
+    assert sum(n for _, n in other) == 10, launches
+
+
+@pytest.mark.addbmm_backward
+def test_addbmm_backward_empty_product():
+    a = torch.empty((2, 3, 0), device=flag_gems.device)
+    b = torch.empty((2, 0, 7), device=flag_gems.device)
+    dy = torch.randn(3, 7, device=a.device)
+    before = dy.clone()
+    args = [x.cpu().double().requires_grad_() for x in (torch.zeros_like(dy), a, b)]
+    ref = torch.addbmm(*args, beta=-0.5)
+    expected = torch.autograd.grad(ref, args, dy.cpu().double())
+    actual = flag_gems.addbmm_backward(dy, a, b, beta=-0.5)
+    for x, y in zip(actual, expected):
+        torch.testing.assert_close(x.cpu(), y.float())
+    torch.testing.assert_close(before, dy, rtol=0, atol=0)
