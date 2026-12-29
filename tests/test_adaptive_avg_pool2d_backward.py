@@ -46,3 +46,22 @@ def test_adaptive_avg_pool2d_backward(shape, output_size, dtype):
     utils.gems_assert_close(
         actual, expected, dtype, reduce_dim=output_size[0] * output_size[1]
     )
+
+
+@pytest.mark.adaptive_avg_pool2d_backward
+@pytest.mark.parametrize("size", [(3, 7), (21, 31)])
+def test_adaptive_avg_pool2d_vtc_windows(size):
+    x = torch.randn((2, 3, 13, 15), device=flag_gems.device)
+    ref = x.cpu().double().requires_grad_()
+    y = flag_gems.adaptive_avg_pool2d(x, size)
+    gold = torch.nn.functional.adaptive_avg_pool2d(ref, size)
+    torch.testing.assert_close(y.cpu(), gold.float())
+    g = torch.randn_like(y)
+    before = g.clone()
+    for seed in (g, torch.zeros_like(g), g):
+        dx = flag_gems._adaptive_avg_pool2d_backward(seed, x)
+        (expected,) = torch.autograd.grad(
+            gold, ref, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(dx.cpu(), expected.float())
+        assert torch.equal(g, before)
