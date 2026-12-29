@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.codegen_config_utils import get_codegen_config
+from flag_gems.utils.vtc_experimental import overwrite_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +31,9 @@ _BLOCK_SIZE = 1024
 
 
 @triton.jit
-def log_kernel_(x_ptr, n_elements, n_blocks, BLOCK_SIZE: tl.constexpr):
+def log_kernel_(
+    x_ptr, n_elements, n_blocks, BLOCK_SIZE: tl.constexpr, STEPS: tl.constexpr
+):
     pid = tl.program_id(axis=0)
     num_programs = tl.num_programs(axis=0)
     # Grid-stride loop. The caller caps the grid at the backend's maximum grid
@@ -41,9 +44,12 @@ def log_kernel_(x_ptr, n_elements, n_blocks, BLOCK_SIZE: tl.constexpr):
     # re-executes the first block. For an in-place op such as log_ that means
     # log is applied twice to those elements (log(log(x)) is NaN for x < 1),
     # so the whole first block came out as NaN.
-    for block_id in range(pid, n_blocks, num_programs):
+    # Keep the original grid stride with a host-known upper bound so
+    # reverse mode can size the per-program scratch for the overwrite.
+    for k in range(STEPS):
+        block_id = pid + k * num_programs
         offsets = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = offsets < n_elements
+        mask = (block_id < n_blocks) & (offsets < n_elements)
 
         x = tl.load(x_ptr + offsets, mask=mask)
         x_f32 = x.to(tl.float32)
@@ -60,7 +66,13 @@ def _launch_log_(x, n_elements):
     max_programs = get_codegen_config().max_grid_size[0]
     grid = (min(n_blocks, max_programs),)
     with torch_device_fn.device(x.device):
-        log_kernel_[grid](x, n_elements, n_blocks, BLOCK_SIZE=_BLOCK_SIZE)
+        log_kernel_[grid](
+            x,
+            n_elements,
+            n_blocks,
+            BLOCK_SIZE=_BLOCK_SIZE,
+            STEPS=triton.cdiv(n_blocks, grid[0]),
+        )
 
 
 def log_(*args, **kwargs):
@@ -99,3 +111,17 @@ def log_(*args, **kwargs):
 
     _launch_log_(x, n_elements)
     return x
+
+
+def inplace_vjp(grad, x):
+    """Replay the overwritten vector from its pre-mutation point."""
+    blocks = triton.cdiv(x.numel(), _BLOCK_SIZE)
+    grid = (min(blocks, get_codegen_config().max_grid_size[0]),)
+    return overwrite_vjp(
+        log_kernel_,
+        grad,
+        x,
+        blocks,
+        grid=grid,
+        STEPS=triton.cdiv(blocks, grid[0]) if blocks else 0,
+    )

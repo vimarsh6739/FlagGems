@@ -117,3 +117,20 @@ def test_vtc_asinh_inplace(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_log1p_inplace(dtype):
     _check("log1p", dtype, *())
+
+
+@pytest.mark.log
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_log_inplace(dtype):
+    _check("log", dtype, *())
+
+
+@pytest.mark.log
+def test_vtc_log_inplace_capped_grid(monkeypatch):
+    from types import SimpleNamespace
+
+    mod = import_module("flag_gems.ops.log_")
+    monkeypatch.setattr(
+        mod, "get_codegen_config", lambda: SimpleNamespace(max_grid_size=(2,))
+    )
+    _check("log", torch.float32)
