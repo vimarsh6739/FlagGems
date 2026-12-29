@@ -380,3 +380,14 @@ def bce_sum_vjp(grad_output, x, target):
     return _probability_vjp(
         _binary_cross_entropy_sum_kernel, grad_output, x, target, reduced=True
     )
+
+
+def bce_weight_sum_vjp(grad_output, x, target, weight):
+    return _probability_vjp(
+        _binary_cross_entropy_weighted_sum_kernel,
+        grad_output,
+        x,
+        target,
+        weight,
+        reduced=True,
+    )
