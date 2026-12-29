@@ -541,7 +541,7 @@ def test_select_plan_cache_is_bounded(monkeypatch):
     assert len(cache) == module._MAX_CACHED_SELECT_PLANS
 
 
-@pytest.mark.parametrize("layout", ["dense", "expanded"])
+@pytest.mark.parametrize("layout", ["dense", "expanded", "transpose", "offset"])
 @pytest.mark.parametrize("active", [(0,), (1,), (0, 1)])
 def test_vtc_select_scatter(layout, active):
     from flag_gems.ops.select_scatter import select_scatter_vtc

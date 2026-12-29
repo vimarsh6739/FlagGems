@@ -344,9 +344,7 @@ class _SelectScatterVTC(torch.autograd.Function):
         ctx.layout = None
         if not dense:
             expanded = has_internal_overlapping(inp) == MemOverlap.Yes
-            if not expanded:
-                raise NotImplementedError("Expected dense or expanded input")
-            ctx.copy = None
+            ctx.copy = None if expanded else copy_storage_kernel
             ctx.layout = (
                 out.untyped_storage().nbytes() // out.element_size(),
                 out.stride(),
