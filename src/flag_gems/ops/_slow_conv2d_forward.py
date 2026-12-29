@@ -755,7 +755,10 @@ def _launch_forward(x, weight, bias, out, dims, needs=None):
 
     block_m, warps, stages = _fwd_tile(m, c_out, is_fp32)
     grid = (triton.cdiv(m, block_m), triton.cdiv(c_out, block_n))
-    _conv2d_fwd_dot_kernel[grid](
+    return conv_launch(
+        _conv2d_fwd_dot_kernel,
+        grid,
+        needs,
         x,
         wp,
         b_arg,
@@ -795,7 +798,6 @@ def _launch_forward(x, weight, bias, out, dims, needs=None):
         num_warps=warps,
         num_stages=stages,
     )
-    return out
 
 
 def _forward(x, weight, bias, dims, out=None):
@@ -983,11 +985,7 @@ class _SlowConv2dForward(torch.autograd.Function):
         x, weight, bias = ctx.saved_tensors
         if grad_out is None:
             return None, None, None, None
-        if (
-            x.dtype != torch.float64
-            and runtime.device.vendor_name != "ascend"
-            and ctx.dims[:6] == (1, 1, 1, 1, 0, 0)
-        ):
+        if x.dtype != torch.float64 and runtime.device.vendor_name != "ascend":
             return (*_reverse(x, weight, bias, grad_out, ctx.dims, ctx.needs), None)
         gx, gw, gb = _backward(x, weight, bias, grad_out, ctx.dims, ctx.needs)
         return gx, gw, gb, None
