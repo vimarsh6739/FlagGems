@@ -1625,8 +1625,8 @@ def rnn_tanh_packed_forward_step_vector_kernel(
     row_offset,
     active_batch,
     max_batch,
-    input_size,
-    hidden_size,
+    input_size: tl.constexpr,
+    hidden_size: tl.constexpr,
     input_stride_row,
     input_stride_i,
     weight_ih_stride_h,
@@ -1677,7 +1677,11 @@ def rnn_tanh_packed_forward_step_vector_kernel(
                     dropout_base + (row_offset + batch_idx) * input_size + i_offs
                 )
                 keep = tl.rand(dropout_seed, random_offsets) > dropout_p
-                x = tl.where(keep & i_mask, x / (1.0 - dropout_p), 0.0)
+                x = tl.where(
+                    keep & i_mask,
+                    x / (tl.where(dropout_p < 1.0, 1.0 - dropout_p, 1.0)),
+                    0.0,
+                )
             w = tl.load(
                 weight_ih_ptr
                 + h_offs[:, None] * weight_ih_stride_h
@@ -3064,7 +3068,7 @@ def _launch_packed_forward(
                         HAS_BIAS=has_biases,
                         APPLY_DROPOUT=apply_dropout,
                         BLOCK_H=64,
-                        num_warps=4,
+                        num_warps=1,
                     )
         layer_outputs.append(layer_output)
         current_input = layer_output
@@ -3640,6 +3644,90 @@ class RnnTanhFunction(torch.autograd.Function):
         )
 
 
+def _packed_vjp(ctx, go, gh, data, hx, params, layers, previous):
+    # Each stored pre-step state is already part of the original node.
+    # Supply only the active rows to a single in-place pullback. The
+    # remaining hidden-state gradients must carry through untouched.
+    directions = ctx.directions
+    width = 4 if ctx.has_biases else 2
+    h = hx.shape[-1]
+    work = _rnn_point(gh).clone()
+    g = _rnn_point(go)
+    dparams = [None] * len(params)
+    for layer in reversed(range(ctx.num_layers)):
+        x = _rnn_point(data if layer == 0 else layers[layer - 1])
+        dx = _rnn_grad(x, layer > 0 or ctx.needs_input_grad[0])
+        rows, i = x.shape
+        apply_dropout = ctx.train and ctx.dropout > 0.0 and layer > 0
+        base_rng = ctx.dropout_offset + (layer - 1) * rows * i
+        meta = dict(HAS_BIAS=ctx.has_biases, APPLY_DROPOUT=apply_dropout)
+        for direction in range(directions):
+            state = layer * directions + direction
+            base = state * width
+            u, w, p, q = map(
+                _rnn_point, _unpack_state_params(params, state, ctx.has_biases)
+            )
+            points = (u, w, p, q)[:width]
+            dparams[base : base + width] = [
+                _rnn_grad(a, use)
+                for a, use in zip(points, ctx.needs_input_grad[8 + base :])
+            ]
+            du, dw, dp, dq = _unpack_state_params(dparams, state, ctx.has_biases)
+            strides = (p.stride(0), q.stride(0)) if ctx.has_biases else (0, 0)
+            steps = range(len(ctx.batch_sizes_host))
+            for count, j in enumerate(steps if direction else reversed(steps)):
+                b = ctx.batch_sizes_host[j]
+                start = ctx.row_offsets[j]
+                seg = slice(start, start + b)
+                prev = previous[state][seg].clone()
+                dprev = work[state, :b]
+                operands = (
+                    (x[seg], dx[seg] if dx is not None else None),
+                    (prev, dprev),
+                    (u, du),
+                    (w, dw),
+                    (p, dp),
+                    (q, dq),
+                )
+                sizes = (
+                    0,
+                    b,
+                    b,
+                    i,
+                    h,
+                    *x.stride(),
+                    *u.stride(),
+                    *w.stride(),
+                    *strides,
+                    h * directions,
+                    0,
+                    direction,
+                    ctx.dropout,
+                    ctx.dropout_seed,
+                    base_rng + start * i,
+                )
+                accumulated = ["hidden_ptr"]
+                if direction:
+                    accumulated.append("input_ptr")
+                if count:
+                    accumulated.extend(
+                        ("weight_ih_ptr", "weight_hh_ptr", "bias_ih_ptr", "bias_hh_ptr")
+                    )
+                seed = vtc.DuplicatedNoNeed.from_seed(g[seg])
+                tmp = torch.zeros_like(prev)
+                _dense_launch(
+                    rnn_tanh_packed_forward_step_vector_kernel,
+                    (b,),
+                    operands,
+                    (seed, vtc.Duplicated(tmp, torch.zeros_like(tmp))),
+                    sizes,
+                    dict(meta, BLOCK_H=64, num_warps=1),
+                    accumulated=accumulated,
+                )
+        g = dx
+    return g, work if ctx.needs_input_grad[2] else None, dparams
+
+
 class RnnTanhDataFunction(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -3699,24 +3787,43 @@ class RnnTanhDataFunction(torch.autograd.Function):
         params = saved[2:param_end]
         layer_outputs = saved[param_end:layer_end]
         previous_states = saved[layer_end:]
-        grad_data, grad_hx, grad_params = _launch_packed_backward(
-            grad_output,
-            grad_hidden,
-            data,
-            ctx.batch_sizes_host,
-            ctx.row_offsets,
-            hx,
-            params,
-            layer_outputs,
-            previous_states,
-            ctx.has_biases,
-            ctx.num_layers,
-            ctx.dropout,
-            ctx.train,
-            ctx.bidirectional,
-            ctx.dropout_seed,
-            ctx.dropout_offset,
+        widths = (data.shape[-1], *(layer.shape[-1] for layer in layer_outputs[:-1]))
+        use_dot = (
+            any(16 <= i <= 256 for i in widths)
+            and 16 <= hx.shape[-1] <= 256
+            and data.dtype != torch.bfloat16
         )
+        if not use_dot and runtime.device.vendor_name != "ascend":
+            with runtime.torch_device_fn.device(data.device):
+                grad_data, grad_hx, grad_params = _packed_vjp(
+                    ctx,
+                    grad_output,
+                    grad_hidden,
+                    data,
+                    hx,
+                    params,
+                    layer_outputs,
+                    previous_states,
+                )
+        else:
+            grad_data, grad_hx, grad_params = _launch_packed_backward(
+                grad_output,
+                grad_hidden,
+                data,
+                ctx.batch_sizes_host,
+                ctx.row_offsets,
+                hx,
+                params,
+                layer_outputs,
+                previous_states,
+                ctx.has_biases,
+                ctx.num_layers,
+                ctx.dropout,
+                ctx.train,
+                ctx.bidirectional,
+                ctx.dropout_seed,
+                ctx.dropout_offset,
+            )
         return (
             grad_data,
             None,
