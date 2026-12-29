@@ -50,6 +50,7 @@ def adaptive_max_pool2d_forward_kernel(
     # Meta-parameters for tiling
     BLOCK_H: tl.constexpr,
     BLOCK_W: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     pid_nc = tl.program_id(0)
     pid_hw = tl.program_id(1)
@@ -69,46 +70,47 @@ def adaptive_max_pool2d_forward_kernel(
 
     input_base_ptr = input_ptr + n_idx * in_stride_n + c_idx * in_stride_c
 
-    # Compute adaptive pooling window boundaries for each output position
-    # start_h = floor(out_h_idx * in_h / out_h)
-    # end_h = ceil((out_h_idx + 1) * in_h / out_h)
-    h_start = (h_out_offsets[:, None] * in_h) // out_h
-    h_end = ((h_out_offsets[:, None] + 1) * in_h + out_h - 1) // out_h
-    w_start = (w_out_offsets[None, :] * in_w) // out_w
-    w_end = ((w_out_offsets[None, :] + 1) * in_w + out_w - 1) // out_w
+    if not REUSE_INDEX:
+        # Compute adaptive pooling window boundaries for each output position
+        # start_h = floor(out_h_idx * in_h / out_h)
+        # end_h = ceil((out_h_idx + 1) * in_h / out_h)
+        h_start = (h_out_offsets[:, None] * in_h) // out_h
+        h_end = ((h_out_offsets[:, None] + 1) * in_h + out_h - 1) // out_h
+        w_start = (w_out_offsets[None, :] * in_w) // out_w
+        w_end = ((w_out_offsets[None, :] + 1) * in_w + out_w - 1) // out_w
 
-    # The largest adaptive window is at most ceil(input / output) + 1.
-    max_window_h = tl.cdiv(in_h, out_h) + 1
-    max_window_w = tl.cdiv(in_w, out_w) + 1
-    for kh in range(0, max_window_h):
-        for kw in range(0, max_window_w):
-            h_in = h_start + kh
-            w_in = w_start + kw
+        # The largest adaptive window is at most ceil(input / output) + 1.
+        max_window_h = tl.cdiv(in_h, out_h) + 1
+        max_window_w = tl.cdiv(in_w, out_w) + 1
+        for kh in range(0, max_window_h):
+            for kw in range(0, max_window_w):
+                h_in = h_start + kh
+                w_in = w_start + kw
 
-            # Check if within the adaptive window
-            in_window_mask = (kh < (h_end - h_start)) & (kw < (w_end - w_start))
-            in_mask = (
-                in_window_mask
-                & (h_in >= 0)
-                & (h_in < in_h)
-                & (w_in >= 0)
-                & (w_in < in_w)
-            )
+                # Check if within the adaptive window
+                in_window_mask = (kh < (h_end - h_start)) & (kw < (w_end - w_start))
+                in_mask = (
+                    in_window_mask
+                    & (h_in >= 0)
+                    & (h_in < in_h)
+                    & (w_in >= 0)
+                    & (w_in < in_w)
+                )
 
-            input_offset = h_in * in_stride_h + w_in * in_stride_w
-            current_val = tl.load(
-                input_base_ptr + input_offset, mask=in_mask, other=min_val
-            )
-            current_idx = h_in * in_w + w_in
+                input_offset = h_in * in_stride_h + w_in * in_stride_w
+                current_val = tl.load(
+                    input_base_ptr + input_offset, mask=in_mask, other=min_val
+                )
+                current_idx = h_in * in_w + w_in
 
-            # ATen keeps the first equal maximum but the last encountered NaN.
-            is_new_max = (
-                (current_val > max_val_acc)
-                | (current_val != current_val)
-                | (max_idx_acc < 0)
-            ) & in_mask
-            max_val_acc = tl.where(is_new_max, current_val, max_val_acc)
-            max_idx_acc = tl.where(is_new_max, current_idx, max_idx_acc)
+                # ATen keeps the first equal maximum but the last encountered NaN.
+                is_new_max = (
+                    (current_val > max_val_acc)
+                    | (current_val != current_val)
+                    | (max_idx_acc < 0)
+                ) & in_mask
+                max_val_acc = tl.where(is_new_max, current_val, max_val_acc)
+                max_idx_acc = tl.where(is_new_max, current_idx, max_idx_acc)
 
     out_base_ptr = output_ptr + pid_nc * out_h * out_w
     indices_base_ptr = indices_ptr + pid_nc * out_h * out_w
@@ -122,8 +124,13 @@ def adaptive_max_pool2d_forward_kernel(
     )
 
     out_mask = (out_h_offsets[:, None] < out_h) & (out_w_offsets[None, :] < out_w)
-    tl.store(output_block_ptr, max_val_acc, mask=out_mask)
-    tl.store(indices_block_ptr, max_idx_acc, mask=out_mask)
+    if REUSE_INDEX:
+        max_idx_acc = tl.load(indices_block_ptr, out_mask, other=-1)
+    else:
+        tl.store(indices_block_ptr, max_idx_acc, mask=out_mask)
+    valid = out_mask & (max_idx_acc >= 0) & (max_idx_acc < in_h * in_w)
+    selected = tl.load(input_base_ptr + max_idx_acc, valid, other=min_val)
+    tl.store(output_block_ptr, selected, mask=out_mask)
 
 
 def _parse_output_size(output_size):

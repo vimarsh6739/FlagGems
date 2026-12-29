@@ -47,3 +47,24 @@ def test_adaptive_max_pool2d_backward(shape, output_size, dtype):
     utils.gems_assert_close(
         actual, expected, dtype, reduce_dim=output_size[0] * output_size[1]
     )
+
+
+@pytest.mark.adaptive_max_pool2d_backward
+@pytest.mark.parametrize("shape", [(2, 3, 9, 13), (3, 9, 13)])
+def test_vtc_adaptive_2d(shape):
+    x = torch.rand(shape, device=flag_gems.device)
+    x[..., 0, 1] = x[..., 1, 0] = float("nan")
+    x[..., 4:6, 3:5] = 32.0
+    point = x.detach().cpu().double().requires_grad_()
+    value, index = flag_gems.adaptive_max_pool2d(x, (6, 8))
+    gold, idx = torch.nn.functional.adaptive_max_pool2d(
+        point, (6, 8), return_indices=True
+    )
+    torch.testing.assert_close(value.cpu(), gold.float(), equal_nan=True)
+    assert torch.equal(index.cpu(), idx)
+    seed = torch.randn_like(value)
+    for g in (seed, torch.zeros_like(seed), -seed):
+        dx = flag_gems.adaptive_max_pool2d_backward(g, x, index)
+        (want,) = torch.autograd.grad(gold, point, g.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(dx.cpu(), want.float())
+        assert torch.equal(index.cpu(), idx)
