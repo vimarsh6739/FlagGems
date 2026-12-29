@@ -21,6 +21,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.ops import mul, mv
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc_outer import product_launch
 
 logger = logging.getLogger(__name__)
 
@@ -49,15 +50,19 @@ def _outer_dense(
     tl.store(Out + pos, a * b, mask)
 
 
-def _outer_forward(inp, weight):
-    assert inp.ndim == 1 and weight.ndim == 1, "Invalid input"
-    if (
+def _use_dense(inp, weight):
+    return (
         runtime.device.vendor_name == "nvidia"
         and inp.device == weight.device
         and inp.dtype == weight.dtype
         and inp.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
         and not (inp.is_neg() or weight.is_neg())
-    ):
+    )
+
+
+def _outer_forward(inp, weight):
+    assert inp.ndim == 1 and weight.ndim == 1, "Invalid input"
+    if _use_dense(inp, weight):
         m, n = inp.numel(), weight.numel()
         out = torch.empty((m, n), dtype=inp.dtype, device=inp.device)
         count = m * n
@@ -94,7 +99,42 @@ class Outer(torch.autograd.Function):
         return inp_grad, weight_grad
 
 
+class _DenseOuter(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w):
+        ctx.save_for_backward(x, w)
+        return _outer_forward(x, w)
+
+    @staticmethod
+    def backward(ctx, seed):
+        x, w = ctx.saved_tensors
+        dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+        a, b, dy = (t.resolve_neg().contiguous().to(dtype) for t in (x, w, seed))
+        count = dy.numel()
+        block = 256 if count < 65536 else 1024
+        with torch_device_fn.device(x.device):
+            grads = product_launch(
+                _outer_dense,
+                (triton.cdiv(count, block),),
+                ctx.needs_input_grad,
+                a,
+                b,
+                dy,
+                count,
+                b.numel(),
+                a.stride(0),
+                b.stride(0),
+                count >= 2**31,
+                block,
+                num_warps=4,
+            )
+        return tuple(g.to(x.dtype) if g is not None else None for g in grads)
+
+
 def outer(inp, weight):
     if torch.is_grad_enabled() and (inp.requires_grad or weight.requires_grad):
+        if _use_dense(inp, weight):
+            return _DenseOuter.apply(inp, weight)
+        # The independent broadcast-mul route does not call _outer_dense.
         return Outer.apply(inp, weight)
     return _outer_forward(inp, weight)

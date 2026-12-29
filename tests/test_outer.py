@@ -70,3 +70,31 @@ def test_outer(M, N, dtype):
     res_in1_grad, res_in2_grad = torch.autograd.grad(res_out, (inp1, inp2), out_grad)
     utils.gems_assert_close(res_in1_grad, ref_in1_grad, dtype, reduce_dim=N)
     utils.gems_assert_close(res_in2_grad, ref_in2_grad, dtype, reduce_dim=M)
+
+
+@pytest.mark.outer
+@pytest.mark.parametrize("needs", [(True, True), (True, False), (False, True)])
+def test_outer_vtc_strided(needs):
+    xs = tuple(
+        torch.randn((n, 2), device=flag_gems.device)[:, 1].requires_grad_(need)
+        for n, need in zip((67, 73), needs)
+    )
+    refs = tuple(x.detach().cpu().double().requires_grad_(x.requires_grad) for x in xs)
+    y = flag_gems.outer(*xs)
+    value = torch.outer(*refs)
+    torch.testing.assert_close(y.cpu(), value.float())
+    g = torch.randn_like(y)
+    before = g.clone()
+    for seed in (g, torch.zeros_like(g), g):
+        got = torch.autograd.grad(
+            y, [x for x in xs if x.requires_grad], seed, retain_graph=True
+        )
+        expected = torch.autograd.grad(
+            value,
+            [x for x in refs if x.requires_grad],
+            seed.cpu().double(),
+            retain_graph=True,
+        )
+        for dx, ref in zip(got, expected):
+            torch.testing.assert_close(dx.cpu(), ref.float(), rtol=1e-5, atol=1e-5)
+    assert torch.equal(before, g)
