@@ -4,6 +4,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import tl_extra_shim
@@ -20,6 +21,7 @@ def igamma_kernel_(
     out_ptr,
     n_elements,
     BLOCK_SIZE: tl.constexpr,
+    AD_RECIPROCAL: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
     block_start = pid * BLOCK_SIZE
@@ -88,7 +90,9 @@ def igamma_kernel_(
     fpmin = 1e-30
     b = x_f32 + 1.0 - a_f32
     c = b * 0.0 + 1.0e30
-    d = _pow(b, -1.0)
+    # Active powf has no reverse rule. In the generated specialization
+    # expose this fixed power as a division.
+    d = 1.0 / b if AD_RECIPROCAL else _pow(b, -1.0)
     h = d
 
     # Iterate fixed 60 times
@@ -100,7 +104,7 @@ def igamma_kernel_(
         d = tl.where(tl.abs(d) < fpmin, fpmin, d)
         c = b + an / c
         c = tl.where(tl.abs(c) < fpmin, fpmin, c)
-        d = _pow(d, -1.0)
+        d = 1.0 / d if AD_RECIPROCAL else _pow(d, -1.0)
         delta = c * d
         h = h * delta
         n = n + 1.0
@@ -160,3 +164,50 @@ def igamma_(self, other):
     # Copy result back to self (in-place)
     self.copy_(result)
     return self
+
+
+def inplace_vjp(grad, a, x):
+    """Pull back the positive, finite in-place specialization to x.
+
+    The caller passes the shape parameter from before the overwrite.
+    Its own derivative is unavailable in the hand and torch interfaces.
+    """
+    if (
+        a.device != grad.device
+        or x.device != a.device
+        or a.shape != grad.shape
+        or torch.broadcast_shapes(a.shape, x.shape) != a.shape
+    ):
+        raise ValueError("Expected a broadcast-compatible argument and a matching seed")
+    if (
+        a.dtype != grad.dtype
+        or a.dtype != x.dtype
+        or a.dtype not in (torch.float32, torch.float16, torch.bfloat16)
+    ):
+        raise TypeError("Expected matching real dtypes")
+
+    dx = torch.zeros(a.shape, device=a.device, dtype=torch.float32)
+    n = a.numel()
+    if n:
+        # A non-selected continued fraction can divide by zero.
+        reverse = vtc.autodiff(
+            igamma_kernel_,
+            fast_math=True,
+            strong_zero=True,
+            zeroed_grad_args=("x_ptr",),
+        )
+        with torch_device_fn.device(x.device):
+            reverse[(triton.cdiv(n, 1024),)](
+                vtc.Const(a.contiguous()),
+                vtc.Duplicated(x.expand(a.shape).float().contiguous(), dx),
+                vtc.DuplicatedNoNeed.from_seed(grad.contiguous()),
+                n,
+                BLOCK_SIZE=1024,
+                AD_RECIPROCAL=True,
+            )
+
+    if dx.shape != x.shape:
+        from flag_gems.ops.sum_to_size import sum_to_size
+
+        dx = sum_to_size(dx, x.shape)
+    return dx.to(x.dtype)
