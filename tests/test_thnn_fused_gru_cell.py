@@ -382,3 +382,58 @@ def test_thnn_fused_gru_cell_backward_end_to_end(dtype, with_bias):
             assert actual is None
         else:
             utils.gems_assert_close(actual, expected, dtype)
+
+
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("subset", ["all", "state", "gates"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_vtc_cell(bias, subset, dtype):
+    torch.manual_seed(733)
+    b, n = 9, 149
+    width = n * 3
+    shapes = [(b, width), (b, width), (b, n)] + ([(width,), (width,)] if bias else [])
+    args = [
+        torch.randn(*shape, 2, dtype=dtype, device=flag_gems.device)[
+            ..., 1
+        ].requires_grad_(
+            subset == "all"
+            or (subset == "state" and j == 2)
+            or (subset == "gates" and j != 2)
+        )
+        for j, shape in enumerate(shapes)
+    ]
+    ref = [v.detach().cpu().double().requires_grad_(v.requires_grad) for v in args]
+    result = flag_gems._thnn_fused_gru_cell(*args)
+    assert not result[-1].requires_grad
+    i, h, state = ref[:3]
+    if bias:
+        i = i + ref[3]
+        h = h + ref[4]
+    ir, iz, inn = i.chunk(3, 1)
+    hr, hz, hn = h.chunk(3, 1)
+    r = (ir + hr).sigmoid()
+    z = (iz + hz).sigmoid()
+    u = torch.tanh(inn + r * hn)
+    expected = ((1 - z) * u + z * state, torch.cat((r, z, u, state, hn), 1))
+
+    for x, y in zip(result, expected):
+        torch.testing.assert_close(x.cpu(), y.to(dtype), rtol=3e-6, atol=1e-6)
+    seed = [
+        torch.randn(*result[0].shape, 2, device=args[0].device, dtype=dtype)[..., 1]
+        for _ in result[:-1]
+    ]
+    old = [v.clone() for v in (*args, *result, *seed)]
+    for g in (seed, [torch.zeros_like(t) for t in seed], seed):
+        want = torch.autograd.grad(
+            expected[:-1],
+            [v for v in ref if v.requires_grad],
+            [t.cpu().double() for t in g],
+            retain_graph=True,
+        )
+        got = torch.autograd.grad(
+            result[:-1], [v for v in args if v.requires_grad], g, retain_graph=True
+        )
+        for x, y in zip(got, want):
+            torch.testing.assert_close(x.cpu(), y.to(dtype), rtol=4e-6, atol=1e-6)
+    for x, y in zip((*args, *result, *seed), old):
+        assert torch.equal(x, y)

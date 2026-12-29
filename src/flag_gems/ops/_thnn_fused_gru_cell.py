@@ -19,6 +19,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
@@ -28,6 +29,18 @@ from .copy import copy_
 logger = logging.getLogger(__name__)
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+
+
+@triton.jit
+def _cell_tanh(x):
+    # VTC has a rule for the single precision intrinsic only. Keep the
+    # double exponent nonpositive to avoid overflow at either end.
+    if x.dtype == tl.float64:
+        sign = tl.where(x >= 0.0, 1.0, -1.0).to(tl.float64)
+        e = tl.exp(-2.0 * sign * x)
+        return sign * ((1.0 - e) / (1.0 + e))
+    else:
+        return tl_extra_shim.tanh(x)
 
 
 @libentry()
@@ -150,7 +163,7 @@ def _thnn_fused_gru_cell_kernel(
     reset_gate = tl.sigmoid(reset_gate)
     update_gate = tl.sigmoid(update_gate)
     new_gate = input_new + reset_gate * hidden_new
-    new_gate = tl_extra_shim.tanh(new_gate)
+    new_gate = _cell_tanh(new_gate)
     hy_value = new_gate + update_gate * (hx_value - new_gate)
 
     tl.store(
@@ -285,6 +298,15 @@ def _thnn_fused_gru_cell(
     input_bias: torch.Tensor = None,
     hidden_bias: torch.Tensor = None,
 ):
+    inputs = (input_gates, hidden_gates, hx, input_bias, hidden_bias)
+    if torch.is_grad_enabled() and any(
+        x is not None and x.requires_grad for x in inputs
+    ):
+        return _Cell.apply(*inputs)
+    return _forward(*inputs)
+
+
+def _forward(input_gates, hidden_gates, hx, input_bias, hidden_bias):
     logger.debug("GEMS _THNN_FUSED_GRU_CELL")
     batch_size, hidden_size = _validate_inputs(
         input_gates, hidden_gates, hx, input_bias, hidden_bias
@@ -358,3 +380,74 @@ def _thnn_fused_gru_cell_out(
         out1,
     )
     return out0, out1
+
+
+class _Cell(torch.autograd.Function):
+    """Use the primal operands and the existing workspace in reverse."""
+
+    @staticmethod
+    def forward(ctx, *inputs):
+        outputs = _forward(*inputs)
+        ctx.save_for_backward(*inputs, *outputs[1:])
+        ctx.mark_non_differentiable(outputs[-1])
+        return outputs
+
+    @staticmethod
+    def backward(ctx, dhy, _workspace_grad):
+        saved = ctx.saved_tensors
+        return _cell_vjp(saved[:5], saved[5:], (dhy,), ctx.needs_input_grad)
+
+
+def _cell_vjp(inputs, outputs, seeds, needs):
+    kernel = _thnn_fused_gru_cell_kernel.jit_function
+    batch, hidden = inputs[2].shape
+    # Bias gradients reduce across rows. Use opmath accumulation, and
+    # combined reverse when promotion changes the forward pointer types.
+    reuse = inputs[0].dtype in (torch.float32, torch.float64)
+
+    def prepare(x):
+        return (x if reuse else x.float()).contiguous()
+
+    points = [prepare(v) if v is not None else None for v in inputs]
+    grads = [torch.zeros_like(v) if need else None for v, need in zip(points, needs)]
+    if batch * hidden:
+        args = [
+            (
+                vtc.Duplicated(v, dv)
+                if dv is not None
+                else vtc.Const(v if v is not None else points[0])
+            )
+            for v, dv in zip(points, grads)
+        ]
+        active = tuple(key for key, need in zip(kernel.arg_names, needs) if need)
+        saved = ("workspace",) if reuse else ()
+        reverse = vtc.autodiff(
+            kernel, fast_math=True, zeroed_grad_args=active, saved_output_args=saved
+        )
+        hy = vtc.DuplicatedNoNeed.from_seed(prepare(seeds[0]))
+        workspace = outputs[-1] if reuse else points[0].new_empty(outputs[-1].shape)
+        with torch_device_fn.device(inputs[0].device):
+            block = 256
+            bias = points[3] is not None
+            n = batch * hidden
+            reverse[(triton.cdiv(n, block),)](
+                *args,
+                hy,
+                vtc.Const(workspace),
+                n,
+                hidden,
+                *points[0].stride(),
+                *points[1].stride(),
+                *points[2].stride(),
+                int(bias),
+                int(bias),
+                hidden,
+                1,
+                *workspace.stride(),
+                HAS_BIAS=bias,
+                IS_FP64=points[0].dtype == torch.float64,
+                BLOCK_SIZE=block,
+            )
+    return tuple(
+        dv.to(v.dtype) if dv is not None else None for v, dv in zip(inputs, grads)
+    )
