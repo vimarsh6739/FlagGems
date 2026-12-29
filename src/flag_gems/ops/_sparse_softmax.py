@@ -647,10 +647,12 @@ class _SparseSoftmax(torch.autograd.Function):
         dv = torch.zeros_like(values)
         if cfg["nnz"] > 0:
             if cfg["d"] < cfg["k"]:
-                if cfg["contig"] and not cfg["all_single"] and cfg["group_bw"]:
+                if cfg.get("all_single") and cfg["group_bw"]:
+                    _singleton_backward(grad_out, out_values, dv, values)
+                elif cfg["contig"] and cfg["group_bw"]:
                     _run_backward(cfg, grad_out, out_values, dv, values)
                 else:
-                    # The separate scatter and singleton kernels and
+                    # The separate scatter kernels and
                     # ATen's entry-local negative dimension contract.
                     _case_a_backward(cfg, grad_out, out_values, dv)
             else:
@@ -741,6 +743,22 @@ def _case_a_forward(cfg, values, out_values):
         ACC64=acc64,
     )
     _normalize_kernel[grid](slots, sumbuf, flat_out, total, BLOCK=BLOCK, ACC64=acc64)
+
+
+def _singleton_backward(grad_out, out_values, dv, values):
+    reverse = vtc.autodiff(
+        _ones_kernel,
+        fast_math=True,
+        saved_output_args=("o_ptr",),
+        zeroed_grad_args=("v_ptr",),
+    )
+    nnz = values.numel()
+    reverse[(triton.cdiv(nnz, 1024),)](
+        vtc.Duplicated(values, dv),
+        vtc.Duplicated(out_values, grad_out),
+        nnz,
+        BLOCK=1024,
+    )
 
 
 def _run_backward(cfg, grad_out, out_values, dv, values):

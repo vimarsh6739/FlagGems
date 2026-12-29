@@ -713,3 +713,29 @@ def test_vtc_sparse_softmax_runs(lengths):
         assert torch.equal(values, before)
         assert torch.equal(actual, saved)
         assert torch.equal(seed, old)
+
+
+@pytest.mark.sparse_softmax
+def test_vtc_sparse_softmax_singletons():
+    from flag_gems.ops._sparse_softmax import _plan, _SparseSoftmax
+
+    nnz = 113
+    ids = torch.arange(nnz, device=flag_gems.device).repeat(2, 1)
+    cfg = _plan((nnz, nnz), 2, 1, (), nnz, ids, torch.float32, True)
+    assert cfg["all_single"]
+    values = torch.randn(nnz, device=ids.device, requires_grad=True)
+    before = values.detach().clone()
+    ref = values.detach().double().cpu().requires_grad_()
+    actual = _SparseSoftmax.apply(values, cfg)
+    expected = ref[:, None].softmax(1).flatten()
+    torch.testing.assert_close(actual.cpu(), expected.float(), atol=0, rtol=0)
+    g = torch.randn_like(actual)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        (got,) = torch.autograd.grad(actual, values, seed, retain_graph=True)
+        (want,) = torch.autograd.grad(
+            expected, ref, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(got.cpu(), want.float(), atol=0, rtol=0)
+        assert torch.equal(values, before)
+        assert torch.equal(seed, old)
