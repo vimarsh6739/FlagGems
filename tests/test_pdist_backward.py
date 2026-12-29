@@ -148,3 +148,23 @@ def test_pdist_backward_general(shape, dtype, p):
     res_out = flag_gems._pdist_backward(grad_output, inp, p, pdist_out_gems)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.parametrize("power", [2.0])
+def test_vtc_pdist_schema(power):
+    torch.manual_seed(305)
+    x = torch.randn(9, 79, device=flag_gems.device)
+    x[1] = x[0]
+    x[2, 0] = x[3, 0]
+    a = x.cpu().double().requires_grad_()
+    z = torch.pdist(a, p=power)
+    y = flag_gems._pdist_forward(x, power)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=2e-6, atol=2e-6)
+    seed = torch.randn(*y.shape, 2, device=x.device)[..., 1]
+    before = [v.clone() for v in (x, y, seed)]
+    for g in (seed, torch.zeros_like(seed), seed):
+        got = flag_gems._pdist_backward(g, x, power, y)
+        want = torch.autograd.grad(z, a, g.cpu().double(), retain_graph=True)[0]
+        torch.testing.assert_close(got.cpu(), want.float(), rtol=1e-5, atol=5e-6)
+    for v, v0 in zip((x, y, seed), before):
+        assert torch.equal(v, v0)

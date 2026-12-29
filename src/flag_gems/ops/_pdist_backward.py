@@ -19,87 +19,14 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
+from flag_gems.ops._pdist_forward import _pdist_forward_p2_kernel
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
-
-
-@libentry()
-@triton.jit
-def _pdist_backward_p2_kernel(
-    grad_ptr,
-    x_ptr,
-    pdist_ptr,
-    out_ptr,
-    N,
-    M,
-    stride_x,
-    stride_grad_out,
-    BLOCK_M: tl.constexpr,
-):
-    """Backward kernel for p=2 case."""
-    pid_n = tle.program_id(1)
-    pid_m = tle.program_id(0)
-
-    # Each block computes gradient for one row of x
-    row_offset = pid_n * stride_x
-    x_ptr_row = x_ptr + row_offset
-    out_ptr_row = out_ptr + pid_n * stride_grad_out
-
-    m_offsets = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    m_mask = m_offsets < M
-
-    # Load x[pid_n, :]
-    x_vals = tl.load(x_ptr_row + m_offsets, mask=m_mask, other=0.0).to(tl.float32)
-
-    acc = tl.zeros([BLOCK_M], dtype=tl.float32)
-
-    # For each pair (i, j) where i < j or i > j, compute contribution
-    # pdist output indices: for row i, pairs are (i, i+1), (i, i+2), ..., (i, n-1)
-    # and (0, i), (1, i), ..., (i-1, i) for j < i
-
-    # First: pairs where this row is the first index (i, j) with i < j
-    for j in range(pid_n + 1, N):
-        # Load x[j, :]
-        xj_offset = j * stride_x
-        xj_vals = tl.load(x_ptr + xj_offset + m_offsets, mask=m_mask, other=0.0).to(
-            tl.float32
-        )
-
-        diff = x_vals - xj_vals
-
-        # pdist index for (pid_n, j)
-        pdist_idx = pid_n * N - (pid_n * (pid_n + 1)) // 2 + (j - pid_n - 1)
-        g = tl.load(grad_ptr + pdist_idx).to(tl.float32)
-        dist = tl.load(pdist_ptr + pdist_idx).to(tl.float32)
-
-        # Avoid division by zero: when dist=0 (identical vectors), gradient is 0
-        contrib = tl.where(dist != 0.0, diff * g / dist, 0.0)
-        acc += contrib
-
-    # Second: pairs where this row is the second index (j, i) with j < i
-    for j in range(0, pid_n):
-        # Load x[j, :]
-        xj_offset = j * stride_x
-        xj_vals = tl.load(x_ptr + xj_offset + m_offsets, mask=m_mask, other=0.0).to(
-            tl.float32
-        )
-
-        diff = x_vals - xj_vals
-
-        # pdist index for (j, pid_n)
-        pdist_idx = j * N - (j * (j + 1)) // 2 + (pid_n - j - 1)
-        g = tl.load(grad_ptr + pdist_idx).to(tl.float32)
-        dist = tl.load(pdist_ptr + pdist_idx).to(tl.float32)
-
-        # Avoid division by zero: when dist=0 (identical vectors), gradient is 0
-        contrib = tl.where(dist != 0.0, diff * g / dist, 0.0)
-        acc += contrib
-
-    tl.store(out_ptr_row + m_offsets, acc.to(out_ptr.dtype.element_ty), mask=m_mask)
 
 
 @libentry()
@@ -317,35 +244,59 @@ def _pdist_backward_inf_kernel(
 def _pdist_backward(grad, x, p, pdist):
     """Compute gradient of pdist forward pass."""
     logger.debug("GEMS _PDIST_BACKWARD")
-
     assert x.ndim == 2, "pdist only supports 2D input"
     assert x.dtype == torch.float32, "_pdist_backward only supports float32"
-    N = x.shape[0]
-    M = x.shape[1]
-
+    N, M = x.shape
+    count = N * (N - 1) // 2
     grad = grad.contiguous()
     x = x.contiguous()
     pdist = pdist.contiguous()
-
-    out = torch.empty_like(x)
-
+    if pdist.shape != (count,) or grad.shape != pdist.shape:
+        raise ValueError("Incompatible pair or gradient shape")
+    if count == 0 or M == 0:
+        return torch.zeros_like(x)
     BLOCK_M = min(triton.next_power_of_2(M), 1024)
-    grid = (triton.cdiv(M, BLOCK_M), N)
-
-    with torch_device_fn.device(x.device):
-        if p == 2.0:
-            _pdist_backward_p2_kernel[grid](
-                grad,
-                x,
-                pdist,
+    if p == 2.0:
+        fn = _pdist_forward_p2_kernel
+    else:
+        fn = None
+    if fn is not None:
+        # The squared and powered distances reuse the saved result.
+        # For powers below one, re-evaluate in double to avoid amplifying
+        # cancellation between contributions to the same row.
+        fractional = 0.0 < p < 1.0
+        point = x.double() if fractional else x
+        dx = torch.zeros_like(point)
+        use_saved = not fractional and p not in (0.0, 1.0)
+        rev = vtc.autodiff(
+            fn.jit_function,
+            fast_math=True,
+            strong_zero=True,
+            zeroed_grad_args=("x_ptr",),
+            saved_output_args=("out_ptr",) if use_saved else (),
+        )
+        out = (
+            vtc.Duplicated(pdist, grad.clone())
+            if use_saved
+            else vtc.DuplicatedNoNeed.from_seed(grad.to(point.dtype))
+        )
+        args = (float(p),) if p not in (1.0, 2.0) else ()
+        with torch_device_fn.device(x.device):
+            rev[(count,)](
+                vtc.Duplicated(point, dx),
                 out,
                 N,
                 M,
-                x.stride(0),
-                out.stride(0),
+                *args,
+                point.stride(0),
                 BLOCK_M=BLOCK_M,
             )
-        elif p == 1.0:
+        return dx.to(x.dtype)
+
+    out = torch.empty_like(x)
+    grid = (triton.cdiv(M, BLOCK_M), N)
+    with torch_device_fn.device(x.device):
+        if p == 1.0:
             _pdist_backward_p1_kernel[grid](
                 grad,
                 x,

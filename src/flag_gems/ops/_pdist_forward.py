@@ -33,7 +33,7 @@ def _pdist_forward_p2_kernel(
     x_ptr,
     out_ptr,
     N: tl.constexpr,
-    M,
+    M: tl.constexpr,
     stride_x,
     BLOCK_M: tl.constexpr,
 ):
@@ -85,7 +85,7 @@ def _pdist_forward_p2_kernel(
         diff = xi - xj
         sum_sq += tl.sum(diff * diff)
 
-    dist = tl.sqrt(sum_sq)
+    dist = tl.where(sum_sq == 0.0, 0.0, tl.sqrt(tl.where(sum_sq == 0.0, 1.0, sum_sq)))
     tl.store(out_ptr + pid, dist)
 
 
