@@ -3314,6 +3314,60 @@ def _scatter_linear_reverse(x, index, src, grad, dim, reduce, nx, ns):
         return seed if nx else None, ds
 
 
+def _reverse_product_scan(x, index, src, grad, dim, nx, ns):
+    from flag_gems.utils.kernel_utils import copy_tensor
+
+    with torch_device_fn.device(grad.device):
+        src = pack_operand(src)
+        index = pack_operand(index)
+        dim = dim % x.ndim
+        # This kernel multiplies *into* the initial accumulator, so
+        # it needs both the original base and an independent seed.
+        total = copy_tensor(x, dtype=torch.float32)
+        shadow = copy_tensor(grad, dtype=torch.float32)
+        ds = torch.zeros_like(src) if ns else None
+        if index.numel():
+            positions = vtc.Const(index)
+            source = vtc.Duplicated(src, ds) if ns else vtc.Const(src)
+            result = vtc.Duplicated(total, shadow)
+            fn = scatter_reduce_prod_scan_kernel.jit_function
+            reverse = vtc.autodiff(
+                fn, fast_math=True, zeroed_grad_args=("src_ptr",) if ns else ()
+            )
+            reverse[(total.numel(),)](
+                positions,
+                source,
+                result,
+                None,
+                total.numel(),
+                dim + 5 - x.ndim,
+                False,
+                False,
+                index.size(dim),
+                *_pad5(list(src.stride()), 0),
+                *_pad5(list(index.shape), 1),
+                *_pad5(list(src.shape), 1),
+                *_pad5(list(index.stride()), 0),
+                *_pad5(list(total.shape), 1),
+                *_pad5(list(total.stride()), 0),
+                _scan_block({"scan_shape": index.size(dim)}),
+            )
+        if nx and shadow.dtype != x.dtype:
+            shadow = copy_tensor(shadow, dtype=x.dtype)
+        return shadow if nx else None, ds
+
+
+def scatter_reduce_prod_scan_vtc(
+    inp, dim, index, src, include_self=True, *, materialize_product=False
+):
+    """Explicit scan route. Does not substitute for the CAS implementation."""
+    if not include_self or materialize_product or not 1 <= inp.ndim <= 5:
+        raise NotImplementedError(
+            "Expected an inclusive in-accumulator scan of rank 1 through 5"
+        )
+    return _ScatterReduceVTC.apply(inp, index, src, dim, "prod", True, "prod_scan")
+
+
 class _ScatterReduceVTC(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, index, src, dim, reduce, include, route):
@@ -3331,6 +3385,8 @@ class _ScatterReduceVTC(torch.autograd.Function):
             return restore_scalar_layout(y, x)
         if route in ("gather", "atomic"):
             return _scatter_reduce_rowwise(x, index, src, reduce, include, route)
+        if route == "prod_scan":
+            return _scatter_reduce_prod_scan(x, dim, index, src, include)
         if route == "linear":
             return _scatter_reduce_forward_impl(
                 x, dim, index, src, reduce, include_self=include, _vtc_divide=True
@@ -3348,6 +3404,9 @@ class _ScatterReduceVTC(torch.autograd.Function):
             )
         if ns and route != "scalar" and index.shape != src.shape:
             raise RuntimeError("scatter backward requires src.shape == index.shape")
+        if route == "prod_scan":
+            dx, ds = _reverse_product_scan(x, index, src, grad, dim, nx, ns)
+            return dx, None, ds, None, None, None, None
         if route == "linear":
             dx, ds = _scatter_linear_reverse(x, index, src, grad, dim, reduce, nx, ns)
             return dx, None, ds, None, None, None, None
@@ -3469,6 +3528,7 @@ def scatter_reduce_vtc(inp, dim, index, src, reduce, *, include_self=True):
 
 __all__ = [
     "scatter_reduce_vtc",
+    "scatter_reduce_prod_scan_vtc",
     "scatter_reduce",
     "scatter_reduce_backward",
     "scatter_reduce_",
