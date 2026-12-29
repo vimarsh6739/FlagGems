@@ -19,7 +19,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 
@@ -117,7 +116,7 @@ def test_triu_backward_high_rank_fallback_actually_runs():
     tb = sys.modules["flag_gems.ops.triu_backward"]
     seen = []
 
-    real = tb._triu_bwd_rows_kernel
+    real = tb._reverse_batch
 
     class _Spy:
         def __getitem__(self, grid):
@@ -132,11 +131,11 @@ def test_triu_backward_high_rank_fallback_actually_runs():
     grad = grad.transpose(-1, -2)
     assert not grad.is_contiguous()
 
-    tb._triu_bwd_rows_kernel = _Spy()
+    tb._reverse_batch = _Spy()
     try:
         res_grad = flag_gems.triu_backward(grad, None, 0)
     finally:
-        tb._triu_bwd_rows_kernel = real
+        tb._reverse_batch = real
 
     assert len(seen) == 1, f"expected one fallback launch, got {len(seen)}"
     kernel_shape, kernel_stride = seen[0]
@@ -153,29 +152,14 @@ def test_triu_backward_high_rank_fallback_actually_runs():
 
 
 @pytest.mark.triu_backward
-def test_triu_backward_plan_uses_queried_sm_count():
-    """The launch plan must scale with the device's SM count, not a constant.
-
-    The grid heuristic is sized in waves of SMs. A hard-coded count mis-tunes
-    every device that is not that exact model, so the count now comes from
-    ``torch_device_fn.get_device_properties``. Assert the queried value flows
-    through and that a different count changes the chosen ``ROWS``.
-    """
+def test_triu_backward_reuses_device_configs():
+    """The new schedule uses each of the primal's device-specific tuners."""
     import sys
 
     tb = sys.modules["flag_gems.ops.triu_backward"]
-    device = torch.empty(0, device=flag_gems.device).device
-    try:
-        real_sm = torch_device_fn.get_device_properties(device).multi_processor_count
-    except (AttributeError, NotImplementedError, RuntimeError, TypeError):
-        pytest.skip("Device does not expose a multiprocessor count")
-
-    assert tb._num_sm(device) == real_sm
-    # The plan has to react to the count: a small device needs more rows per
-    # program to stay a few waves wide, a huge one needs fewer.
-    tiny = tb._plan(1 << 20, 1024, 1024, 1)
-    huge = tb._plan(1 << 20, 1024, 1024, 10_000)
-    assert tiny[1] > huge[1], (tiny, huge)
+    for key, tuner in [("triu", tb._reverse), ("triu_batch", tb._reverse_batch)]:
+        configs = flag_gems.runtime.get_tuned_config(key)
+        assert [str(c) for c in tuner.configs] == [str(c) for c in configs]
 
 
 @contextmanager
@@ -274,32 +258,18 @@ def test_triu_backward_keeps_cpu_autograd():
     ],
 )
 def test_triu_backward_grid_decomposition(R, N, ROWS, BLOCK_N):
-    """Folding y into x recovers every (pid_c, pid_r) pair exactly once.
+    """Every matrix tile is covered once, even past CUDA's grid.y limit."""
+    from flag_gems.ops.triu import _batch_grid
 
-    CUDA caps ``gridDim.y`` at 65535 and a free-product leading dimension easily
-    pushes ``cdiv(R, ROWS)`` past it, so both axes are folded onto ``gridDim.x``
-    and the row block is decomposed in-kernel as ``pid % NUM_C`` / ``pid //
-    NUM_C``. This recomputes that mapping on the host for a synthetic large ``R``;
-    it is a pure index check and launches no kernel.
-    """
-    num_c = -(-N // BLOCK_N)
-    num_r = -(-R // ROWS)
-    total = num_c * num_r
-    seen = set()
-    for pid in range(total):
-        pid_c = pid % num_c
-        pid_r = pid // num_c
-        assert 0 <= pid_c < num_c
-        assert 0 <= pid_r < num_r
-        key = (pid_c, pid_r)
-        assert key not in seen, f"block {key} visited twice"
-        seen.add(key)
-    assert len(seen) == total
-    # The whole grid has to fit the x-axis alone.
-    assert total < 2**31
-    # ... and it really would have overflowed grid.y before the fold.
-    if num_r > 65535:
-        assert num_r > 65535
+    for planes, elements in [(R, N), (N, R)]:
+        meta = dict(BATCH_BLOCK_SIZE=ROWS, MN_BLOCK_SIZE=BLOCK_N)
+        nx, ny, nz = _batch_grid(planes, elements, meta)
+        assert nx == -(-planes // ROWS)
+        assert nx < 2**31 and ny <= 65535 and nz <= 65535
+        tiles = -(-elements // BLOCK_N)
+        assert [
+            y + z * ny for z in range(nz) for y in range(ny) if y + z * ny < tiles
+        ] == list(range(tiles))
 
 
 @pytest.mark.triu_backward
@@ -324,14 +294,9 @@ def test_triu_backward_large_row_block_launch(shape, diagonal):
 
 
 @pytest.mark.triu_backward
-def test_triu_backward_wide_noncontiguous_launch(monkeypatch):
-    """Launch more than 65535 column blocks with a partial last block."""
-    import sys
-
-    tb = sys.modules["flag_gems.ops.triu_backward"]
-    # Use small tiles to exercise the grid limit with only a few MiB of data.
+def test_triu_backward_wide_noncontiguous_launch():
+    """A noncontiguous gradient with a partial last tile."""
     block_n = 16
-    monkeypatch.setattr(tb, "_plan", lambda *args: (block_n, 1, 1))
     width = 65535 * block_n + 1
     grad = torch.randn((width, 2), device=flag_gems.device, dtype=torch.float32).t()
     expected = torch.triu(utils.to_reference(grad), 1)

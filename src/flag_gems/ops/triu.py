@@ -71,7 +71,7 @@ def triu_batch_kernel(
     MN_BLOCK_SIZE: tl.constexpr,
 ):
     batch_id = ext.program_id(0)
-    mn_id = ext.program_id(1)
+    mn_id = ext.program_id(1) + ext.program_id(2) * tl.num_programs(1)
     row = batch_id * BATCH_BLOCK_SIZE + tl.arange(0, BATCH_BLOCK_SIZE)[:, None]
     batch_mask = row < batch
     X += row * MN
@@ -85,6 +85,14 @@ def triu_batch_kernel(
     n = cols % N
     y = tl.where(m + diagonal <= n, x, 0.0)
     tl.store(Y + cols, y, mask=mask)
+
+
+def _batch_grid(batch, mn, meta):
+    # Keep the usual grid for small matrices and split larger tile counts
+    # across y and z to respect CUDA's 65535 limit on each axis.
+    planes = triton.cdiv(batch, meta["BATCH_BLOCK_SIZE"])
+    blocks = triton.cdiv(mn, meta["MN_BLOCK_SIZE"])
+    return planes, min(blocks, 65535), triton.cdiv(blocks, 65535)
 
 
 def _check_batch_contiguous(tensor, allow_zero_stride=True):
@@ -161,10 +169,7 @@ def _triu_impl(A, diagonal=0):
         else:
             batch = int(torch.numel(A_input) / M / N)
             B = A_input.view(batch, -1)
-            grid = lambda meta: (
-                triton.cdiv(batch, meta["BATCH_BLOCK_SIZE"]),
-                triton.cdiv(M * N, meta["MN_BLOCK_SIZE"]),
-            )
+            grid = lambda meta: _batch_grid(batch, M * N, meta)
             triu_batch_kernel[grid](B, out, batch, M * N, N, diagonal)
             out = out.view(A.shape)
 
@@ -204,10 +209,7 @@ def triu_(A, diagonal=0):
                 batch = int(torch.numel(A) / M / N)
                 B = A_to_use.view(batch, -1)
                 result_temp_flat = result_temp.view(batch, -1)
-                grid = lambda meta: (
-                    triton.cdiv(batch, meta["BATCH_BLOCK_SIZE"]),
-                    triton.cdiv(M * N, meta["MN_BLOCK_SIZE"]),
-                )
+                grid = lambda meta: _batch_grid(batch, M * N, meta)
                 triu_batch_kernel[grid](B, result_temp_flat, batch, M * N, N, diagonal)
 
         A.copy_(result_temp)
@@ -219,10 +221,7 @@ def triu_(A, diagonal=0):
             else:
                 batch = int(torch.numel(A) / M / N)
                 B = A.view(batch, -1)
-                grid = lambda meta: (
-                    triton.cdiv(batch, meta["BATCH_BLOCK_SIZE"]),
-                    triton.cdiv(M * N, meta["MN_BLOCK_SIZE"]),
-                )
+                grid = lambda meta: _batch_grid(batch, M * N, meta)
                 triu_batch_kernel[grid](B, B, batch, M * N, N, diagonal)
 
     return A
