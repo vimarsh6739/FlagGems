@@ -644,6 +644,8 @@ def test_rnn_tanh_data_dispatch():
         (19, 67, 1, 1, False, 0.0, torch.float32),
         (23, 71, 1, 1, False, 0.0, torch.bfloat16),
         (19, 129, 1, 1, False, 0.0, torch.float32),
+        (31, 128, 1, 1, False, 0.0, torch.float32),
+        (19, 128, 1, 1, False, 0.0, torch.float16),
     ],
 )
 def test_vtc_dense_recurrence(i, h, layers, directions, batch_first, drop, dtype):

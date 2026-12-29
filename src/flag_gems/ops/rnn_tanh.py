@@ -684,6 +684,7 @@ def rnn_tanh_recurrent_persistent_kernel(
     direction: tl.constexpr,
     BLOCK_B: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    TILE_K: tl.constexpr = False,
 ):
     """Consume a precomputed input projection in one recurrent launch.
 
@@ -707,13 +708,14 @@ def rnn_tanh_recurrent_persistent_kernel(
         mask=mask,
         other=0.0,
     ).to(tl.float32)
-    weight_hh = tl.load(
-        weight_hh_ptr
-        + h_offs[:, None] * weight_hh_stride_h0
-        + h_offs[None, :] * weight_hh_stride_h1,
-        mask=h_mask[:, None] & h_mask[None, :],
-        other=0.0,
-    )
+    if not TILE_K:
+        weight_hh = tl.load(
+            weight_hh_ptr
+            + h_offs[:, None] * weight_hh_stride_h0
+            + h_offs[None, :] * weight_hh_stride_h1,
+            mask=h_mask[:, None] & h_mask[None, :],
+            other=0.0,
+        )
 
     for step in range(seq_len):
         t = step if direction == 0 else seq_len - 1 - step
@@ -724,11 +726,23 @@ def rnn_tanh_recurrent_persistent_kernel(
             mask=mask,
             other=0.0,
         ).to(tl.float32)
-        hidden_linear = tl.dot(
-            hidden.to(weight_hh.dtype),
-            tl.trans(weight_hh),
-            input_precision=_DOT_PRECISION,
-        ).to(tl.float32)
+        if TILE_K:
+            hidden_linear = _recurrent_tiles(
+                hidden,
+                weight_hh_ptr,
+                h_offs,
+                hidden_size,
+                weight_hh_stride_h0,
+                weight_hh_stride_h1,
+                BLOCK_B,
+                BLOCK_H,
+            )
+        else:
+            hidden_linear = tl.dot(
+                hidden.to(weight_hh.dtype),
+                tl.trans(weight_hh),
+                input_precision=_DOT_PRECISION,
+            ).to(tl.float32)
         hidden = tl_extra_shim.tanh(input_linear + hidden_linear)
         hidden = tl.where(mask, hidden, 0.0)
         tl.store(
@@ -2211,6 +2225,7 @@ def _launch_forward(
                     direction,
                     BLOCK_B=block_b,
                     BLOCK_H=block_h,
+                    TILE_K=vendor == "nvidia" and input.dtype == torch.float32,
                     num_warps=(
                         1 if vendor == "ascend" else (8 if block_h >= 128 else 4)
                     ),
@@ -3439,6 +3454,40 @@ def _dense_vjp(ctx, go, gh, input, hx, params, layers):
                 accumulated.append("hx_ptr")
             strides = (p.stride(0), q.stride(0)) if ctx.has_biases else (0, 0)
             selected = ctx.schedules[layer]
+            if selected == "split":
+                linear = _projection(x, u, p, q, rng, apply_dropout)
+                need_linear = any(d is not None for d in (dx, du, dp, dq))
+                dlinear = _rnn_grad(linear, need_linear)
+                block = max(16, triton.next_power_of_2(h))
+                _dense_launch(
+                    rnn_tanh_recurrent_persistent_kernel,
+                    (triton.cdiv(b, 16),),
+                    ((hx, dhx), (w, dw), (linear, dlinear)),
+                    (
+                        vtc.DuplicatedNoNeed.from_seed(g),
+                        vtc.DuplicatedNoNeed.from_seed(gh),
+                    ),
+                    (t, b, h, *hx.stride(), *w.stride(), feature, state, direction),
+                    dict(
+                        BLOCK_B=16,
+                        BLOCK_H=block,
+                        TILE_K=True,
+                        num_warps=8,
+                        num_stages=1,
+                    ),
+                    accumulated=accumulated,
+                )
+                if need_linear:
+                    _projection(
+                        x,
+                        u,
+                        p,
+                        q,
+                        rng,
+                        apply_dropout,
+                        (dlinear, dx, du, dp, dq, accumulated),
+                    )
+                continue
             inputs = ((x, dx), (hx, dhx), (u, du), (w, dw), (p, dp), (q, dq))
             scalars = (
                 t,
@@ -3555,7 +3604,7 @@ class RnnTanhFunction(torch.autograd.Function):
         input, hx = saved[:2]
         params = saved[2 : 2 + ctx.param_count]
         layer_outputs = saved[2 + ctx.param_count :]
-        if all(k in ("vector", "dot") for k in ctx.schedules):
+        if all(k in ("vector", "dot", "split") for k in ctx.schedules):
             with runtime.torch_device_fn.device(input.device):
                 grad_input, grad_hx, grad_params = _dense_vjp(
                     ctx, grad_output, grad_hidden, input, hx, params, layer_outputs
