@@ -105,7 +105,7 @@ def logsumexp_kernel_inner(
     output_ptr,
     input_ptr,
     M,
-    N,
+    N: tl.constexpr,
     TILE_N: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
@@ -245,3 +245,30 @@ def special_logsumexp(inp, dim, keepdim=False):
         for d in sorted(sorted_dims, reverse=True):
             result = result.squeeze(d)
     return result
+
+
+def special_logsumexp_primal_vjp(grad, x, saved, dim, keepdim=False):
+    """Single-axis derivative of the special namespace's own kernel."""
+    from flag_gems.ops.logsumexp import _logsumexp_axis_vjp
+
+    if not -x.ndim <= dim < x.ndim:
+        raise IndexError("Dimension out of range")
+    axis = dim % x.ndim
+    if not keepdim:
+        grad = grad.unsqueeze(axis)
+        saved = saved.unsqueeze(axis)
+    shape = (*x.shape[:axis], 1, *x.shape[axis + 1 :])
+    if grad.shape != shape or saved.shape != shape:
+        raise ValueError(
+            "Expected the original special_logsumexp result and matching gradient"
+        )
+    if any(n > 1 for n in x.shape[axis + 1 :]):
+        raise NotImplementedError("Only the innermost kernel is integrated")
+    return _logsumexp_axis_vjp(
+        grad,
+        x,
+        saved,
+        axis,
+        inner=logsumexp_kernel_inner,
+        non_inner=logsumexp_kernel_non_inner,
+    )

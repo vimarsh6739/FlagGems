@@ -153,3 +153,29 @@ def test_special_logsumexp_extreme_mixed(dtype):
     res_out = flag_gems.special_logsumexp(inp, dim=1)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.special_logsumexp
+@pytest.mark.parametrize("dim", [-1])
+def test_special_logsumexp_vtc(dim):
+    from flag_gems.ops.special_logsumexp import (
+        special_logsumexp,
+        special_logsumexp_primal_vjp,
+    )
+
+    x = torch.randn(11, 17, 41, device=flag_gems.device)
+    a = x.cpu().double().requires_grad_()
+    ref = torch.special.logsumexp(a, dim)
+    y = special_logsumexp(x, dim)
+    torch.testing.assert_close(y.cpu(), ref.float())
+    g = torch.randn_like(y)
+    saved = g.clone(), y.clone()
+    for seed in (g, torch.zeros_like(g), g):
+        (dx,) = torch.autograd.grad(ref, a, seed.cpu().double(), retain_graph=True)
+        actual = special_logsumexp_primal_vjp(seed, x, y, dim)
+        torch.testing.assert_close(actual.cpu(), dx.float())
+    assert (
+        torch.equal(g, saved[0])
+        and torch.equal(y, saved[1])
+        and torch.equal(x.cpu().double(), a)
+    )

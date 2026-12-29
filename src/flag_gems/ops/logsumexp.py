@@ -613,7 +613,15 @@ def logsumexp_backward(grad_out, inp, out, dim, keepdim=False):
     return _backward_multi_axis(grad_out, inp, out, normalized)
 
 
-def _logsumexp_axis_vjp(grad, x, y, axis):
+def _logsumexp_axis_vjp(
+    grad,
+    x,
+    y,
+    axis,
+    *,
+    inner=logsumexp_kernel_inner,
+    non_inner=logsumexp_kernel_non_inner,
+):
     x = x.contiguous()
     dx = torch.zeros_like(x)
     if not x.numel():
@@ -622,10 +630,10 @@ def _logsumexp_axis_vjp(grad, x, y, axis):
     k = math.prod(x.shape[axis + 1 :])
     m = x.numel() // (n * k)
     if k == 1:
-        primal = logsumexp_kernel_inner
+        primal = inner
         sizes = (m, n)
     else:
-        primal = logsumexp_kernel_non_inner
+        primal = non_inner
         sizes = (m, n, k)
     saved = y.contiguous()
     fn = primal.jit_function
