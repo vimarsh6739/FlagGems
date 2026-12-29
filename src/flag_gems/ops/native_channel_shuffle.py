@@ -101,3 +101,34 @@ def native_channel_shuffle(input: torch.Tensor, groups: int) -> torch.Tensor:
             BLOCK=BLOCK,
         )
     return out
+
+
+def primal_vjp(grad, x, groups):
+    import math
+
+    from flag_gems.utils.vtc_linear import linear_vjp
+
+    if (
+        x.ndim < 2
+        or grad.shape != x.shape
+        or grad.dtype != x.dtype
+        or grad.device != x.device
+        or groups <= 0
+        or x.size(1) % groups
+    ):
+        raise ValueError(
+            "Expected a matching seed and groups dividing the channel count"
+        )
+    c = x.size(1)
+    return linear_vjp(
+        _native_channel_shuffle_kernel,
+        (triton.cdiv(x.numel(), 1024),),
+        grad,
+        x.contiguous(),
+        x.numel(),
+        c,
+        math.prod(x.shape[2:]),
+        c // groups,
+        groups,
+        BLOCK=1024,
+    )

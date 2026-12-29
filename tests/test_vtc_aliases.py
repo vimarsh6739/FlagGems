@@ -131,3 +131,13 @@ def test_vtc_special_expit():
     x = sample(23, 53)
     y = m.special_expit(x)
     check((x,), y, torch.special.expit, lambda g: m.primal_vjp(g, x, y))
+
+
+@pytest.mark.native_channel_shuffle
+def test_vtc_native_channel_shuffle():
+    m = import_module("flag_gems.ops.native_channel_shuffle")
+    x = sample(3, 15, 7, 5).transpose(-2, -1)
+    y = m.native_channel_shuffle(x, 3)
+    check(
+        (x,), y, lambda a: torch.channel_shuffle(a, 3), lambda g: m.primal_vjp(g, x, 3)
+    )
