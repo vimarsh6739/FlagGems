@@ -476,6 +476,7 @@ def test_add_backward_fused_kernel_count(dtype):
         if not any(event.device_time_total > 0 for event in control.key_averages()):
             pytest.skip("Kineto returned no device timing for the P800 control kernel")
 
+    torch.autograd.grad(out, (inp, other), grad, retain_graph=True)
     with profile(activities=[activity]) as prof:
         torch.autograd.grad(out, (inp, other), grad)
         flag_gems.runtime.torch_device_fn.synchronize()
@@ -485,6 +486,13 @@ def test_add_backward_fused_kernel_count(dtype):
         for event in prof.key_averages()
         if event.device_time_total > 0
     ]
+    if flag_gems.vendor_name == "nvidia":
+        assert (
+            sum(c for name, c in launches if "revdiffeadd_func" in name) == 1
+        ), launches
+        assert sum(c for name, c in launches if "FillFunctor" in name) == 4, launches
+        assert sum(c for _, c in launches) == 5, launches
+        return
     backward = [(name, count) for name, count in launches if "add_backward" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
@@ -645,3 +653,39 @@ def test_add_backward_layout_and_broadcast_precision(transpose):
     actual = torch.autograd.grad(flag_gems.add(*inputs, alpha=alpha), inputs, g)
     for got, want in zip(actual, expected):
         utils.gems_assert_equal(got, want)
+
+
+@pytest.mark.add_backward
+@pytest.mark.parametrize("active", [(0,), (1,), (0, 1)])
+def test_add_vtc_activity(active):
+    xs = [torch.randn((17, 33), device=flag_gems.device) for _ in range(2)]
+    for i in active:
+        xs[i].requires_grad_()
+    points = [x.detach().cpu().double().requires_grad_(x.requires_grad) for x in xs]
+    out = flag_gems.add(*xs, alpha=-0.75)
+    gold = torch.add(*points, alpha=-0.75)
+    torch.testing.assert_close(out.cpu(), gold.float())
+    seed = torch.randn_like(out)
+    before = seed.clone()
+    for dy in (seed, torch.zeros_like(seed), seed):
+        grads = torch.autograd.grad(out, [xs[i] for i in active], dy, retain_graph=True)
+        refs = torch.autograd.grad(
+            gold, [points[i] for i in active], dy.cpu().double(), retain_graph=True
+        )
+        for a, b in zip(grads, refs):
+            torch.testing.assert_close(a.cpu(), b.float())
+        assert torch.equal(before, seed)
+
+
+@pytest.mark.add
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.float32])
+def test_add_vtc_complex_storage(dtype):
+    x = torch.randn((7, 8), device=flag_gems.device, dtype=dtype, requires_grad=True)
+    y = torch.randn((1, 8), device=x.device, dtype=torch.complex64, requires_grad=True)
+    out = flag_gems.add(x, y, alpha=-0.75)
+    gold = torch.add(x, y, alpha=-0.75)
+    torch.testing.assert_close(out, gold)
+    seed = torch.randn_like(out)
+    torch.testing.assert_close(
+        torch.autograd.grad(out, (x, y), seed), torch.autograd.grad(gold, (x, y), seed)
+    )

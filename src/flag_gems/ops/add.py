@@ -26,6 +26,7 @@ from flag_gems.utils.arithmetic_contracts import (
     validate_alpha,
 )
 from flag_gems.utils.pointwise_dynamic import ComplexMode
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -213,14 +214,32 @@ class AddFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        grad_self, grad_other = _add_backward_impl(
-            grad_output,
-            ctx.self_dtype,
-            ctx.other_dtype,
-            ctx.alpha,
-            ctx.needs_input_grad[0],
-            ctx.needs_input_grad[1],
+        # The standalone add_backward entry promises to reuse the
+        # incoming tensor. This autograd node only requires its values.
+        complex_out = grad_output.is_complex()
+        seed = (
+            torch.view_as_real(grad_output.resolve_conj())
+            if complex_out
+            else grad_output
         )
+        active = tuple(i for i in (0, 1) if ctx.needs_input_grad[i])
+        alpha = ctx.alpha
+        dx = pointwise_vjp(
+            add_func,
+            seed,
+            seed.new_zeros(seed.shape),
+            seed.new_zeros(seed.shape),
+            alpha,
+            active=active,
+        )
+        grads = [None, None]
+        for i, g in zip(active, dx):
+            dtype = (ctx.self_dtype, ctx.other_dtype)[i]
+            if complex_out:
+                g = torch.view_as_complex(g) if dtype.is_complex else g[..., 0]
+            # Autograd reduces this expanded gradient to each input shape.
+            grads[i] = g
+        grad_self, grad_other = grads
         return grad_self, grad_other, None
 
 
