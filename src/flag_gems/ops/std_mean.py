@@ -1033,17 +1033,26 @@ def _std_mean_global_ascend_legacy_m2_map_kernel(
 def _std_mean_global_map_complex_kernel(
     inp,
     scratch,
-    N,
+    N: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    STATIC_GRID: tl.constexpr = 0,
 ):
     """Build mergeable moments for a flat complex tensor."""
     pid = ext.program_id(0)
-    num_programs = tl.num_programs(0)
-    compute_dtype = tl.float64 if inp.type.element_ty == tl.float64 else tl.float32
+    num_programs = STATIC_GRID if STATIC_GRID else tl.num_programs(0)
+    compute_dtype = (
+        tl.float64 if STATIC_GRID or inp.type.element_ty == tl.float64 else tl.float32
+    )
     lane_offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     first = 2 * pid * BLOCK_SIZE
-    shift_real = tl.load(inp + first).to(compute_dtype)
-    shift_imag = tl.load(inp + first + 1).to(compute_dtype)
+    # A fixed origin in wide arithmetic avoids accumulating cancelling
+    # adjoints at the first value of each column or block.
+    if STATIC_GRID:
+        shift_real = tl.full((), 0.0, tl.float64)
+        shift_imag = tl.full((), 0.0, tl.float64)
+    else:
+        shift_real = tl.load(inp + first).to(compute_dtype)
+        shift_imag = tl.load(inp + first + 1).to(compute_dtype)
     grid_stride = num_programs * BLOCK_SIZE
 
     delta_real_sum = tl.zeros((BLOCK_SIZE,), dtype=compute_dtype)
@@ -2396,7 +2405,8 @@ def _reverse_moments(x, dims, n, denom, saved):
 def _global_vjp(point, complex_input, n, denom, saved):
     groups = min(triton.cdiv(n, _BLOCK_SIZE), _MAX_GLOBAL_PROGRAMS)
     if complex_input:
-        raise NotImplementedError("Expected real global moments")
+        first = _std_mean_global_map_complex_kernel
+        last = _std_mean_global_finish_complex_kernel
     elif runtime_device.vendor_name == "nvidia" and point.dtype == torch.float32:
         first = _std_mean_global_welford_map_kernel
         last = _std_mean_global_finish_kernel
