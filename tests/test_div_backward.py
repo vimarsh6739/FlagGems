@@ -253,3 +253,49 @@ def test_div_backward_use_gems_entry(caplog):
     utils.gems_assert_close(fwd, utils.to_reference(expected_fwd), torch.float32)
     utils.gems_assert_close(res_grad_a, utils.to_reference(ref_grad_a), torch.float32)
     utils.gems_assert_close(res_grad_b, utils.to_reference(ref_grad_b), torch.float32)
+
+
+@pytest.mark.div_backward
+@pytest.mark.parametrize("active", [(0,), (1,), (0, 1)])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.float32, torch.bfloat16, torch.float64]
+)
+def test_div_vtc_active_inputs(active, dtype):
+    from flag_gems.ops.div_backward import DivFunction
+
+    x = torch.randn((31, 17), device=flag_gems.device, dtype=dtype)
+    y = torch.rand_like(x) + 0.5
+    xs = (x, y)
+    for i in active:
+        xs[i].requires_grad_()
+    points = [a.detach().cpu().double().requires_grad_(a.requires_grad) for a in xs]
+    gold = torch.div(*points)
+    out = DivFunction.apply(*xs)
+    torch.testing.assert_close(out.cpu(), gold.to(dtype))
+    seed = torch.randn_like(out)
+    before = seed.clone()
+    for dy in (seed, torch.zeros_like(seed), seed):
+        result = torch.autograd.grad(
+            out, [xs[i] for i in active], dy, retain_graph=True
+        )
+        reference = torch.autograd.grad(
+            gold, [points[i] for i in active], dy.cpu().double(), retain_graph=True
+        )
+        for a, b in zip(result, reference):
+            torch.testing.assert_close(a.cpu(), b.to(dtype))
+        assert torch.equal(before, seed)
+
+
+@pytest.mark.div_backward
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("seed", [0, 1, 2, 3, 4, 5, 145])
+def test_div_vtc_broadcast_fp64(dtype, seed):
+    torch.manual_seed(seed)
+    a = torch.rand((8, 16), device=flag_gems.device, dtype=dtype) + 0.5
+    b = torch.rand((16,), device=a.device, dtype=dtype) + 1.5
+    g = torch.randn_like(a)
+    ref = [v.cpu().double().requires_grad_() for v in (a, b)]
+    expected = torch.autograd.grad(torch.div(*ref), ref, g.cpu().double())
+    dx = flag_gems.div_backward(g, a, b)
+    for got, want in zip(dx, expected):
+        torch.testing.assert_close(got.cpu(), want.to(dtype))

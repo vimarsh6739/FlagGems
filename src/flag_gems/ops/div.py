@@ -267,6 +267,10 @@ def real_divide_value(
         # Triton's FP32 intrinsic preserves both subnormals and RN rounding.
         if _NVIDIA_TRUE_DIV_RN and DTYPE == tl.float32:
             return tl.math.div_rn(x, y)
+        if _NVIDIA_TRUE_DIV_RN and DTYPE == tl.float64:
+            # Native FP64 division already rounds to nearest on NVIDIA.
+            # The opaque __nv_ddiv_rn call has no TTIR reverse rule.
+            return x / y
         return div_rn(x, y)
     elif MODE == 1:
         if DTYPE.is_int():
