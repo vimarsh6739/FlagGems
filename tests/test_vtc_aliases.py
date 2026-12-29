@@ -214,3 +214,27 @@ def test_vtc_clip_max():
         lambda a: torch.clamp(a, None, 0.5),
         lambda g: m.clip_max_vjp(g, x, 0.5),
     )
+
+
+@pytest.mark.prelu
+@pytest.mark.parametrize("scalar", [False, True])
+def test_vtc_prelu_channels(scalar):
+    m = import_module("flag_gems.ops.prelu")
+    x = sample(3, 11, 5, 7)
+    w = torch.randn(1 if scalar else 11, device=x.device)
+    x[0, 0, 0, :2] = x.new_tensor([-0.0, 0.0])
+    w[0] = -0.25
+    y = m.prelu(x, w)
+    assert torch.equal(y[0, 0, 0, :2].signbit(), x[0, 0, 0, :2].signbit())
+    g, gold = check(
+        (x, w), y, torch.nn.functional.prelu, lambda g: m.primal_vjp(g, x, w)
+    )
+    for needs in ((True, False), (False, True), (False, False)):
+        got = m.primal_vjp(g, x, w, needs)
+        for v, expected, use in zip(got, gold, needs):
+            if use:
+                torch.testing.assert_close(
+                    v.cpu().double(), expected, atol=2.0e-5, rtol=1.0e-5
+                )
+            else:
+                assert v is None

@@ -34,6 +34,7 @@ def prelu_kernel(
     C,  # Number of channels (or 1).
     w_is_scalar: tl.constexpr,  # Whether weight is a single scalar.
     BLOCK_SIZE: tl.constexpr,
+    ZERO_IDENTITY: tl.constexpr = True,
 ):
     pid = tl.program_id(axis=0)
     block_start = pid * BLOCK_SIZE
@@ -42,13 +43,17 @@ def prelu_kernel(
 
     x = tl.load(x_ptr + offsets, mask=mask)
 
+    # The public forward keeps the sign of zero, including for
+    # negative weights. For AD choose the continuous extension from
+    # below at the kink, as in the original PReLU callback.
+    positive = x >= 0 if ZERO_IDENTITY else x > 0
     if w_is_scalar:
         alpha = tl.load(w_ptr)  # scalar
-        y = tl.where(x >= 0, x, alpha * x)
+        y = tl.where(positive, x, alpha * x)
     else:
         c = (offsets // S) % C
         alpha = tl.load(w_ptr + c, mask=mask)
-        y = tl.where(x >= 0, x, alpha * x)
+        y = tl.where(positive, x, alpha * x)
 
     tl.store(out_ptr + offsets, y, mask=mask)
 
@@ -116,3 +121,48 @@ def prelu(*args, **kwargs):
         x, weight, out, n_elements, S, C, w_is_scalar=w_is_scalar, BLOCK_SIZE=BLOCK_SIZE
     )
     return out
+
+
+def primal_vjp(grad, x, weight, needs=(True, True)):
+    """Point and seed use the same flat NCS grid as the primal."""
+    import math
+
+    import vtc
+
+    from flag_gems.runtime import torch_device_fn
+
+    if (
+        grad.shape != x.shape
+        or grad.device != x.device
+        or grad.dtype != x.dtype
+        or x.device != weight.device
+    ):
+        raise ValueError("Mismatched PReLU point or seed")
+    if x.dtype != torch.float32 or weight.dtype != x.dtype:
+        raise TypeError("Expected matching FP32 input and weight")
+    scalar = weight.numel() == 1
+    c = 1 if scalar else x.shape[1] if x.ndim >= 2 else x.numel()
+    if weight.numel() != c:
+        raise ValueError("Expected a single weight or one per channel")
+    s = 1 if scalar else math.prod(x.shape[2:])
+    p = x.resolve_neg().contiguous()
+    w = weight.resolve_neg().contiguous()
+    nx, nw = needs
+    dx = torch.zeros_like(p) if nx else None
+    dw = torch.zeros_like(w) if nw else None
+    if x.numel() and (nx or nw):
+        args = tuple(name for name, use in zip(("x_ptr", "w_ptr"), needs) if use)
+        rev = vtc.autodiff(prelu_kernel, fast_math=True, zeroed_grad_args=args)
+        with torch_device_fn.device(x.device):
+            rev[(triton.cdiv(x.numel(), 1024),)](
+                vtc.Duplicated(p, dx) if nx else vtc.Const(p),
+                vtc.Duplicated(w, dw) if nw else vtc.Const(w),
+                vtc.DuplicatedNoNeed.from_seed(grad.resolve_neg().contiguous()),
+                p.numel(),
+                s,
+                c,
+                scalar,
+                1024,
+                ZERO_IDENTITY=False,
+            )
+    return dx, dw
