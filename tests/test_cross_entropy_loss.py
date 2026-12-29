@@ -132,7 +132,14 @@ def test_cross_entropy_loss_probabilities(shape, dtype, reduction, label_smoothi
 @pytest.mark.cross_entropy_loss
 @pytest.mark.parametrize(
     "kind,reduction",
-    [("probability", "none"), ("indices", "none"), ("indices_smooth", "none")],
+    [
+        ("probability", "none"),
+        ("indices", "none"),
+        ("indices_smooth", "none"),
+        ("probability", "mean"),
+        ("indices", "mean"),
+        ("indices_smooth", "sum"),
+    ],
 )
 @pytest.mark.parametrize("weighted", [False, True])
 def test_cross_entropy_vtc(kind, reduction, weighted):

@@ -230,265 +230,16 @@ def celoss_indices_smooth_kernel(
 
 
 @libentry()
-@triton.autotune(
-    configs=runtime.get_tuned_config("cross_entropy_loss"),
-    key=["C", "D"],
-)
-@triton.jit(do_not_specialize=["ignore_index", "mean_num"])
-def celoss_indices_bwd(
-    out_grad_ptr,
-    inp_ptr,
-    tgt_ptr,
-    w_ptr,
-    inp_grad_ptr,
-    ignore_index,
-    mean_num,
-    C,
-    D,
-    BLOCK_C: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-):
-    pid_d = ext.program_id(0)
-    pid_n = ext.program_id(1)
-    offset_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
-
-    tgt_ptrs = tgt_ptr + pid_n * D + offset_d
-    tgt_mask = offset_d < D
-    tgt = tl.load(tgt_ptrs, mask=tgt_mask, other=0)
-    out_grad_ptrs = out_grad_ptr + pid_n * D + offset_d
-    out_grad = tl.load(out_grad_ptrs, mask=tgt_mask, other=0).to(tl.float32)[None, :]
-
-    if w_ptr is None:
-        w_tgt = tgt_mask
-    else:
-        w_ptrs = w_ptr + tgt
-        w_tgt = tl.load(w_ptrs, mask=tgt_mask, other=0).to(tl.float32)[None, :]
-
-    ignore_mask = (tgt != ignore_index)[None, :]
-
-    tmp_max = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
-    tmp_sum = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
-
-    for off in range(0, C, BLOCK_C):
-        offset_c = off + tl.arange(0, BLOCK_C)
-        inp_ptrs = inp_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
-        inp_mask = offset_c[:, None] < C and offset_d[None, :] < D
-        inp = tl.load(inp_ptrs, inp_mask, other=-float("inf")).to(tl.float32)
-        cur_max = tl.maximum(tmp_max, inp)
-        cur_exp = tl.exp(inp - cur_max)
-        tmp_sum = tmp_sum * tl.exp(tmp_max - cur_max) + cur_exp
-        tmp_max = cur_max
-    final_max = tl.max(tmp_max, axis=0)[None, :]
-    tmp_sum = tmp_sum * tl.exp(tmp_max - final_max)
-    final_sum = tl.sum(tmp_sum, axis=0)[None, :]
-
-    for off in range(0, C, BLOCK_C):
-        offset_c = off + tl.arange(0, BLOCK_C)
-        inp_ptrs = inp_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
-        inp_mask = offset_c[:, None] < C and offset_d[None, :] < D
-        inp = tl.load(inp_ptrs, inp_mask, other=-float("inf")).to(tl.float32)
-        minus_one = offset_c[:, None] == tgt[None, :]
-        inp_grad = (
-            (tl.exp(inp - final_max) / final_sum - minus_one)
-            * w_tgt
-            * out_grad
-            * mean_num
-        )
-        inp_grad_ptrs = (
-            inp_grad_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
-        )
-        tl.store(inp_grad_ptrs, inp_grad, mask=inp_mask and ignore_mask)
-
-
-@libentry()
-@triton.autotune(
-    configs=runtime.get_tuned_config("cross_entropy_loss"),
-    key=["C", "D"],
-)
-@triton.jit(do_not_specialize=["label_smoothing", "mean_num"])
-def celoss_probability_bwd(
-    out_grad_ptr,
-    inp_ptr,
-    tgt_ptr,
-    w_ptr,
-    inp_grad_ptr,
-    label_smoothing,
-    mean_num,
-    C,
-    D,
-    BLOCK_C: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-):
-    pid_d = ext.program_id(0)
-    pid_n = ext.program_id(1)
-    offset_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
-
-    out_grad_ptrs = out_grad_ptr + pid_n * D + offset_d
-    out_grad = tl.load(out_grad_ptrs, mask=offset_d < D, other=0).to(tl.float32)[
-        None, :
-    ]
-
-    tmp_max = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
-    tmp_sum = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
-    w_tgt_sum = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
-
-    for off in range(0, C, BLOCK_C):
-        offset_c = off + tl.arange(0, BLOCK_C)
-        mask = offset_c[:, None] < C and offset_d[None, :] < D
-        inp_ptrs = inp_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
-        inp = tl.load(inp_ptrs, mask, other=-float("inf")).to(tl.float32)
-
-        tgt_ptrs = tgt_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
-        tgt = tl.load(tgt_ptrs, mask, other=0).to(tl.float32)
-        tgt = tgt * (1 - label_smoothing) + label_smoothing / C
-
-        w_mask = offset_c < C
-        if w_ptr is None:
-            w = w_mask
-        else:
-            w_ptrs = w_ptr + offset_c
-            w = tl.load(w_ptrs, w_mask, other=0).to(tl.float32)
-
-        w_tgt_sum += tgt * w[:, None]
-
-        cur_max = tl.maximum(tmp_max, inp)
-        cur_exp = tl.exp(inp - cur_max)
-        tmp_sum = tmp_sum * tl.exp(tmp_max - cur_max) + cur_exp
-        tmp_max = cur_max
-    final_max = tl.max(tmp_max, axis=0)[None, :]
-    tmp_sum = tmp_sum * tl.exp(tmp_max - final_max)
-    final_sum = tl.sum(tmp_sum, axis=0)[None, :]
-    w_tgt_sum = tl.sum(w_tgt_sum, axis=0)[None, :]
-
-    for off in range(0, C, BLOCK_C):
-        offset_c = off + tl.arange(0, BLOCK_C)
-        offset = pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
-        inp_ptrs = inp_ptr + offset
-        mask = offset_c[:, None] < C and offset_d[None, :] < D
-        inp = tl.load(inp_ptrs, mask, other=0).to(tl.float32)
-
-        tgt_ptrs = tgt_ptr + offset
-        tgt = tl.load(tgt_ptrs, mask, other=0).to(tl.float32)
-        tgt = tgt * (1 - label_smoothing) + label_smoothing / C
-
-        w_mask = offset_c < C
-        if w_ptr is None:
-            w = w_mask
-        else:
-            w_ptrs = w_ptr + offset_c
-            w = tl.load(w_ptrs, w_mask, other=0).to(tl.float32)
-
-        grad = w_tgt_sum / final_sum * tl.exp(inp - final_max) - tgt * w[:, None]
-        inp_grad = grad * out_grad * mean_num
-
-        inp_grad_ptrs = inp_grad_ptr + offset
-        tl.store(inp_grad_ptrs, inp_grad, mask)
-
-
-@libentry()
-@triton.autotune(
-    configs=runtime.get_tuned_config("cross_entropy_loss"),
-    key=["C", "D"],
-)
-@triton.jit(do_not_specialize=["ignore_index", "label_smoothing", "mean_num"])
-def celoss_indices_smooth_bwd(
-    out_grad_ptr,
-    inp_ptr,
-    tgt_ptr,
-    w_ptr,
-    inp_grad_ptr,
-    ignore_index,
-    label_smoothing,
-    mean_num,
-    C,
-    D,
-    BLOCK_C: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-):
-    pid_d = ext.program_id(0)
-    pid_n = ext.program_id(1)
-    offset_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
-
-    tgt_ptrs = tgt_ptr + pid_n * D + offset_d
-    tgt_mask = offset_d < D
-    tgt = tl.load(tgt_ptrs, mask=tgt_mask, other=0)
-    out_grad_ptrs = out_grad_ptr + pid_n * D + offset_d
-    out_grad = tl.load(out_grad_ptrs, mask=tgt_mask, other=0).to(tl.float32)[None, :]
-
-    ignore_mask = (tgt != ignore_index)[None, :]
-
-    tmp_max = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
-    tmp_sum = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
-    w_sum = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
-
-    for off in range(0, C, BLOCK_C):
-        offset_c = off + tl.arange(0, BLOCK_C)
-        inp_ptrs = inp_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
-        inp_mask = offset_c[:, None] < C and offset_d[None, :] < D
-        inp = tl.load(inp_ptrs, inp_mask, other=-float("inf")).to(tl.float32)
-
-        w_mask = offset_c < C
-        if w_ptr is None:
-            w = w_mask
-        else:
-            w_ptrs = w_ptr + offset_c
-            w = tl.load(w_ptrs, w_mask, other=0).to(tl.float32)
-
-        smooth = tl.full([BLOCK_C, BLOCK_D], label_smoothing / C, dtype=tl.float32)
-        smooth = tl.where(
-            offset_c[:, None] == tgt[None, :],
-            1 - label_smoothing + label_smoothing / C,
-            smooth,
-        )
-
-        w_sum += smooth * w[:, None]
-
-        cur_max = tl.maximum(tmp_max, inp)
-        cur_exp = tl.exp(inp - cur_max)
-        tmp_sum = tmp_sum * tl.exp(tmp_max - cur_max) + cur_exp
-        tmp_max = cur_max
-    final_max = tl.max(tmp_max, axis=0)[None, :]
-    tmp_sum = tmp_sum * tl.exp(tmp_max - final_max)
-    final_sum = tl.sum(tmp_sum, axis=0)[None, :]
-    w_sum = tl.sum(w_sum, axis=0)[None, :]
-
-    for off in range(0, C, BLOCK_C):
-        offset_c = off + tl.arange(0, BLOCK_C)
-        inp_ptrs = inp_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
-        inp_mask = offset_c[:, None] < C and offset_d[None, :] < D
-        inp = tl.load(inp_ptrs, inp_mask, other=-float("inf")).to(tl.float32)
-
-        w_mask = offset_c < C
-        if w_ptr is None:
-            w = w_mask
-        else:
-            w_ptrs = w_ptr + offset_c
-            w = tl.load(w_ptrs, w_mask, other=0).to(tl.float32)
-
-        smooth = tl.where(
-            offset_c[:, None] == tgt[None, :],
-            1 - label_smoothing + label_smoothing / C,
-            label_smoothing / C,
-        )
-
-        grad = w_sum / final_sum * tl.exp(inp - final_max) - smooth * w[:, None]
-        inp_grad = grad * out_grad * mean_num
-        inp_grad_ptrs = (
-            inp_grad_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
-        )
-        tl.store(inp_grad_ptrs, inp_grad, mask=inp_mask and ignore_mask)
-
-
-@libentry()
 @triton.jit
 def sum_and_scale(
     inp_ptr,
     out_ptr,
-    N,
+    N: tl.constexpr,
     scalebyw: tl.constexpr,
     BLOCK_N: tl.constexpr = 128,
     scale=1.0,
     mean_num=None,
+    SCALE_PTR: tl.constexpr = False,
 ):
     mid_sum = tl.zeros(
         [
@@ -523,7 +274,9 @@ def sum_and_scale(
             inp_vals = tl.load(inp_ptrs, mask=mask, other=0.0)
             mid_sum += inp_vals
         out_val = tl.sum(mid_sum)
-        scale_val = scale
+        # A saved denominator can supply the same passive scale
+        # without reading it back to the host or retaining the weights.
+        scale_val = tl.load(scale) if SCALE_PTR else scale
     out_val /= scale_val
     tl.store(out_ptr, out_val)
 
@@ -725,47 +478,26 @@ class CrossEntropyLoss(torch.autograd.Function):
         logger.debug("GEMS CrossEntropyLoss VJP")
 
         inp, tgt, weight = ctx.saved_tensors
-        if ctx.reduction == 0:
-            dx = _loss_vjp(ctx, out_grad.contiguous().float(), inp, tgt, weight)
-            return dx, None, None, None, None, None
-        N = ctx.N
-        C = ctx.C
-        D = ctx.D
-        ignore_index = ctx.ignore_index
-        label_smoothing = ctx.label_smoothing
-        mean_num = (
-            1 / ctx.mean_num.item()
-            if isinstance(ctx.mean_num, torch.Tensor)
-            else 1 / ctx.mean_num
-        )
-        shape = ctx.shape
-
-        out_grad = out_grad.broadcast_to(shape).contiguous()
-
-        inp_grad = torch.zeros(inp.shape, dtype=inp.dtype, device=inp.device)
-        grid = lambda meta: (triton.cdiv(D, meta["BLOCK_D"]), N)
-        if tgt.ndim == inp.ndim:
-            celoss_probability_bwd[grid](
-                out_grad, inp, tgt, weight, inp_grad, label_smoothing, mean_num, C, D
-            )
-        elif label_smoothing == 0:
-            celoss_indices_bwd[grid](
-                out_grad, inp, tgt, weight, inp_grad, ignore_index, mean_num, C, D
-            )
-        else:
-            celoss_indices_smooth_bwd[grid](
-                out_grad,
-                inp,
-                tgt,
-                weight,
-                inp_grad,
-                ignore_index,
-                label_smoothing,
-                mean_num,
-                C,
-                D,
-            )
-        return inp_grad, None, None, None, None, None
+        seed = out_grad.resolve_neg().contiguous()
+        if ctx.reduction in (1, 2):
+            # The reduction is linear in the scores. Evaluate it at zero
+            # with the original denominator, without saving partials.
+            point = inp.new_zeros(ctx.shape, dtype=torch.float32)
+            dscores = torch.zeros_like(point)
+            fn = sum_and_scale.jit_function
+            denominator = ctx.mean_num
+            with torch_device_fn.device(inp.device):
+                vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("inp_ptr",))[(1,)](
+                    vtc.Duplicated(point, dscores),
+                    vtc.DuplicatedNoNeed.from_seed(seed),
+                    point.numel(),
+                    False,
+                    scale=vtc.Const(denominator),
+                    SCALE_PTR=isinstance(denominator, torch.Tensor),
+                )
+            seed = dscores
+        dx = _loss_vjp(ctx, seed.float(), inp, tgt, weight)
+        return dx, None, None, None, None, None
 
 
 def cross_entropy_loss(
