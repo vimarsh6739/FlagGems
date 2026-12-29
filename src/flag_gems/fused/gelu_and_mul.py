@@ -19,8 +19,8 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.vtc import pointwise_vjp
 
-erf = tl_extra_shim.erf
 pow = tl_extra_shim.pow
 tanh = tl_extra_shim.tanh
 logger = logging.getLogger(__name__)
@@ -31,35 +31,8 @@ logger = logging.getLogger(__name__)
 def gelu_none_and_mul_kernel(x, y):
     x_fp32 = x.to(tl.float32)
     RCP_SQRT_2: tl.constexpr = 0.7071067811
-    x_gelu = 0.5 * x_fp32 * (1 + erf(x_fp32 * RCP_SQRT_2))
+    x_gelu = 0.5 * x_fp32 * (1 + tl.erf(x_fp32 * RCP_SQRT_2))
     return x_gelu * y
-
-
-@pointwise_dynamic(
-    promotion_methods=[(0, 1, 2, "DEFAULT"), (0, 1, 2, "DEFAULT")], num_outputs=2
-)
-@triton.jit
-def gelu_none_and_mul_grad_kernel(x, y, dgrad):
-    RCP_SQRT_2: tl.constexpr = 0.7071067811
-    COEFF: tl.constexpr = 0.7978845608028654
-
-    x_fp32 = x.to(tl.float32)
-    x_gelu = 0.5 * x_fp32 * (1 + erf(x_fp32 * RCP_SQRT_2))
-
-    d_gelu = dgrad * y
-    dx = (
-        d_gelu
-        * 0.5
-        * (
-            1.0
-            + erf(x_fp32 * RCP_SQRT_2)
-            + x_fp32 * COEFF * tl.exp(-0.5 * x_fp32 * x_fp32)
-        )
-    )
-
-    dy = dgrad * x_gelu
-
-    return dx, dy
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
@@ -123,7 +96,7 @@ class GeluAndMul(torch.autograd.Function):
         logger.debug("GEMS GELU_AND_MUL_BACKWARD")
         x, y = ctx.saved_tensors
         if ctx.approximate == "none":
-            dx, dy = gelu_none_and_mul_grad_kernel(x, y, dgrad)
+            dx, dy = pointwise_vjp(gelu_none_and_mul_kernel, dgrad, x, y, active=(0, 1))
         else:
             dx, dy = gelu_tanh_and_mul_grad_kernel(x, y, dgrad)
         return dx, dy, None
