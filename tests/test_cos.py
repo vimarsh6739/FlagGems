@@ -297,26 +297,21 @@ def test_cos_backward_large_argument_autograd():
 @pytest.mark.cos_backward
 @needs_generic_autograd
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-def test_cos_backward_dispatch_uses_gems_kernel(dtype):
+def test_cos_backward_dispatch_uses_gems_kernel(dtype, monkeypatch):
     """``torch.cos`` under ``only_enable`` must run the FlagGems backward kernel.
 
     Two pieces of evidence are required, because a matching number alone would
     also be produced by ATen's own ``CosBackward0``: the ``grad_fn`` must be the
     FlagGems autograd node, and the Triton kernel launch counter must advance.
     """
-    import sys
+    from triton.compiler.compiler import CompiledKernel
 
-    cb = sys.modules["flag_gems.ops.cos_backward"]
     launches = []
+    original = CompiledKernel.launch_metadata
 
-    class _Spy:
-        # ``launch[grid](...)`` is the Triton call form; count and delegate.
-        def __getitem__(self, grid):
-            def launch(*args, **kwargs):
-                launches.append(grid)
-                return real[grid](*args, **kwargs)
-
-            return launch
+    def record(kernel, *args):
+        launches.append(kernel.name)
+        return original(kernel, *args)
 
     x = torch.randn((64, 48), dtype=dtype, device=flag_gems.device)
     grad = torch.randn_like(x)
@@ -325,23 +320,20 @@ def test_cos_backward_dispatch_uses_gems_kernel(dtype):
         torch.cos(ref_x), (ref_x,), (utils.to_reference(grad),)
     )
 
-    real = cb._cos_backward_flat
-    cb._cos_backward_flat = _Spy()
+    lib = torch.library.Library("aten", "IMPL")
     try:
-        lib = torch.library.Library("aten", "IMPL")
-        try:
-            flag_gems.only_enable(lib=lib, include=["cos"])
-            inp = x.clone().requires_grad_()
-            out = torch.cos(inp)
-            assert type(out.grad_fn).__name__ == "CosFunctionBackward", type(
-                out.grad_fn
-            ).__name__
-            (dx,) = torch.autograd.grad(out, (inp,), (grad,))
-        finally:
-            lib._destroy()
+        flag_gems.only_enable(lib=lib, include=["cos"])
+        inp = x.clone().requires_grad_()
+        out = torch.cos(inp)
+        assert type(out.grad_fn).__name__ == "CosFunctionBackward", type(
+            out.grad_fn
+        ).__name__
+        monkeypatch.setattr(CompiledKernel, "launch_metadata", record)
+        (dx,) = torch.autograd.grad(out, (inp,), (grad,))
     finally:
-        cb._cos_backward_flat = real
+        lib._destroy()
 
+    assert launches and launches[0].startswith("revdiffecos_func")
     assert len(launches) == 1, f"expected one Triton launch, got {len(launches)}"
     utils.gems_assert_close(dx, ref_dx, dtype)
 

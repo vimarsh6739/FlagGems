@@ -27,7 +27,8 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def cos_func(x):
-    return tl.cos(x.to(tl.float32))
+    # Preserve the FP64 derivative contract for large arguments.
+    return tl.cos(x if x.dtype == tl.float64 else x.to(tl.float32))
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, 2, "DEFAULT")])
