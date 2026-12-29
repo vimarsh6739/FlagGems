@@ -20,6 +20,7 @@ from typing import NamedTuple
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -120,40 +121,6 @@ def _nested_from_padded_kernel(
 
 @libentry()
 @triton.jit
-def _nested_from_padded_bwd_contig_kernel(
-    gvalues,
-    totals,  # [B] int64 element count of each component
-    out_starts,  # [B] int64 element offset of each component in `gvalues`
-    grad_input,
-    plane,  # int64 element count of one padded row after dim 0
-    BLOCK: tl.constexpr,
-):
-    """Write the dense gradient when every component's prefix is contiguous.
-
-    Component ``b`` owns the contiguous run ``[0, totals[b])`` of padded row
-    ``b``, and the matching upstream values are the contiguous run
-    ``[out_starts[b], out_starts[b] + totals[b])`` of the flat values gradient.
-    Everything past ``totals[b]`` is padding, whose gradient is zero. One
-    program writes a whole block of the row, so the entire dense gradient is
-    produced by a single kernel instead of a fill plus one copy per component.
-    """
-    b = tle.program_id(0)
-    chunk = tle.program_id(1)
-
-    total = tl.load(totals + b)
-    pos = chunk * BLOCK + tl.arange(0, BLOCK)
-    inrow = pos < plane
-    # A component never extends past its padded row for a valid shape example;
-    # clamping the read to the row keeps a malformed one from reading past the
-    # values buffer instead of only writing zeros.
-    inbox = inrow & (pos < total)
-
-    val = tl.load(gvalues + tl.load(out_starts + b) + pos, mask=inbox, other=0.0)
-    tl.store(grad_input + b.to(tl.int64) * plane + pos, val, mask=inrow)
-
-
-@libentry()
-@triton.jit
 def _nested_from_padded_bwd_scatter_kernel(
     gvalues,
     sizes,  # [B, NDIM] int64 component extents; entry 0 is the ragged length
@@ -214,26 +181,27 @@ def _nested_from_padded_dense_grad(
             dense_shape, dtype=grad_values.dtype, device=grad_values.device
         )
 
-    grid_blocks = (plane + plan.block - 1) // plan.block
+    # Only the component metadata determines the read addresses. The
+    # original values are unnecessary. Padding has no corresponding store.
     if plan.contig:
-        # Component b owns the contiguous run [0, totals[b]) of padded row b and
-        # its values are the contiguous run starting at out_starts[b], so one
-        # program per block of the row writes the dense gradient with the padding
-        # zeroed in the same pass. The launch uses a plain tuple grid and no
-        # device guard: this runs inside the autograd engine on the caller's
-        # current device, where both only add host latency to a ~1us kernel.
-        grad_input = torch.empty(
-            dense_shape, dtype=grad_values.dtype, device=grad_values.device
+        dx = grad_values.new_zeros(dense_shape)
+        point = torch.zeros_like(dx)
+        grid = (B, triton.cdiv(plan.max_total, plan.block))
+        reverse = vtc.autodiff(
+            _nested_from_padded_contig_kernel.jit_function,
+            fast_math=True,
+            zeroed_grad_args=("padded",),
         )
-        _nested_from_padded_bwd_contig_kernel[(B, grid_blocks)](
-            grad_values,
-            plan.totals,
-            plan.starts,
-            grad_input,
-            plane,
-            BLOCK=plan.block,
-        )
-        return grad_input
+        with torch_device_fn.device(dx.device):
+            reverse[grid](
+                vtc.Duplicated(point, dx),
+                vtc.Const(plan.totals),
+                vtc.Const(plan.starts),
+                vtc.DuplicatedNoNeed.from_seed(grad_values.resolve_neg()),
+                plane,
+                plan.block,
+            )
+        return dx
 
     grad_input = torch.zeros(
         dense_shape, dtype=grad_values.dtype, device=grad_values.device

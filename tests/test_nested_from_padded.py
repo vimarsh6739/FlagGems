@@ -349,7 +349,7 @@ def test_nested_from_padded_backward_empty_components(dtype):
 )
 @requires_nested_autograd
 def test_nested_from_padded_backward_single_kernel(dtype):
-    """The backward launches one kernel, not a zero-fill plus one per component."""
+    """One generated pullback plus the two zero-initialized VTC buffers."""
     from torch.profiler import ProfilerActivity, profile
 
     shape, size_rows = (16, 32, 8), [[8, 8], [32, 8]] * 8
@@ -376,11 +376,16 @@ def test_nested_from_padded_backward_single_kernel(dtype):
         if event.self_device_time_total > 0 and "nested_from_padded" in event.key
     ]
     assert len(kernels) == 1, [event.key for event in prof.key_averages()]
-    # And nothing else on the device: no separate zero-fill or per-component copy.
+    assert "revdiffe_nested_from_padded_contig_kernel" in kernels[0].key
+    assert kernels[0].count == 1
     device_ops = [
         event for event in prof.key_averages() if event.self_device_time_total > 0
     ]
-    assert len(device_ops) == 1, [event.key for event in device_ops]
+    # The zero point and its padded shadow must be initialized. No
+    # per-component launches or other device work belongs in this VJP.
+    fills = [e for e in device_ops if "FillFunctor" in e.key or "Memset" in e.key]
+    assert sum(e.count for e in fills) == 2, [(e.key, e.count) for e in device_ops]
+    assert sum(e.count for e in device_ops) == 3
 
 
 @pytest.mark.nested_from_padded_backward
@@ -434,3 +439,40 @@ def test_nested_from_padded_backward_grad_fn(dtype):
         plain = flag_gems._nested_from_padded(padded, sizes.clone())
     assert plain.grad_fn is None
     assert plain.values().grad_fn is None
+
+
+@pytest.mark.parametrize("trim", [False])
+def test_vtc_nested_prefix(trim):
+    rows = [(0, 37), (11, 37), (41, 37), (29, 37)]
+    if trim:
+        rows = [(n, d - 3) for n, d in rows]
+    table = torch.tensor(rows, dtype=torch.int64)
+
+    def packed(x):
+        return flag_gems._nested_from_padded(x, table).values()
+
+    shape = (4, 41, 37)
+
+    def oracle(a):
+        return torch.cat([a[i, :n, :d].reshape(-1) for i, (n, d) in enumerate(rows)])
+
+    torch.manual_seed(559)
+    x = torch.randn(shape, device=flag_gems.device, requires_grad=True)
+    old = x.detach().clone()
+    a = x.detach().cpu().double().requires_grad_()
+    z = oracle(a)
+    y = packed(x)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=0, atol=0)
+    seed = torch.randn((*y.shape, 2), device=x.device)[..., 1]
+    before = seed.clone()
+    want = torch.autograd.grad(z, a, seed.cpu().double())[0]
+    for g in (seed, torch.zeros_like(seed), seed):
+        got = torch.autograd.grad(y, x, g, retain_graph=True)[0]
+        torch.testing.assert_close(
+            got.cpu(),
+            want.float() if g is seed else torch.zeros_like(old.cpu()),
+            rtol=0,
+            atol=0,
+        )
+    assert torch.equal(seed, before)
+    assert torch.equal(x, old)
