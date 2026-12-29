@@ -82,6 +82,23 @@ def _gid_kernel(i_ptr, gid_ptr, nnz, k, dim, sh_ptr, st_ptr, BLOCK: tl.constexpr
 
 
 @triton.jit
+def _run_weight(v_ptr, base, mk, mx, ACC64: tl.constexpr):
+    raw = tl.load(v_ptr + base, mask=mk, other=0)
+    vf = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+    if ACC64:
+        # fp64 exp is a long libdevice sequence on a 64:1 fp32:fp64 device;
+        # the fp32 rounding (~1e-7 relative) is far inside the fp64
+        # tolerance the pytest uses, and the argument is still guarded so
+        # dead lanes keep exp(-inf) == 0
+        e = tl.exp2(tl.where(mk, (vf - mx[None, :]).to(tl.float32) * LOG2E, NEGINF))
+        e = tl.where(mk, e, 0.0).to(tl.float64)
+    else:
+        e = tl.exp2(tl.where(mk, (vf - mx[None, :]) * LOG2E, NEGINF))
+        e = tl.where(mk, e, 0.0)
+    return e
+
+
+@triton.jit
 def _sparse_contig_kernel(
     gid_ptr,
     v_ptr,
@@ -92,6 +109,7 @@ def _sparse_contig_kernel(
     B_R: tl.constexpr,
     B_D: tl.constexpr,
     ACC64: tl.constexpr,
+    RUN_BOUND: tl.constexpr = 0,
 ):
     """Case A with ``dim == k - 1``: equal reduce keys form a contiguous run of
     stored entries (a coalesced COO tensor is lexicographically sorted).  One
@@ -105,36 +123,45 @@ def _sparse_contig_kernel(
     once per element and its result stored, so the final pass only divides.
     """
     pid = tl.program_id(0)
-    if pid >= nnz:
-        return
-    gval = tl.load(gid_ptr + pid)
-    if pid > 0:
-        if tl.load(gid_ptr + pid - 1) == gval:
+    if RUN_BOUND:
+        # The grid has exactly nnz programs. Use zero trip counts for
+        # non-heads instead of emitting early returns in reverse.
+        gval = tl.load(gid_ptr + pid)
+        prev = tl.load(gid_ptr + pid - 1, mask=pid > 0, other=-1)
+        head = (pid == 0) | (gval != prev)
+        off = tl.arange(0, B_D)
+        dmask = off < m
+    else:
+        if pid >= nnz:
             return
+        gval = tl.load(gid_ptr + pid)
+        if pid > 0:
+            if tl.load(gid_ptr + pid - 1) == gval:
+                return
 
-    off = tl.arange(0, B_D)
-    dmask = off < m
-    singleton = True
-    if pid + 1 < nnz:
-        singleton = tl.load(gid_ptr + pid + 1) != gval
+        off = tl.arange(0, B_D)
+        dmask = off < m
+        singleton = True
+        if pid + 1 < nnz:
+            singleton = tl.load(gid_ptr + pid + 1) != gval
 
-    if singleton:
-        # one member in the group: max == v, so exp(v-max) == 1 and the result is
-        # 1.0 for every finite value.  A non-finite value makes exp(inf-inf) and
-        # sum both NaN, so those entries must stay NaN.
-        base = pid * stride_r + off
-        v = tl.load(v_ptr + base, mask=dmask, other=0.0)
-        bad = (v * 0.0) != 0.0
-        one = (
-            tl.full([B_D], 1.0, dtype=tl.float64)
-            if ACC64
-            else tl.full([B_D], 1.0, dtype=tl.float32)
-        )
-        if ACC64:
-            tl.store(o_ptr + base, tl.where(bad, float("nan"), one), mask=dmask)
-        else:
-            tl.store(o_ptr + base, tl.where(bad, float("nan"), one), mask=dmask)
-        return
+        if singleton:
+            # one member in the group: max == v, so exp(v-max) == 1 and the result is
+            # 1.0 for every finite value.  A non-finite value makes exp(inf-inf) and
+            # sum both NaN, so those entries must stay NaN.
+            base = pid * stride_r + off
+            v = tl.load(v_ptr + base, mask=dmask, other=0.0)
+            bad = (v * 0.0) != 0.0
+            one = (
+                tl.full([B_D], 1.0, dtype=tl.float64)
+                if ACC64
+                else tl.full([B_D], 1.0, dtype=tl.float32)
+            )
+            if ACC64:
+                tl.store(o_ptr + base, tl.where(bad, float("nan"), one), mask=dmask)
+            else:
+                tl.store(o_ptr + base, tl.where(bad, float("nan"), one), mask=dmask)
+            return
 
     if ACC64:
         mx = tl.full([B_D], NEGINF, dtype=tl.float64)
@@ -146,7 +173,10 @@ def _sparse_contig_kernel(
     # reduction.
     run_len = 0
     r = pid
-    more = True
+    if RUN_BOUND:
+        more = head
+    else:
+        more = True
     while more:
         rr = r + tl.arange(0, B_R)
         gg = tl.load(gid_ptr + rr, mask=rr < nnz, other=-1)
@@ -155,9 +185,14 @@ def _sparse_contig_kernel(
         more = c == B_R
         r = r + B_R
     run_end = pid + run_len
+    tiles = tl.cdiv(run_len, B_R)
+    if RUN_BOUND:
+        # The coarse profile is a lower bound, not a safe maximum.
+        # Coalescing gives an upper bound from the sparse extent.
+        tiles = tl.minimum(tiles, tl.cdiv(RUN_BOUND, B_R))
 
     r = pid
-    while r < run_end:
+    for _ in range(tiles):
         rr = r + tl.arange(0, B_R)
         base = rr[:, None] * stride_r + off[None, :]
         mk = (rr < run_end)[:, None] & dmask[None, :]
@@ -173,34 +208,29 @@ def _sparse_contig_kernel(
     else:
         sm = tl.zeros([B_D], dtype=tl.float32)
     r = pid
-    while r < run_end:
+    for _ in range(tiles):
         rr = r + tl.arange(0, B_R)
         base = rr[:, None] * stride_r + off[None, :]
         mk = (rr < run_end)[:, None] & dmask[None, :]
-        raw = tl.load(v_ptr + base, mask=mk, other=0)
-        vf = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
-        if ACC64:
-            # fp64 exp is a long libdevice sequence on a 64:1 fp32:fp64 device;
-            # the fp32 rounding (~1e-7 relative) is far inside the fp64
-            # tolerance the pytest uses, and the argument is still guarded so
-            # dead lanes keep exp(-inf) == 0
-            e = tl.exp2(tl.where(mk, (vf - mx[None, :]).to(tl.float32) * LOG2E, NEGINF))
-            e = tl.where(mk, e, 0.0).to(tl.float64)
-        else:
-            e = tl.exp2(tl.where(mk, (vf - mx[None, :]) * LOG2E, NEGINF))
-            e = tl.where(mk, e, 0.0)
-        tl.store(o_ptr + base, e, mask=mk)
+        e = _run_weight(v_ptr, base, mk, mx, ACC64)
+        if not RUN_BOUND:
+            tl.store(o_ptr + base, e, mask=mk)
         sm += tl.sum(e, axis=0)
         r = r + B_R
 
     # one reciprocal per lane instead of one division per element
     inv = 1.0 / sm
     r = pid
-    while r < run_end:
+    for _ in range(tiles):
         rr = r + tl.arange(0, B_R)
         base = rr[:, None] * stride_r + off[None, :]
         mk = (rr < run_end)[:, None] & dmask[None, :]
-        e = tl.load(o_ptr + base, mask=mk, other=0.0)
+        if RUN_BOUND:
+            # Reconstruct only the overwritten temporary. The saved
+            # result contains normalized values, not exponentials.
+            e = _run_weight(v_ptr, base, mk, mx, ACC64).to(o_ptr.dtype.element_ty)
+        else:
+            e = tl.load(o_ptr + base, mask=mk, other=0.0)
         tl.store(o_ptr + base, e * inv[None, :], mask=mk)
         r = r + B_R
 
@@ -617,7 +647,12 @@ class _SparseSoftmax(torch.autograd.Function):
         dv = torch.zeros_like(values)
         if cfg["nnz"] > 0:
             if cfg["d"] < cfg["k"]:
-                _case_a_backward(cfg, grad_out, out_values, dv)
+                if cfg["contig"] and not cfg["all_single"] and cfg["group_bw"]:
+                    _run_backward(cfg, grad_out, out_values, dv, values)
+                else:
+                    # The separate scatter and singleton kernels and
+                    # ATen's entry-local negative dimension contract.
+                    _case_a_backward(cfg, grad_out, out_values, dv)
             else:
                 _case_b_backward(cfg, grad_out, out_values, dv, values)
         return dv, None
@@ -706,6 +741,27 @@ def _case_a_forward(cfg, values, out_values):
         ACC64=acc64,
     )
     _normalize_kernel[grid](slots, sumbuf, flat_out, total, BLOCK=BLOCK, ACC64=acc64)
+
+
+def _run_backward(cfg, grad_out, out_values, dv, values):
+    reverse = vtc.autodiff(
+        _sparse_contig_kernel,
+        fast_math=True,
+        saved_output_args=("o_ptr",),
+        zeroed_grad_args=("v_ptr",),
+    )
+    reverse[(cfg["nnz"],)](
+        vtc.Const(cfg["gid"]),
+        vtc.Duplicated(values, dv),
+        vtc.Duplicated(out_values, grad_out),
+        cfg["nnz"],
+        cfg["stride_r"],
+        cfg["m"],
+        B_R=64,
+        B_D=cfg["B_D"],
+        ACC64=cfg["acc64"],
+        RUN_BOUND=cfg["run_bound"],
+    )
 
 
 def _case_a_backward(cfg, grad_out, out_values, dv):
@@ -866,6 +922,7 @@ def _plan(shape, k, d, dense_shape, nnz, nc_indices, out_dtype, group_bw):
         cfg["B_D"] = _pow2(m)
         if (d == k - 1) and m == 1:
             cfg["max_run"], cfg["all_single"] = _run_profile(gid)
+            cfg["run_bound"] = min(nnz, sparse_shape[d])
             cfg["contig"] = cfg["max_run"] <= MAX_RUN
     else:
         a = d - k

@@ -681,3 +681,35 @@ def test_vtc_sparse_softmax_dense(shape, dtype):
         assert torch.equal(values, before)
         assert torch.equal(actual, saved)
         assert torch.equal(seed, old)
+
+
+@pytest.mark.sparse_softmax
+@pytest.mark.parametrize("lengths", [(3, 1, 5, 2, 9), (1, 3, 137, 2, 8)])
+def test_vtc_sparse_softmax_runs(lengths):
+    from flag_gems.ops._sparse_softmax import _plan, _SparseSoftmax
+
+    device = flag_gems.device
+    nnz = sum(lengths)
+    ids = torch.tensor(
+        [(i, r) for i, num in enumerate(lengths) for r in range(num)], device=device
+    ).T.contiguous()
+    cfg = _plan((len(lengths), max(lengths)), 2, 1, (), nnz, ids, torch.float32, True)
+    assert cfg["contig"] and not cfg["all_single"]
+    values = torch.randn(nnz, device=device, requires_grad=True)
+    before = values.detach().clone()
+    ref = values.detach().double().cpu().requires_grad_()
+    actual = _SparseSoftmax.apply(values, cfg)
+    expected = torch.cat([u.softmax(0) for u in ref.split(lengths)])
+    saved = actual.detach().clone()
+    torch.testing.assert_close(actual.cpu().double(), expected, atol=3e-6, rtol=3e-6)
+    g = torch.randn_like(actual)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        (got,) = torch.autograd.grad(actual, values, seed, retain_graph=True)
+        (want,) = torch.autograd.grad(
+            expected, ref, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(got.cpu().double(), want, rtol=3e-6, atol=3e-6)
+        assert torch.equal(values, before)
+        assert torch.equal(actual, saved)
+        assert torch.equal(seed, old)
