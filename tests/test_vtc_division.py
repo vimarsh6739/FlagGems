@@ -163,6 +163,14 @@ def test_vtc_igeneric_expanded(monkeypatch):
     _check("true_divide_", "generic", torch.float32, monkeypatch, "expanded")
 
 
+@pytest.mark.div
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float16, torch.bfloat16, torch.float64]
+)
+def test_vtc_div_ts(dtype, monkeypatch):
+    _check("div", "ts", dtype, monkeypatch)
+
+
 @pytest.mark.true_divide_
 def test_vtc_generic_changing_strides():
     # One grid and dtype pair with different runtime strides. The

@@ -501,3 +501,26 @@ def div_mode_(A, B, rounding_mode=None):
     else:
         msg = f"div expected rounding_mode to be one of None, 'trunc', or 'floor' but found {rounding_mode}."
         raise ValueError(msg)
+
+
+def ts_vjp(grad, x, scalar):
+    """Pull back the scalar overload using the original promoted payload."""
+    from flag_gems.utils.vtc import pointwise_vjp
+
+    if not x.is_floating_point() or grad.shape != x.shape or grad.device != x.device:
+        raise ValueError("Expected a floating point input and matching cotangent")
+    compute, _ = promoted_dtypes(x, scalar, kind="INT_TO_FLOAT", allow_fp8_storage=True)
+    arg, bits = scalar_payload(scalar, compute)
+    value = x.to(compute)
+    (result,) = pointwise_vjp(
+        real_div_tensor_scalar,
+        grad.to(compute),
+        value,
+        arg,
+        kernel_dtype(compute),
+        False,
+        bits,
+        0,
+        active=(0,),
+    )
+    return result.to(x.dtype)
