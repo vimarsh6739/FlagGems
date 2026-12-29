@@ -141,3 +141,22 @@ def diag_vector_vjp(grad_output, diagonal=0):
         diagonal,
         block,
     )
+
+
+def diag_matrix_vjp(grad_output, input_shape, diagonal=0):
+    """Differentiate the matrix read, including rectangular and empty diagonals."""
+    n, m = input_shape
+    block = 128
+    point = grad_output.new_zeros(input_shape)
+    return linear_vjp(
+        diag_2d_to_1d_kernel,
+        (triton.cdiv(grad_output.numel(), block),),
+        grad_output,
+        point,
+        n,
+        m,
+        m,
+        1,
+        diagonal,
+        block,
+    )
