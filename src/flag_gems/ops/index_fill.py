@@ -247,6 +247,7 @@ def index_fill_contiguous_kernel(
     INT64_OFFSETS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    STEPS: tl.constexpr,
 ):
     # Contiguous fast path: one program instance covers a (BLOCK_M x BLOCK_N)
     # tile of the (outer x index, inner) fill space. The tiles are launched as a
@@ -256,7 +257,8 @@ def index_fill_contiguous_kernel(
     # the grid.x limit and is capped at the call site.
     pid = tl.program_id(axis=0)
     num_programs = tl.num_programs(axis=0)
-    for block_id in range(pid, total_blocks, num_programs):
+    for iteration in range(STEPS):
+        block_id = pid + iteration * num_programs
         pid_m = block_id // num_blocks_n
         pid_n = block_id % num_blocks_n
         m_offsets = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -382,7 +384,9 @@ def _launch_copy(out, inp):
     index_fill_copy_kernel[grid](out, inp, total, BLOCK_SIZE=_COPY_BLOCK_SIZE)
 
 
-def _index_fill_contiguous_launch(out, dim, index, value, value_is_tensor, fill_numel):
+def _index_fill_contiguous_launch(
+    out, dim, index, value, value_is_tensor, fill_numel, entry=None
+):
     dim_size = out.size(dim)
     inner_size = 1
     for i in range(dim + 1, out.ndim):
@@ -424,7 +428,7 @@ def _index_fill_contiguous_launch(out, dim, index, value, value_is_tensor, fill_
     # remaining tile blocks. This keeps both the grid.x and grid.y limits of the
     # backend (grid.y is only 255 on Enflame GCU) satisfied for every shape.
     grid = (min(total_blocks, _MAX_GRID),)
-    index_fill_contiguous_kernel[grid](
+    (entry if entry is not None else index_fill_contiguous_kernel)[grid](
         out,
         index,
         value,
@@ -436,6 +440,7 @@ def _index_fill_contiguous_launch(out, dim, index, value, value_is_tensor, fill_
         total_blocks,
         VALUE_IS_TENSOR=value_is_tensor,
         INT64_OFFSETS=bool(runtime_device.support_int64),
+        STEPS=triton.cdiv(total_blocks, grid[0]),
         BLOCK_M=block_m,
         BLOCK_N=block_n,
     )
@@ -468,7 +473,7 @@ def _index_fill_impl(out, dim, index, value, value_is_tensor, entry=None):
             # The 2-D kernel is rank-independent: inner_size is computed on the
             # host, so contiguous tensors of any rank take this path.
             _index_fill_contiguous_launch(
-                out, dim, index, value, value_is_tensor, fill_numel
+                out, dim, index, value, value_is_tensor, fill_numel, entry
             )
         elif out.ndim > _MAX_RANK:
             return _index_fill_high_rank_fallback(
@@ -698,7 +703,7 @@ class _IndexFillVTC(torch.autograd.Function):
         value = grad.new_zeros((), dtype=dtype) if ctx.tensor else ctx.scalar
         dv = torch.zeros_like(value) if nv else None
         if grad.numel() and index.numel():
-            fn = index_fill_kernel
+            fn = index_fill_contiguous_kernel if ctx.dense else index_fill_kernel
             entry = _FillReverse(fn, shadow, dv, nx)
             _index_fill_impl(point, ctx.dim, index, value, ctx.tensor, entry)
 
@@ -718,6 +723,6 @@ def index_fill_vtc(inp, dim, index, value):
         value.device != inp.device or value.dtype != inp.dtype
     ):
         raise TypeError("Expected a matching device scalar")
-    if inp.is_contiguous():
-        raise NotImplementedError("Expected the strided fill path")
+    if inp.is_contiguous() and inp.requires_grad:
+        raise NotImplementedError("Expected the strided path or value-only activity")
     return _IndexFillVTC.apply(inp, dim, index.contiguous(), value)

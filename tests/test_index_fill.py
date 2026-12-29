@@ -566,7 +566,9 @@ def test_index_fill_backward(shape, dim, dtype):
     utils.gems_assert_close(res_dval_direct, ref_dval, dtype)
 
 
-@pytest.mark.parametrize("strided,active", [(True, (0,)), (True, (1,)), (True, (0, 1))])
+@pytest.mark.parametrize(
+    "strided,active", [(True, (0,)), (True, (1,)), (True, (0, 1)), (False, (1,))]
+)
 @pytest.mark.parametrize("limited", [False, True])
 def test_vtc_index_fill(strided, active, limited, monkeypatch):
     mod = importlib.import_module("flag_gems.ops.index_fill")
@@ -608,7 +610,7 @@ def test_vtc_index_fill(strided, active, limited, monkeypatch):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("strided", [True])
+@pytest.mark.parametrize("strided", [True, False])
 def test_vtc_index_fill_value_precision(dtype, strided):
     from flag_gems.ops.index_fill import index_fill_vtc
 
