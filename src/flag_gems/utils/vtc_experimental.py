@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-"""Pullbacks of the contiguous CUDA launches in experimental_ops."""
+"""Pullbacks for flat CUDA kernels in experimental_ops and ops."""
 
 import torch
 import triton
@@ -22,15 +22,18 @@ import vtc
 from flag_gems.runtime import torch_device_fn
 
 
-def overwrite_vjp(kernel, grad, x, *params, **options):
+def overwrite_vjp(kernel, grad, x, *params, grid=None, allow_double=False, **options):
     """Reverse one vector kernel whose sole data pointer is read/write.
 
     Replay on a fresh copy of the input point. The shadow starts with
     the incoming gradient. Neither buffer is safe to borrow from the
     caller, and the shadow must not be declared zero-initialized.
     """
-    if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise TypeError("Expected a CUDA FP16, BF16 or FP32 point")
+    allowed = (torch.float16, torch.bfloat16, torch.float32)
+    if allow_double:
+        allowed += (torch.float64,)
+    if not x.is_cuda or x.dtype not in allowed:
+        raise TypeError(f"Expected a CUDA point of type {allowed}")
     if grad.shape != x.shape or grad.device != x.device or grad.dtype != x.dtype:
         raise ValueError(
             "Expected a point and seed with the same shape, dtype and device"
@@ -40,7 +43,7 @@ def overwrite_vjp(kernel, grad, x, *params, **options):
         point = x.resolve_neg().clone(memory_format=torch.contiguous_format)
         with torch_device_fn.device(x.device):
             vtc.autodiff(kernel, fast_math=True, strong_zero=True)[
-                (triton.cdiv(x.numel(), 1024),)
+                grid or (triton.cdiv(x.numel(), 1024),)
             ](
                 vtc.Duplicated(point, shadow),
                 x.numel(),
