@@ -522,6 +522,9 @@ def _topk_stage2_kernel_runtime(
     N,
     BLOCK_SIZE: tl.constexpr,
     DESCENDING: tl.constexpr,
+    source_ptr=None,
+    source_width: tl.constexpr = 0,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     _topk_stage2_kernel_impl(
         y_ptr,
@@ -533,6 +536,9 @@ def _topk_stage2_kernel_runtime(
         N,
         BLOCK_SIZE,
         DESCENDING,
+        source_ptr,
+        source_width,
+        REUSE_INDEX,
     )
 
 
@@ -914,11 +920,8 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
             stage2_elem_cnt,
             BLOCK_SIZE,
             descending,
-            **(
-                {"source_ptr": x, "source_width": topk_elem_cnt}
-                if runtime_device.vendor_name != "thead"
-                else {}
-            ),
+            x,
+            topk_elem_cnt,
         )
 
     return (stage2_out, stage2_out_idx)

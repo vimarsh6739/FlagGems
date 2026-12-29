@@ -84,8 +84,8 @@ def _reverse_selection(
         batch = x.numel() // n
         if entry is None:
             entry = kernels._dispatch_topk_single_stage_kernel
-            if n >= 4096 and kernels.runtime_device.vendor_name != "thead":
-                entry = kernels.topk_stage2_kernel
+            if n >= 4096:
+                entry = kernels._dispatch_topk_stage2_kernel
         fn = entry.jit_function
         point = vtc.Duplicated(x, dx)
         out = vtc.DuplicatedNoNeed.from_seed(g)
