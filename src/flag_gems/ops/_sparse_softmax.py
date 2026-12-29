@@ -745,6 +745,24 @@ def _case_a_forward(cfg, values, out_values):
     _normalize_kernel[grid](slots, sumbuf, flat_out, total, BLOCK=BLOCK, ACC64=acc64)
 
 
+def _weight_vjp(kernel, slot, sums, weights, grad_out):
+    # The primal normalizes weights in-place. Use a fresh shadow for
+    # the overwritten buffer. Its initial contents are the output seed.
+    dsums = torch.zeros_like(sums)
+    dweights = grad_out.resolve_neg().clone(memory_format=torch.contiguous_format)
+    total = weights.numel()
+    reverse = vtc.autodiff(kernel, fast_math=True, zeroed_grad_args=("s_ptr",))
+    reverse[(triton.cdiv(total, 1024),)](
+        vtc.Const(slot),
+        vtc.Duplicated(sums, dsums),
+        vtc.Duplicated(weights, dweights),
+        total,
+        BLOCK=1024,
+        ACC64=sums.dtype == torch.float64,
+    )
+    return dsums, dweights
+
+
 def _singleton_backward(grad_out, out_values, dv, values):
     reverse = vtc.autodiff(
         _ones_kernel,
