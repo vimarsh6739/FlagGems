@@ -114,6 +114,7 @@ def _masked_softmax_kernel_mt0_lastdim(
     h_idx = pid % H
     m = tl.load(mask_ptr + h_idx * K + k_offsets, mask=valid, other=True)
 
+    m = m != 0
     x_f32 = x.to(tl.float32)
     neg_inf = float("-inf")
     x_masked = tl.where(m, neg_inf, x_f32)
@@ -256,6 +257,15 @@ def masked_softmax_primal_vjp(seed, x, mask, result, dim=-1, mask_type=2):
             shape = [1] * x.ndim
             shape[0], shape[dim] = mask.shape
             mask = mask.view(shape).expand_as(x)
+
+    elif mask_type == 0 and mask.ndim == 2:
+        if mask.shape != point.shape[-2:]:
+            raise ValueError("Expected a mask over the final two axes")
+        if dim == x.ndim - 1:
+            selected = _masked_softmax_kernel_mt0_lastdim
+            layout = mask.shape[0]
+        else:
+            mask = mask.expand_as(x)
 
     else:
         raise ValueError("Unsupported mask type or layout")

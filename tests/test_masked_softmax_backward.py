@@ -78,7 +78,7 @@ def test_masked_softmax_backward(shape_dim, dtype):
 
 @pytest.mark.masked_softmax_backward
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("kind,dim", [(2, 2), (2, -1), (1, -1)])
+@pytest.mark.parametrize("kind,dim", [(2, 2), (2, -1), (1, -1), (0, -1)])
 def test_masked_softmax_vtc(dtype, kind, dim):
     from flag_gems.ops._masked_softmax import _masked_softmax, masked_softmax_primal_vjp
 
