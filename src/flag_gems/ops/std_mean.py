@@ -881,12 +881,13 @@ def _welford_combine(mean_x, count_x, m2_x, mean_y, count_y, m2_y):
 def _std_mean_global_welford_map_kernel(
     inp,
     scratch,
-    N,
+    N: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    STATIC_GRID: tl.constexpr = 0,
 ):
     """Build one-pass Welford partials with the input opmath precision."""
     pid = ext.program_id(0)
-    num_programs = tl.num_programs(0)
+    num_programs = STATIC_GRID if STATIC_GRID else tl.num_programs(0)
     compute_dtype = tl.float64 if inp.type.element_ty == tl.float64 else tl.float32
     lane_offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     grid_stride = num_programs * BLOCK_SIZE
@@ -908,11 +909,21 @@ def _std_mean_global_welford_map_kernel(
         mean = new_mean
         count = new_count
 
-    mean, count, m2 = tl.reduce(
-        (mean, count, m2),
-        axis=0,
-        combine_fn=_welford_combine,
-    )
+    if STATIC_GRID:
+        # Equivalent pooled moments for VTC, whose reduction rule
+        # accepts only a single input. Empty lanes have zero weight.
+        total = tl.sum(count)
+        pooled_mean = tl.sum(mean * count) / total
+        deviation = tl.where(count > 0, mean - pooled_mean, 0.0)
+        m2 = tl.sum(m2 + count * deviation * deviation)
+        mean = pooled_mean
+        count = total
+    else:
+        mean, count, m2 = tl.reduce(
+            (mean, count, m2),
+            axis=0,
+            combine_fn=_welford_combine,
+        )
     tl.store(scratch + pid, mean)
     tl.store(scratch + num_programs + pid, tl.maximum(m2, 0.0))
     tl.store(scratch + 2 * num_programs + pid, count)
@@ -2324,7 +2335,7 @@ def _reverse_moments(x, dims, n, denom, saved):
     m = x.numel() // n
     if len(dims) == x.ndim:
         if n > _GLOBAL_SINGLE_CTA_LIMIT:
-            raise NotImplementedError("Global merge requires replay")
+            return _global_vjp(point, complex_input, n, denom, saved)
     elif len(dims) == 1:
         d = dims[0]
         k = math.prod(x.shape[d + 1 :])
@@ -2379,3 +2390,47 @@ def _reverse_moments(x, dims, n, denom, saved):
         )
     kernel = _std_mean_row_complex_kernel if complex_input else _std_mean_row_kernel
     return _moment_reverse(kernel, (m,), point, saved, m, n, *denom, block)
+
+
+def _global_vjp(point, complex_input, n, denom, saved):
+    groups = min(triton.cdiv(n, _BLOCK_SIZE), _MAX_GLOBAL_PROGRAMS)
+    if complex_input:
+        raise NotImplementedError("Expected real global moments")
+    elif runtime_device.vendor_name == "nvidia" and point.dtype == torch.float32:
+        first = _std_mean_global_welford_map_kernel
+        last = _std_mean_global_finish_kernel
+    else:
+        raise NotImplementedError("Expected the CUDA Welford map")
+    scratch = torch.empty(
+        ((5 if complex_input else 3) * groups,),
+        device=point.device,
+        dtype=(
+            torch.float64
+            if complex_input or point.dtype == torch.float64
+            else torch.float32
+        ),
+    )
+    ds = torch.zeros_like(scratch)
+    dx = torch.zeros_like(point)
+    map_vjp = vtc.autodiff(
+        first.jit_function,
+        fast_math=True,
+        strong_zero=True,
+        zeroed_grad_args=("inp",),
+        saved_output_args=("scratch",),
+    )
+    finish_vjp = vtc.autodiff(
+        last.jit_function,
+        fast_math=True,
+        strong_zero=True,
+        zeroed_grad_args=("scratch",),
+        saved_output_args=("out_std", "out_mean"),
+    )
+    partials = vtc.Duplicated(scratch, ds)
+    with torch_device_fn.device(point.device):
+        first[(groups,)](point, scratch, n, _BLOCK_SIZE, groups)
+        finish_vjp[(1,)](
+            partials, *saved, n, *denom, groups, triton.next_power_of_2(groups)
+        )
+        map_vjp[(groups,)](vtc.Duplicated(point, dx), partials, n, _BLOCK_SIZE, groups)
+    return dx
