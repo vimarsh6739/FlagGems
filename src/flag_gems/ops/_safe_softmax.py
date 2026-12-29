@@ -18,8 +18,11 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 import flag_gems
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.reduction_helpers import contiguous_cast
 
 logger = logging.getLogger(__name__)
 
@@ -97,3 +100,50 @@ def _safe_softmax(x: torch.Tensor, dim: int = -1, dtype: torch.dtype = None):
         out = out.permute(inv_perm)
 
     return out
+
+
+def safe_softmax_vjp(grad, x, out, dim=-1):
+    """Pull back the available CUDA safe-softmax primal using its row layout."""
+    if not (
+        -x.ndim <= dim < x.ndim
+        and x.shape == out.shape == grad.shape
+        and x.device == out.device == grad.device
+        and grad.dtype == out.dtype
+    ):
+        raise ValueError("Expected a valid dimension and matching tensors")
+    n = x.size(dim)
+    if not x.numel():
+        return torch.empty_like(x)
+
+    if n > 4096:
+        raise ValueError("The generic single-tile forward covers at most 4096 columns")
+    block = triton.next_power_of_2(n)
+    meta = {}
+
+    # The primal always computes FP32 probabilities. Only the FP32
+    # public result is an exact copy of the JIT output.
+    rows = x.numel() // n
+    saved = out.dtype == torch.float32
+    with torch_device_fn.device(x.device):
+
+        def packed(value):
+            return contiguous_cast(
+                value.resolve_neg().transpose(dim, -1), torch.float32
+            )
+
+        point = packed(x)
+        seed = packed(grad)
+        dx = torch.zeros_like(point)
+        result = (
+            vtc.Duplicated(packed(out), seed)
+            if saved
+            else vtc.DuplicatedNoNeed.from_seed(seed)
+        )
+        vtc.autodiff(
+            _safe_softmax_kernel,
+            fast_math=True,
+            strong_zero=True,
+            zeroed_grad_args=("input_ptr",),
+            saved_output_args=("output_ptr",) if saved else (),
+        )[(rows,)](vtc.Duplicated(point, dx), result, rows, n, BLOCK_SIZE=block, **meta)
+        return contiguous_cast(dx, x.dtype).transpose(dim, -1)
