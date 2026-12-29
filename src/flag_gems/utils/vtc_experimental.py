@@ -163,3 +163,42 @@ def binary_vjp(kernel, grad, x, y, needs, *, overwrite=False, dtype=None):
         return dx.to(t.dtype)
 
     return tuple(finish(active, t, dx) for active, t, dx in zip(needs, (x, y), shadows))
+
+
+def layout_vjp(kernel, grad, x, launch, *, scatter=False):
+    """Reuse a layout wrapper's grid and all its passive arguments.
+
+    Use logical contiguous views in reverse. For overlapping gathers,
+    accumulate repeated contributions in FP32 on low precision inputs.
+    """
+    from flag_gems.utils.vtc_linear import _linear_reverse
+
+    if (
+        x.device != grad.device
+        or not x.is_cuda
+        or x.dtype != grad.dtype
+        or not x.is_floating_point()
+    ):
+        raise ValueError("Expected a matching real CUDA point and seed")
+    low = scatter and x.dtype in (torch.float16, torch.bfloat16)
+    dtype = torch.float32 if low else x.dtype
+    point = x.resolve_neg().to(dtype).contiguous()
+    seed = grad.resolve_neg().to(dtype).contiguous()
+    dx = torch.zeros_like(point)
+    if seed.numel():
+        bindings = (vtc.Duplicated(point, dx), vtc.DuplicatedNoNeed.from_seed(seed))
+        reverse = _linear_reverse(kernel, 0)
+
+        class LayoutEntry:
+            def __getitem__(self, grid):
+                def run(src, dst, *args, **options):
+                    # The remaining tensor pointers contain passive
+                    # integer shape and stride metadata.
+                    meta = (vtc.Const(t) if torch.is_tensor(t) else t for t in args)
+                    return reverse[grid](*bindings, *meta, **options)
+
+                return run
+
+        with torch_device_fn.device(x.device):
+            launch(LayoutEntry(), point, seed)
+    return dx.to(x.dtype)

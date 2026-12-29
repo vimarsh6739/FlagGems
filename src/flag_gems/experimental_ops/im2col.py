@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import layout_vjp
+
 
 @triton.jit
 def im2col_kernel(
@@ -117,7 +119,9 @@ def _compute_output_dims(H, W, kH, kW, dH, dW, pH, pW, sH, sW):
     return outH, outW
 
 
-def _launch_im2col_kernel(x, out, kH, kW, dH, dW, pH, pW, sH, sW):
+def _launch_im2col_kernel(
+    x, out, kH, kW, dH, dW, pH, pW, sH, sW, *, _entry=im2col_kernel
+):
     assert x.is_cuda and out.is_cuda, "Inputs must be CUDA tensors"
     x = x.contiguous()
     out = out.contiguous()
@@ -137,7 +141,7 @@ def _launch_im2col_kernel(x, out, kH, kW, dH, dW, pH, pW, sH, sW):
     num_col_tiles = triton.cdiv(L, BLOCK_N)
     grid = (N * num_row_tiles, num_col_tiles)
 
-    im2col_kernel[grid](
+    _entry[grid](
         x,
         out,
         N,
@@ -231,3 +235,24 @@ def im2col_out(input, kernel_size, dilation=1, padding=0, stride=1, out=None):
     _launch_im2col_kernel(x, out_3d, kH, kW, dH, dW, pH, pW, sH, sW)
 
     return out_3d.view(rows_total, L) if squeeze_after else out
+
+
+def primal_vjp(grad, x, kernel_size, dilation=1, padding=0, stride=1):
+    """Reverse the original patch grid, including overlaps and padding."""
+    if x.ndim not in (3, 4):
+        raise ValueError("Expected a 3D or 4D point")
+    point = x.unsqueeze(0) if x.ndim == 3 else x
+    seed = grad.unsqueeze(0) if x.ndim == 3 else grad
+    k = _parse_2tuple(kernel_size, "kernel_size")
+    d = _parse_2tuple(dilation, "dilation")
+    p = _parse_2tuple(padding, "padding")
+    step = _parse_2tuple(stride, "stride")
+    params = (*k, *d, *p, *step)
+    h, w = _compute_output_dims(*x.shape[-2:], *params)
+    if seed.shape != (point.size(0), point.size(1) * k[0] * k[1], h * w):
+        raise ValueError("Cotangent does not match the im2col output")
+
+    def launch(entry, a, g):
+        _launch_im2col_kernel(a, g, *params, _entry=entry)
+
+    return layout_vjp(im2col_kernel, seed, point, launch, scatter=True).view_as(x)
