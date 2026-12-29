@@ -18,10 +18,9 @@ import math
 
 import torch
 import triton
-import triton.language as tl
 import vtc
 
-from flag_gems.ops.reflection_pad1d import reflection_pad1d_kernel
+from flag_gems.ops.reflection_pad1d import _copy_rows_kernel, reflection_pad1d_kernel
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -29,6 +28,11 @@ logger = logging.getLogger(__name__)
 
 _reverse = vtc.autodiff(
     reflection_pad1d_kernel, fast_math=True, zeroed_grad_args=("in_ptr",)
+)
+
+
+_reverse_copy = vtc.autodiff(
+    _copy_rows_kernel, fast_math=True, zeroed_grad_args=("in_ptr",)
 )
 
 
@@ -59,15 +63,20 @@ def _launch_reflection_pad1d_backward(
     B = int(math.prod(leading_shape)) if len(leading_shape) > 0 else 1
 
     # No padding case - just copy
+    if grad_output.shape != (*leading_shape, W_out):
+        raise ValueError("grad_output shape does not match reflection_pad1d")
     if pad_left == 0 and pad_right == 0:
-        if W_out != W_in:
-            raise RuntimeError(
-                "Internal error: W_out should equal W_in when no padding"
-            )
-        grad_input = torch.empty_like(x)
-        grid = (B, triton.cdiv(W_in, 256))
-        with torch_device_fn.device(x.device):
-            _copy_rows_kernel[grid](grad_output, grad_input, B, W_in, BLOCK_W=256)
+        grad_input = torch.zeros_like(x)
+        if B:
+            grid = (B, triton.cdiv(W_in, 256))
+            with torch_device_fn.device(x.device):
+                _reverse_copy[grid](
+                    vtc.Duplicated(x, grad_input),
+                    vtc.DuplicatedNoNeed.from_seed(grad_output),
+                    B,
+                    W_in,
+                    BLOCK_W=256,
+                )
         return grad_input
 
     # Validate input dimensions
@@ -80,8 +89,6 @@ def _launch_reflection_pad1d_backward(
             "padding values must be less than the input width for reflection padding"
         )
 
-    if grad_output.shape != (*leading_shape, W_out):
-        raise ValueError("grad_output shape does not match reflection_pad1d")
     grad_input = torch.zeros_like(x)
     grid = (B, triton.cdiv(W_out, 256))
     if B:
@@ -96,19 +103,6 @@ def _launch_reflection_pad1d_backward(
                 BLOCK_W=256,
             )
     return grad_input
-
-
-@triton.jit
-def _copy_rows_kernel(in_ptr, out_ptr, B, W, BLOCK_W: tl.constexpr):
-    pid_b = tl.program_id(axis=0)
-    pid_w = tl.program_id(axis=1)
-
-    offs_w = pid_w * BLOCK_W + tl.arange(0, BLOCK_W)
-    mask = (offs_w < W) & (pid_b < B)
-
-    base = pid_b * W
-    vals = tl.load(in_ptr + base + offs_w, mask=mask, other=0)
-    tl.store(out_ptr + base + offs_w, vals, mask=mask)
 
 
 def reflection_pad1d_backward(grad_output: torch.Tensor, input: torch.Tensor, padding):
