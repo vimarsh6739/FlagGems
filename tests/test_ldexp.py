@@ -557,7 +557,9 @@ def test_vtc_ldexp(dtype, integer):
 
 
 @pytest.mark.ldexp
-@pytest.mark.parametrize("dtype", [torch.complex64])
+@pytest.mark.parametrize(
+    "dtype", [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
+)
 def test_vtc_complex_ldexp(dtype):
     x = torch.randn(137, device=flag_gems.device, dtype=dtype, requires_grad=True)
     y = torch.randn_like(x.real)

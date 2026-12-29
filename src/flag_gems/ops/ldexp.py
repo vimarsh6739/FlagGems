@@ -420,13 +420,11 @@ def _backward(grad_output, self, other, needs):
         yr, yi = _complex_parts(other, torch.float32)
         g = complex_input_vjp(ldexp_complex_func, grad_output, yr, yi)
         return (g if self.is_complex() else g.real), None
-    scale = _ldexp_impl(torch.ones_like(self), other)
-    grad_self = grad_output * scale
-    if other.is_floating_point() and not self.is_complex():
-        ln2 = 0.6931471805599453
-        grad_other = grad_output * self * scale * ln2
-        return grad_self, grad_other
-    return grad_self, None
+    if dtype == torch.complex128:
+        yr, yi = _complex_parts(other, torch.float64)
+        g = complex_input_vjp(ldexp_complex_fp64_func, grad_output, yr, yi)
+        return (g if self.is_complex() else g.real), None
+    raise TypeError(f"Unsupported ldexp result dtype {dtype}")
 
 
 class LdexpFunction(torch.autograd.Function):
