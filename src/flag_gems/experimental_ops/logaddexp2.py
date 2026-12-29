@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import binary_vjp
+
 
 @triton.jit
 def logaddexp2_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
@@ -32,8 +34,10 @@ def logaddexp2_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexp
     ln2 = 0.6931471805599453
     inv_ln2 = 1.4426950408889634
 
-    d = tl.abs(x - y)
-    m = tl.maximum(x, y)
+    # At equality the two terms must use the same ordering.
+    left = x >= y
+    m = tl.where(left, x, y)
+    d = tl.where(left, x - y, y - x)
     t = tl.exp(-d * ln2)  # 2^(-|x-y|) = exp(-(abs(x-y)) * ln(2))
     res = m + tl.log(1.0 + t) * inv_ln2  # log2(1 + t) = ln(1+t) / ln(2)
 
@@ -138,3 +142,8 @@ def logaddexp2_out(x, y, out):
         _launch_kernel(xc, yc, outc)
         out.copy_(tmp)
         return out
+
+
+def primal_vjp(grad, x, y, needs=(True, True)):
+    """Reverse the actual base-two log-sum at x and y."""
+    return binary_vjp(logaddexp2_kernel, grad, x, y, needs)

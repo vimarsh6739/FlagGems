@@ -110,3 +110,14 @@ def test_vtc_multiply_broadcast():
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_multiply_scalar(dtype):
     _check("multiply_scalar", dtype)
+
+
+@pytest.mark.logaddexp2
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_logaddexp2(dtype):
+    _check("logaddexp2", dtype)
+
+
+@pytest.mark.logaddexp2
+def test_vtc_logaddexp2_broadcast():
+    _check("logaddexp2", torch.float32, broadcast=True)
