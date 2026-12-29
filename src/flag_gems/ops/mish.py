@@ -30,7 +30,11 @@ _tanh = tl_extra_shim.tanh
 def mish_func(x):
     # mish(x) = x * tanh(softplus(x)) = x * tanh(ln(1 + e^x))
     x_fp32 = x.to(tl.float32)
-    return (x_fp32 * _tanh(tl.log(1 + tl.exp(x_fp32)))).to(x.dtype)
+    # Above 20, tanh(softplus(x)) has already rounded to one in FP32.
+    # Bound the exponent before computing both branches of the select.
+    bounded = tl.where(x_fp32 > 20.0, 0.0, x_fp32)
+    softplus = tl.where(x_fp32 > 20.0, x_fp32, tl.log(1 + tl.exp(bounded)))
+    return (x_fp32 * _tanh(softplus)).to(x.dtype)
 
 
 def mish(A):

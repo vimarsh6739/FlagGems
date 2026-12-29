@@ -60,3 +60,16 @@ def test_mish_backward(shape, dtype):
     res_in_grad = flag_gems.mish_backward(grad_out, inp)
 
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.mish_backward
+def test_mish_large_inputs():
+    x = torch.tensor(
+        [-500.0, -90.0, 0.0, 20.0, 21.0, 90.0, 500.0], device=flag_gems.device
+    )
+    dy = torch.linspace(-2, 3, x.numel(), device=x.device)
+    ref = x.cpu().double().requires_grad_()
+    y = torch.nn.functional.mish(ref)
+    (dx,) = torch.autograd.grad(y, ref, dy.cpu().double())
+    torch.testing.assert_close(flag_gems.mish(x).cpu(), y.float())
+    torch.testing.assert_close(flag_gems.mish_backward(dy, x).cpu(), dx.float())
