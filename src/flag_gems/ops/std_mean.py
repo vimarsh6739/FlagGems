@@ -934,12 +934,13 @@ def _std_mean_global_welford_map_kernel(
 def _std_mean_global_map_kernel(
     inp,
     scratch,
-    N,
+    N: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    STATIC_GRID: tl.constexpr = 0,
 ):
     """Build mergeable shifted central moments for a flat real tensor."""
     pid = ext.program_id(0)
-    num_programs = tl.num_programs(0)
+    num_programs = STATIC_GRID if STATIC_GRID else tl.num_programs(0)
     compute_dtype = tl.float64 if inp.type.element_ty == tl.float64 else tl.float32
     lane_offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     shift = tl.load(inp + pid * BLOCK_SIZE).to(compute_dtype)
@@ -2400,7 +2401,8 @@ def _global_vjp(point, complex_input, n, denom, saved):
         first = _std_mean_global_welford_map_kernel
         last = _std_mean_global_finish_kernel
     else:
-        raise NotImplementedError("Expected the CUDA Welford map")
+        first = _std_mean_global_map_kernel
+        last = _std_mean_global_finish_kernel
     scratch = torch.empty(
         ((5 if complex_input else 3) * groups,),
         device=point.device,
