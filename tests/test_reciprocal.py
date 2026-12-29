@@ -225,3 +225,22 @@ def test_fp64_pointwise_backward_and_strided_upstream_gradient():
         # The inputs distinguish scalar bounds separated by less than an
         # FP32 ULP; generic dtype tolerance would mask that ABI regression.
         utils.gems_assert_close(x.grad, ref.grad, ref.grad.dtype, rtol=1e-15, atol=0)
+
+
+@pytest.mark.reciprocal
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_reciprocal_primal_vjp(dtype):
+    from flag_gems.ops.reciprocal import reciprocal_primal_vjp
+
+    x = (torch.randn(23, 59, device=flag_gems.device).abs() + 0.25).to(dtype)
+    seed = torch.randn(59, 23, device=x.device, dtype=dtype).T
+    result = flag_gems.reciprocal(x)
+    saved = [t.clone() for t in (x, result, seed)]
+    ref_x = x.detach().cpu().double().requires_grad_()
+    ref = torch.reciprocal(ref_x)
+    for dy in (seed, torch.zeros_like(seed), seed):
+        (dx,) = torch.autograd.grad(ref, ref_x, dy.cpu().double(), retain_graph=True)
+        got = reciprocal_primal_vjp(dy, x, result)
+        torch.testing.assert_close(got.cpu(), dx.to(dtype))
+    for t, before in zip((x, result, seed), saved):
+        torch.testing.assert_close(t, before, rtol=0, atol=0)

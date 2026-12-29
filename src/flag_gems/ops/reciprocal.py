@@ -27,6 +27,7 @@ from flag_gems.utils.scalar_promotion import (
     pointwise_output,
     promoted_dtypes,
 )
+from flag_gems.utils.vtc import saved_pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -185,3 +186,14 @@ def reciprocal(A):
 def reciprocal_(A):
     logger.debug("GEMS RECIPROCAL_")
     return _reciprocal_impl(A, out=A)
+
+
+def reciprocal_primal_vjp(grad_output, x, result):
+    """Differentiate reciprocal_func given its actual input and saved result."""
+    return saved_pointwise_vjp(
+        reciprocal_func,
+        grad_output,
+        x,
+        result,
+        kernel_dtype(promoted_dtypes(x, kind="INT_TO_FLOAT")[0]),
+    )
