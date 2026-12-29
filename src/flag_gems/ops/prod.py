@@ -20,6 +20,7 @@ from functools import reduce as _reduce
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -724,7 +725,7 @@ def prod_dim_kernel_inner(
     output_ptr,
     input_ptr,
     M,
-    N,
+    N: tl.constexpr,
     TILE_N: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
@@ -892,3 +893,43 @@ class _ProdFunction(torch.autograd.Function):
     def backward(ctx, grad):
         x, y, zeros = ctx.saved_tensors
         return (ctx.product_plan(x, grad, y, zeros), None, None, None)
+
+
+def prod_dim_primal_vjp(grad, x, y, dim):
+    """Reuse the same heuristic specialization as the raw product."""
+    if not -x.ndim <= dim < x.ndim:
+        raise IndexError("Dimension out of range")
+    axis = dim % x.ndim
+    point = x.contiguous()
+    dx = torch.zeros_like(point)
+    m, n, k = math.prod(x.shape[:axis]), x.shape[axis], math.prod(x.shape[axis + 1 :])
+    if grad.numel() != m * k or y.numel() != m * k:
+        raise ValueError("Wrong product or seed size")
+    if not point.numel():
+        return dx
+    if k == 1:
+        primal = prod_dim_kernel_inner
+        sizes = (m, n)
+    else:
+        raise NotImplementedError("Expected an innermost dimension")
+    fn = primal.jit_function
+    saved = y.contiguous()
+    params = dict(zip(fn.arg_names, (saved, point, *sizes)))
+    meta = {}
+    with torch_device_fn.device(x.device):
+        for key, rule in primal.fn.values.items():
+            params[key] = meta[key] = rule(params)
+        grid = (m, triton.cdiv(k, meta.get("TILE_K", 1)), 1)
+        reverse = vtc.autodiff(
+            fn,
+            fast_math=True,
+            zeroed_grad_args=("input_ptr",),
+            saved_output_args=("output_ptr",),
+        )
+        reverse[grid](
+            vtc.Duplicated(saved, grad.resolve_neg().contiguous()),
+            vtc.Duplicated(point, dx),
+            *sizes,
+            **meta,
+        )
+    return dx
