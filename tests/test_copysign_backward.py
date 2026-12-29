@@ -119,3 +119,35 @@ def test_copysign_backward_grad_other_is_zero(dtype):
     utils.gems_assert_close(dx, ref_dx, dtype)
     assert torch.count_nonzero(dother) == 0
     assert torch.count_nonzero(ref_dother) == 0
+
+
+@pytest.mark.parametrize("kind", ["both", "sign", "magnitude"])
+def test_vtc_copysign(kind):
+    torch.manual_seed(306)
+    x = torch.randn(3, 59, device=flag_gems.device)
+    x[0, :2] = torch.tensor([0.0, -0.0], device=x.device)
+    y = torch.tensor([[-0.0], [0.0], [-3.0]], device=x.device)
+    if kind == "scalar":
+        y = -0.0
+    data = (x, y) if isinstance(y, torch.Tensor) else (x,)
+    mask = (kind != "sign", kind in ("sign", "both"))
+    xs = [t.requires_grad_(f) for t, f in zip(data, mask)]
+    args = [t.detach().cpu().double().requires_grad_(t.requires_grad) for t in xs]
+    z = torch.copysign(args[0], args[1] if len(args) > 1 else y)
+    out = flag_gems.copysign(x, y)
+    torch.testing.assert_close(out.cpu(), z.float(), rtol=0, atol=0)
+    assert torch.equal(torch.signbit(out.cpu()), torch.signbit(z))
+    seed = torch.randn(*out.shape, 2, device=x.device)[..., 1]
+    old = seed.clone()
+    for g in (seed, torch.zeros_like(seed), seed):
+        got = torch.autograd.grad(
+            out, [t for t in xs if t.requires_grad], g, retain_graph=True
+        )
+        ref = torch.autograd.grad(
+            z, [t for t in args if t.requires_grad], g.cpu().double(), retain_graph=True
+        )
+        for a, b in zip(got, ref):
+            torch.testing.assert_close(a.cpu(), b.float(), rtol=0, atol=0)
+    assert torch.equal(seed, old)
+    for a, b in zip(xs, args):
+        assert torch.equal(a.cpu(), b.float())

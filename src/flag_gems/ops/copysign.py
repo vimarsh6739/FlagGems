@@ -43,7 +43,7 @@ def _get_sign_bit_mask(num_bits):
 @triton.jit
 def copysign_func(input, other):
     # Magnitude of input, sign of other
-    abs_val = tl.abs(input)
+    abs_val = tl.where(input == 0.0, 0.0, tl.abs(input))
     # Check sign bit of other (bitcast to unsigned int and check MSB)
     num_bits: tl.constexpr = input.dtype.primitive_bitwidth
     uint_dtype = _get_uint_dtype(num_bits)
@@ -104,26 +104,17 @@ class CopysignFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        # ``aten::copysign`` has no standalone backward operator, so the
-        # gradient w.r.t. ``self`` runs a Triton kernel from
-        # ``flag_gems.ops.copysign_backward``. Its VJP with respect to ``other``
-        # is identically zero; ATen returns a zero tensor rather than None when
-        # ``other`` requires grad, so mirror that here.
-        (input,) = ctx.saved_tensors
-        from flag_gems.ops.copysign_backward import copysign_backward
+        (x,) = ctx.saved_tensors
+        from flag_gems.ops.copysign_backward import _vjp
 
-        grad_input = copysign_backward(grad_output, input, ctx.other)
-        grad_other = None
-        if isinstance(ctx.other, torch.Tensor) and ctx.other.requires_grad:
-            grad_other = torch.zeros_like(
-                ctx.other, memory_format=torch.contiguous_format
-            )
-        return grad_input, grad_other
+        return _vjp(grad_output, x, ctx.other, ctx.needs_input_grad)
 
 
 def copysign(input, other, *, out=None):
     logger.debug("GEMS COPYSIGN")
-    if torch.is_grad_enabled() and input.requires_grad:
+    if torch.is_grad_enabled() and (
+        input.requires_grad or (isinstance(other, torch.Tensor) and other.requires_grad)
+    ):
         return CopysignFunction.apply(input, other)
     if isinstance(other, torch.Tensor):
         func = copysign_func

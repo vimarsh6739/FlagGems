@@ -263,7 +263,7 @@ def _aligned_strides(t, ndim):
     return res
 
 
-def copysign_backward(grad_output, self, other):
+def _scalar(grad_output, self, other):
     """Gradient of ``copysign`` w.r.t. ``self``.
 
     ``grad_output * sign(self) * sign(other)``, with the sign of ``other`` read
@@ -342,3 +342,30 @@ def copysign_backward(grad_output, self, other):
             num_warps=4,
         )
     return out
+
+
+def _vjp(seed, x, other, needs):
+    from flag_gems.ops.copysign import (
+        _prepare_copysign_args,
+        copysign_func,
+        copysign_func_scalar,
+    )
+    from flag_gems.utils.vtc import pointwise_vjp
+
+    if not isinstance(other, torch.Tensor):
+        return _scalar(seed, x, other), None
+    values = (x, other)
+    x, other = _prepare_copysign_args(x, other)
+    tensor = isinstance(other, torch.Tensor)
+    fn = copysign_func if tensor else copysign_func_scalar
+    active = tuple(i for i, need in enumerate(needs) if need)
+    dx = [None, None]
+    for i, g in zip(
+        active, pointwise_vjp(fn, seed.to(x.dtype), x, other, active=active)
+    ):
+        dx[i] = g.to(values[i].dtype)
+    return tuple(dx)
+
+
+def copysign_backward(grad_output, self, other):
+    return _vjp(grad_output, self, other, (True, False))[0]
