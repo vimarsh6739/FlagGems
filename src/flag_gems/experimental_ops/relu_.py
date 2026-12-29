@@ -16,6 +16,8 @@ import torch  # noqa: F401
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import overwrite_vjp
+
 
 @triton.jit
 def relu_(
@@ -55,3 +57,8 @@ def relu_(*args, **kwargs):
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     relu__kernel[grid](x, n_elements, BLOCK_SIZE=1024)
     return x
+
+
+def inplace_vjp(grad, x):
+    """Differentiate the overwritten vector from its original point."""
+    return overwrite_vjp(relu__kernel, grad, x)
