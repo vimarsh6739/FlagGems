@@ -23,7 +23,15 @@ import vtc
 import flag_gems
 from flag_gems.runtime import torch_device_fn
 
-from .linear import linear_kernel
+from .linear import (
+    _GEMV_BLOCK_K,
+    _GEMV_BLOCK_N,
+    _GEMV_MAX_M,
+    _GEMV_NUM_STAGES,
+    _GEMV_NUM_WARPS,
+    linear_gemv_kernel,
+    linear_kernel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +81,15 @@ def linear_backward(
     )
     if m and n:
         with torch_device_fn.device(input.device):
-            _dot(seed, x, w, b, dx, dw, db)
+            if (
+                input.dtype == torch.float32
+                and m <= _GEMV_MAX_M
+                and k <= _GEMV_BLOCK_K
+                and k
+            ):
+                _gemv(seed, x, w, b, dx, dw, db)
+            else:
+                _dot(seed, x, w, b, dx, dw, db)
     return (
         dx.view_as(input).to(input.dtype) if dx is not None else None,
         dw.to(weight.dtype) if dw is not None else None,
@@ -119,4 +135,35 @@ def _dot(seed, x, w, b, dx, dw, db):
         BLOCK_SIZE_M=bm,
         BLOCK_SIZE_N=bn,
         BLOCK_SIZE_K=bk,
+    )
+
+
+def _gemv(seed, x, w, b, dx, dw, db):
+    m, k = x.shape
+    n = w.shape[0]
+    bn, bk = _GEMV_BLOCK_N, _GEMV_BLOCK_K
+    blocks = triton.cdiv(n, bn)
+    split, dp, sk = 1, seed, 0
+    _reverse(linear_gemv_kernel, dx, dw, None, db)[(blocks, split)](
+        _bind(x, dx),
+        _bind(w, dw),
+        vtc.DuplicatedNoNeed.from_seed(dp),
+        _bind(b, db),
+        n,
+        k,
+        *x.stride(),
+        *w.stride(),
+        dp.stride(0),
+        dp.stride(-1),
+        sk,
+        triton.cdiv(k, split),
+        0,
+        1,
+        DIRECT=split == 1,
+        BIAS=db is not None,
+        BLOCK_SIZE_M=m,
+        BLOCK_SIZE_N=bn,
+        BLOCK_SIZE_K=bk,
+        num_warps=_GEMV_NUM_WARPS,
+        num_stages=_GEMV_NUM_STAGES,
     )

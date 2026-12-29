@@ -154,7 +154,7 @@ def linear_gemv_kernel(
     stride_pm,
     stride_pn,
     stride_pk,
-    K_CHUNK,
+    K_CHUNK: tl.constexpr,
     stride_bm,
     stride_bn,
     DIRECT: tl.constexpr,
