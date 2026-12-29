@@ -19,8 +19,10 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.mse_loss import func
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +79,13 @@ def mse_loss_backward(grad_output, self, target, reduction=1):
         reduction: Reduction mode (0=none, 1=mean, 2=sum)
     """
     logger.debug("GEMS MSE_LOSS_BACKWARD")
+
+    if reduction == 0:
+        seed = grad_output.reshape(-1)
+        point = self.reshape(-1)
+        labels = target.reshape(-1)
+        (dx,) = pointwise_vjp(func, seed.float(), point.float(), labels.float())
+        return dx.view_as(self).to(self.dtype)
 
     # Save original shape
     original_shape = self.shape
