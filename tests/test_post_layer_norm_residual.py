@@ -317,3 +317,32 @@ def test_post_layer_norm_residual_backward_residual_only(monkeypatch):
     utils.gems_assert_close(
         grad_residual, utils.to_reference(grad_output), torch.float32
     )
+
+
+@pytest.mark.parametrize("width", [73])
+@pytest.mark.parametrize("active", [(0, 1, 2, 3), (0,), (1,), (2, 3)])
+def test_vtc_post_layer_norm_residual(width, active):
+    from flag_gems.fused.post_layer_norm_residual import post_layer_norm_residual_vtc
+
+    torch.manual_seed(869)
+    values = tuple(
+        torch.randn(shape, device=flag_gems.device, requires_grad=i in active)
+        for i, shape in enumerate(((3, width), (3, width), (width,), (width,)))
+    )
+    before = tuple(a.detach().clone() for a in values)
+    ref = tuple(a.cpu().double().requires_grad_() for a in before)
+    y = post_layer_norm_residual_vtc(*values[:2], (width,), *values[2:], 1e-4)
+    expected = torch.layer_norm(ref[0], (width,), *ref[2:], 1e-4) + ref[1]
+    torch.testing.assert_close(y.cpu(), expected.float(), rtol=1e-5, atol=3e-6)
+    seed = torch.randn_like(y)
+    old = seed.clone()
+    gold = torch.autograd.grad(expected, [ref[i] for i in active], seed.cpu().double())
+    for g in (seed, torch.zeros_like(seed), seed):
+        gs = torch.autograd.grad(y, [values[i] for i in active], g, retain_graph=True)
+        for a, b in zip(gs, gold):
+            if g is seed:
+                torch.testing.assert_close(a.cpu(), b.float(), rtol=2e-5, atol=3e-6)
+            else:
+                assert not torch.count_nonzero(a)
+    assert all(torch.equal(a, b) for a, b in zip(values, before))
+    assert torch.equal(seed, old)

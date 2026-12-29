@@ -17,6 +17,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -212,7 +213,7 @@ def _validate_inputs(input, residual, normalized_shape, weight, bias):
 
 
 def _post_layer_norm_residual_forward(
-    input, residual, normalized_shape, weight, bias, eps, save_stats
+    input, residual, normalized_shape, weight, bias, eps, save_stats, vtc_ctx=None
 ):
     N = math.prod(normalized_shape)
     M = input.numel() // N
@@ -249,6 +250,13 @@ def _post_layer_norm_residual_forward(
                 TILE_N=tile_n,
                 SAVE_STATS=save_stats,
             )
+            if vtc_ctx is not None:
+                vtc_ctx.launch = (
+                    post_layer_norm_residual_one_pass_kernel.jit_function,
+                    grid,
+                    (M, N, eps),
+                    dict(TILE_M=tile_m, TILE_N=tile_n, SAVE_STATS=save_stats),
+                )
         else:
             post_layer_norm_residual_loop_kernel[(M, 1, 1)](
                 input,
@@ -389,4 +397,89 @@ def post_layer_norm_residual(
 
     return PostLayerNormResidual.apply(
         input, residual, normalized_shape, weight, bias, eps
+    )
+
+
+class _PostLayerNormVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, residual, shape, weight, bias, eps):
+        save = any(ctx.needs_input_grad[i] for i in (0, 3, 4))
+        y, mean, rstd, _, _ = _post_layer_norm_residual_forward(
+            x, residual, shape, weight, bias, eps, save, ctx
+        )
+        ctx.save_for_backward(
+            x, weight, bias, mean if save else None, rstd if save else None
+        )
+        ctx.residual_dtype = residual.dtype
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, w, b, mean, rstd = ctx.saved_tensors
+        fn, grid, sizes, meta = ctx.launch
+        active = tuple(ctx.needs_input_grad[i] for i in (0, 1, 3, 4))
+        names = ("input_ptr", "residual_ptr", "weight_ptr", "bias_ptr")
+        # The residual enters only as a sum. Its primal value never
+        # affects the VJP and is not saved by the original forward.
+        values = (x, torch.zeros_like(x, dtype=ctx.residual_dtype), w, b)
+
+        def wide(a):
+            return a.float() if a.dtype in (torch.float16, torch.bfloat16) else a
+
+        points = tuple(wide(a) for a in values)
+        grads = tuple(
+            torch.zeros_like(p) if need else None for p, need in zip(points, active)
+        )
+        args = tuple(
+            vtc.Duplicated(p, g) if g is not None else vtc.Const(p)
+            for p, g in zip(points, grads)
+        )
+        reuse = mean is not None and all(
+            a.dtype == p.dtype for a, p in zip(values, points)
+        )
+        stats = (
+            (mean, rstd)
+            if reuse
+            else tuple(x.new_empty((sizes[0],), dtype=torch.float32) for _ in range(2))
+        )
+        reverse = vtc.autodiff(
+            fn,
+            fast_math=True,
+            zeroed_grad_args=tuple(n for n, need in zip(names, active) if need),
+            saved_output_args=("mean_ptr", "rstd_ptr") if reuse else (),
+        )
+        with torch_device_fn.device(x.device):
+            reverse[grid](
+                *args[:2],
+                vtc.DuplicatedNoNeed.from_seed(wide(dy.resolve_neg())),
+                *args[2:],
+                vtc.Const(stats[0]),
+                vtc.Const(stats[1]),
+                *sizes,
+                **meta,
+            )
+        dx, dr, dw, db = tuple(
+            g.to(a.dtype) if g is not None else None for g, a in zip(grads, values)
+        )
+        return dx, dr, None, dw, db, None
+
+
+def post_layer_norm_residual_vtc(
+    input, residual, normalized_shape, weight, bias, eps=1e-5
+):
+    """Generated VJP for the fused, contiguous Triton path."""
+    shape = _normalize_shape(normalized_shape)
+    _validate_inputs(input, residual, shape, weight, bias)
+    if (
+        not input.numel()
+        or weight is None
+        or bias is None
+        or not input.is_contiguous()
+        or not residual.is_contiguous()
+    ):
+        raise NotImplementedError("Expected the fused Triton path")
+    if math.prod(shape) > 4096:
+        raise NotImplementedError("Expected a one-pass normalization")
+    return _PostLayerNormVTC.apply(
+        input, residual, shape, weight.contiguous(), bias.contiguous(), eps
     )
