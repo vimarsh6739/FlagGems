@@ -2871,6 +2871,7 @@ def _scatter_reduce_forward_impl(
     _deduplicate_programs=False,
     _use_product_lock=False,
     _product_grid_limit=None,
+    _vtc_divide=False,
 ):
     """Triton-accelerated scatter_reduce operation.
 
@@ -3153,6 +3154,12 @@ def _scatter_reduce_forward_impl(
                     out_strides_p[3],
                     out_strides_p[4],
                 )
+            if _vtc_divide and include_self:
+                # Self gives every denominator at least one contributor.
+                # Make the host division a differentiable FlagGems call.
+                from flag_gems.ops.div import true_divide
+
+                return true_divide(out, count).to(inp.dtype)
             has_contributions = count > 0
             count = torch.clamp(count, min=1.0)
             out = out / count
@@ -3238,6 +3245,8 @@ def _scatter_linear_reverse(x, index, src, grad, dim, reduce, nx, ns):
             entry = scatter_reduce_sum_2d_kernel.jit_function
         elif x.ndim != 2 and reduce == "sum":
             entry = scatter_reduce_sum_kernel.jit_function
+        elif x.ndim == 2 and reduce == "mean":
+            entry = scatter_reduce_mean_2d_kernel.jit_function
         else:
             raise NotImplementedError(reduce)
         if x.ndim == 2:
@@ -3270,6 +3279,18 @@ def _scatter_linear_reverse(x, index, src, grad, dim, reduce, nx, ns):
         grid = (triton.cdiv(index.numel(), block * loop),)
         unused = grad.new_empty(1, dtype=torch.int32)
         aux = ()
+        if reduce == "mean":
+            # Counts are passive. Replay the same atomic accumulation
+            # into private storage instead of retaining a count plane.
+            from flag_gems.ops.div_backward import _real_divide_vjp
+
+            numerator = torch.zeros_like(seed)
+            count = torch.ones_like(seed)
+            entry[grid](
+                index, src, numerator, count, unused, unused, *sizes, block, loop
+            )
+            seed, _ = _real_divide_vjp(seed, numerator, count, (0,))
+            aux = (vtc.Const(count),)
         active = vtc.Duplicated(src, ds) if ns else vtc.Const(src)
         total = vtc.Duplicated(torch.zeros_like(seed), seed)
         reverse = vtc.autodiff(
@@ -3310,7 +3331,7 @@ class _ScatterReduceVTC(torch.autograd.Function):
             return _scatter_reduce_rowwise(x, index, src, reduce, include, route)
         if route == "linear":
             return _scatter_reduce_forward_impl(
-                x, dim, index, src, reduce, include_self=include
+                x, dim, index, src, reduce, include_self=include, _vtc_divide=True
             )
         raise NotImplementedError(route)
 
@@ -3426,7 +3447,12 @@ def scatter_reduce_vtc(inp, dim, index, src, reduce, *, include_self=True):
         route = _select_rowwise_strategy(
             inp, dim, index, src, reduce, include_self, None
         )
-        if route is None and include_self and 1 <= inp.ndim <= 5 and (reduce == "sum"):
+        if (
+            route is None
+            and include_self
+            and 1 <= inp.ndim <= 5
+            and (reduce == "sum" or (reduce == "mean" and inp.ndim == 2))
+        ):
             route = "linear"
         if not (
             route == "linear"
