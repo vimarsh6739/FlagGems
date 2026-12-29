@@ -376,7 +376,7 @@ def _segment_reduce_uniform_forward_kernel(
     output,
     total_rows,
     segment_count,
-    segment_length,
+    segment_length: tl.constexpr,
     inner_size,
     data_size_axis,
     IS_SUM: tl.constexpr,
@@ -417,8 +417,7 @@ def _segment_reduce_uniform_forward_kernel(
     has_nan = tl.zeros((BLOCK_M, BLOCK_K), dtype=tl.int1)
     nan_value = tl.zeros((BLOCK_M, BLOCK_K), dtype=compute_dtype)
 
-    pos = 0
-    while pos < segment_length:
+    for pos in range(segment_length):
         data_offsets = base_offsets + pos * inner_size
         if IS_SUM or IS_MEAN:
             values = tl.load(data + data_offsets, mask=mask, other=0.0).to(
@@ -446,7 +445,6 @@ def _segment_reduce_uniform_forward_kernel(
             has_nan |= nan_mask
             nan_value = tl.where(nan_mask, values, nan_value)
             acc = tl.minimum(acc, tl.where(mask & ~nan_mask, values, float("inf")))
-        pos += 1
 
     if IS_MEAN:
         acc = acc / segment_length
@@ -549,6 +547,12 @@ def _uniform_vjp(data, grad, reduce, lengths, axis, n, inner):
         grid = (triton.cdiv(rows, m),)
         sizes = ()
         meta = {"BLOCK_M": m, "BLOCK_N": block}
+    else:
+        fn = _segment_reduce_uniform_forward_kernel
+        m, k = _get_uniform_kernel_config(data.device, inner)
+        grid = (triton.cdiv(rows, m), triton.cdiv(inner, k))
+        sizes = (inner,)
+        meta = {"BLOCK_M": m, "BLOCK_K": k}
     with torch_device_fn.device(data.device):
         reverse = vtc.autodiff(
             fn.jit_function, fast_math=True, zeroed_grad_args=("data",)
@@ -1068,7 +1072,7 @@ def _segment_reduce_backward(
         if reduce in ("sum", "mean", "prod"):
             n = _get_uniform_segment_length(data, lengths, axis)
             inner = _prod(data.shape[axis + 1 :])
-            if n is not None and n <= _UNIFORM_KERNEL_MAX_SEGMENT_LENGTH and inner == 1:
+            if n is not None and n <= _UNIFORM_KERNEL_MAX_SEGMENT_LENGTH:
                 return _uniform_vjp(
                     data.contiguous(),
                     grad.contiguous(),
@@ -1078,7 +1082,12 @@ def _segment_reduce_backward(
                     n,
                     inner,
                 )
-    if lengths is not None and offsets is None and reduce in ("sum", "mean"):
+    if (
+        initial is None
+        and lengths is not None
+        and offsets is None
+        and reduce in ("sum", "mean")
+    ):
         _check_reduce_and_dtype(data, reduce)
         axis = _wrap_axis(axis, data.dim())
         _check_index_tensor(data, lengths, "lengths", axis)
@@ -1089,7 +1098,7 @@ def _segment_reduce_backward(
         )
         if uniform_result is not None:
             return uniform_result
-    if lengths is not None and offsets is None and reduce in ("max", "min", "prod"):
+    if lengths is not None and offsets is None and reduce in ("max", "min"):
         _check_reduce_and_dtype(data, reduce)
         axis = _wrap_axis(axis, data.dim())
         _check_index_tensor(data, lengths, "lengths", axis)
