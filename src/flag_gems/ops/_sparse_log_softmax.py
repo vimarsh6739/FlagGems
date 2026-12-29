@@ -31,10 +31,12 @@ backward ``dV_i = dY_i - softmax(O_i) * sum_j dY_j``.
 """
 
 import logging
+import math
 
 import torch
 import triton
 import triton.language as tl
+import vtc
 from triton.language.extra import libdevice as _ld
 
 from flag_gems.ops.sort import sort
@@ -123,6 +125,16 @@ def _scatter_val(V, KEY, START, OUTV, Dn, n, BD: tl.constexpr):
 # --------------------------------------------------------------------------
 # forward
 # --------------------------------------------------------------------------
+
+
+@triton.jit
+def _lse_exp(x, BOUND: tl.constexpr):
+    if BOUND:
+        # The public forward retains libdevice rounding. In reverse
+        # use the differentiable Triton exponential at the same point.
+        return tl.exp(x)
+    else:
+        return _ld.exp(x)
 
 
 @triton.jit
@@ -244,7 +256,15 @@ def _lse_dense(
 
 @triton.jit
 def _lse_wide(
-    V, OUT, R, NP2R: tl.constexpr, OUTER, F64: tl.constexpr, VIA32: tl.constexpr
+    V,
+    OUT,
+    R,
+    NP2R: tl.constexpr,
+    OUTER,
+    F64: tl.constexpr,
+    VIA32: tl.constexpr,
+    BOUND: tl.constexpr = 0,
+    STABILIZER=None,
 ):
     """Case A when the dense reduce axis is a contiguous run of ``R`` elements.
 
@@ -260,12 +280,18 @@ def _lse_wide(
     raw = tl.load(V + base + r, mask=rm, other=0.0)
     if F64:
         x = raw.to(tl.float32).to(tl.float64) if VIA32 else raw.to(tl.float64)
-        mx = tl.max(tl.where(rm, x, float("-inf")), axis=0)
-        s = tl.sum(tl.where(rm, _ld.exp(x - mx), 0.0), axis=0)
+        shift = x
+        if BOUND:
+            shift = tl.load(STABILIZER + base + r, mask=rm, other=0.0)
+        mx = tl.max(tl.where(rm, shift, float("-inf")), axis=0)
+        s = tl.sum(tl.where(rm, _lse_exp(x - mx, BOUND), 0.0), axis=0)
     else:
         x = raw.to(tl.float32)
-        mx = tl.max(tl.where(rm, x, float("-inf")), axis=0)
-        s = tl.sum(tl.where(rm, _ld.exp(x - mx), 0.0), axis=0)
+        shift = x
+        if BOUND:
+            shift = tl.load(STABILIZER + base + r, mask=rm, other=0.0)
+        mx = tl.max(tl.where(rm, shift, float("-inf")), axis=0)
+        s = tl.sum(tl.where(rm, _lse_exp(x - mx, BOUND), 0.0), axis=0)
     ls = tl.log(s)
     tl.store(OUT + base + r, (tl.where(rm, x, 0.0) - mx) - ls, mask=rm)
 
@@ -868,6 +894,70 @@ def _forward(self, dim, out_dtype):
     )
 
 
+def _value_vjp(oval, dy, dim, sparse_dim, size, dense_shape, ginfo):
+    """The saved log probabilities are logits shifted by one constant
+    per group. The VJP is invariant under that shift. Use them as the
+    point for combined reverse, without another saved input or an
+    aliasing saved-output argument.
+    """
+    dx = torch.zeros_like(oval)
+    if not oval.numel():
+        return dx
+    nnz, cn = oval.shape
+    f64 = oval.dtype == torch.float64
+    a = dim - sparse_dim
+    red = dense_shape[a]
+    outer = math.prod(dense_shape[:a])
+    inner = math.prod(dense_shape[a + 1 :])
+    bound = red
+    n2 = triton.next_power_of_2(red)
+    if inner == 1:
+        kernel = _lse_wide
+        grid = (nnz, outer)
+        args = (red, n2, outer, f64, False)
+    else:
+        raise ValueError("Expected contiguous log softmax groups")
+    reverse = vtc.autodiff(kernel, fast_math=True, zeroed_grad_args=("V",))
+    # A finite maximum only shifts the logits. Keep this stabilizer
+    # passive to avoid accumulating cancellation error in its lane.
+    reverse[grid](
+        vtc.Duplicated(oval, dx),
+        vtc.DuplicatedNoNeed.from_seed(dy),
+        *args,
+        BOUND=bound,
+        STABILIZER=vtc.Const(oval),
+    )
+    return dx
+
+
+def _log_softmax_vjp(ctx, grad_out):
+    (oval,) = ctx.saved_tensors
+    if not oval.numel():
+        dx = torch.zeros_like(oval)
+    else:
+        if grad_out.is_coalesced():
+            idx = grad_out._indices()
+            vals = grad_out._values()
+        else:
+            idx, vals, _ = triton_coalesce(grad_out)
+        if ctx.sparse_dim <= 8:
+            dy = _aligned_grad(ctx.size, ctx.sparse_dim, oval, ctx.indices, idx, vals)
+        else:
+            dy = vals.reshape_as(oval)
+        dx = _value_vjp(
+            oval, dy, ctx.dim, ctx.sparse_dim, ctx.size, ctx.dense_shape, ctx.ginfo
+        )
+    grads = torch.sparse_coo_tensor(  # allow-torch-compute: package gradient values
+        ctx.indices,
+        dx.reshape((oval.shape[0],) + tuple(ctx.dense_shape)),
+        ctx.size,
+        dtype=ctx.in_dtype,
+        device=ctx.indices.device,
+        is_coalesced=True,
+    )
+    return grads, None, None
+
+
 class _SparseLogSoftmax(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, dim, out_dtype):
@@ -895,6 +985,8 @@ class _SparseLogSoftmax(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
+        if ctx.dim >= ctx.sparse_dim and math.prod(ctx.size[ctx.dim + 1 :]) == 1:
+            return _log_softmax_vjp(ctx, grad_out)
         oval = ctx.saved_tensors[0]
         nnz = oval.shape[0]
         # Rank <= 8 takes the fast path; beyond that the general kernels below
@@ -1163,14 +1255,14 @@ def _bwd_join(
 ):
     """Copy each joined grad row onto the output support; misses stay zero.
 
-    One program per output row: the row's coordinate rank is looked up in the
+    Each output tile looks up the row's coordinate rank in the
     upstream index matrix (row-major, ascending, duplicate-free — both supports
     are coalesced) and its payload is copied to ``j_vals``.  Rows without an
     upstream coordinate keep the zero-initialized buffer, which is exactly the
     native "absent coordinate contributes G = 0" rule.
     """
     row = tl.program_id(0)
-    co = tl.arange(0, BLOCK)
+    co = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     m = co < CN
     needle = _bwd_fast_gkey(
         y_idx, row, row < row + 1, y_nnz, S0, S1, S2, S3, S4, S5, S6, S7, RANK
@@ -1346,6 +1438,41 @@ def _bwd_fast_gwrite(
         tl.store(DO + p * Dn + off, g2 - _ld.exp(ov) * a, mask=md)
 
 
+def _aligned_grad(shape, sparse_dim, y_vals, y_indices, grad_indices, grad_values):
+    y_nnz, cn = y_vals.shape
+    g_nnz = grad_indices.shape[1]
+    y_idx = y_indices.contiguous()
+    g_idx = grad_indices.contiguous()
+    g_vals = grad_values.contiguous().reshape(g_nnz, cn)
+    dy = torch.zeros_like(y_vals)
+    if g_nnz > 0:
+        fs = _bwd_fast_strides8(_plain_rank_strides(shape, sparse_dim))
+        steps = max(1, min(62, int(max(g_nnz, 2) - 1).bit_length() + 1))
+        bc = max(min(1024, triton.next_power_of_2(cn)), 1)
+        _bwd_join[(y_nnz, triton.cdiv(cn, bc))](
+            g_vals,
+            g_idx,
+            y_idx,
+            dy,
+            g_nnz,
+            y_nnz,
+            fs[0],
+            fs[1],
+            fs[2],
+            fs[3],
+            fs[4],
+            fs[5],
+            fs[6],
+            fs[7],
+            RANK=min(sparse_dim, 8),
+            STEPS=steps,
+            CN=cn,
+            BLOCK=bc,
+        )
+
+    return dy
+
+
 def _bwd_fast_backward(
     dim,
     sparse_dim,
@@ -1374,41 +1501,13 @@ def _bwd_fast_backward(
     cn = max(cn, 1)
     device = oval.device
     y_nnz = int(oval.shape[0])
-    g_nnz = int(grad_indices.shape[1])
     o_vals = torch.empty((y_nnz,) + tail, dtype=oval.dtype, device=device)
     if y_nnz == 0:
         return o_vals
 
     y_vals = oval.reshape(y_nnz, cn)
-    y_idx = y_indices.contiguous()
-    g_idx = grad_indices.contiguous()
-    g_vals = grad_values.contiguous().reshape(g_nnz, cn)
     o_flat = o_vals.reshape(y_nnz, cn)
-    dy = torch.zeros_like(y_vals)
-    if g_nnz > 0:
-        fs = _bwd_fast_strides8(_plain_rank_strides(shape, sparse_dim))
-        steps = max(1, min(62, int(max(g_nnz, 2) - 1).bit_length() + 1))
-        bc = max(min(1024, triton.next_power_of_2(cn)), 1)
-        _bwd_join[(y_nnz,)](
-            g_vals,
-            g_idx,
-            y_idx,
-            dy,
-            g_nnz,
-            y_nnz,
-            fs[0],
-            fs[1],
-            fs[2],
-            fs[3],
-            fs[4],
-            fs[5],
-            fs[6],
-            fs[7],
-            RANK=min(sparse_dim, 8),
-            STEPS=steps,
-            CN=cn,
-            BLOCK=bc,
-        )
+    dy = _aligned_grad(shape, sparse_dim, y_vals, y_indices, grad_indices, grad_values)
 
     if dim < sparse_dim:
         # The forward saved the pool segmentation of the coalesced support:

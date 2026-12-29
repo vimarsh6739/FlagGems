@@ -786,3 +786,43 @@ def test__sparse_log_softmax_backward_support_diff(
     # support: this is the contract the fused kernels must not break.
     assert res_grad._nnz() == ref_grad._nnz()
     assert res_grad.is_coalesced() == ref_grad.is_coalesced()
+
+
+def _vtc_log_compare(dense, dim, dtype):
+    ids = (
+        torch.cartesian_prod(torch.arange(5), torch.arange(3))
+        .T.contiguous()
+        .to(flag_gems.device)
+    )
+    values = torch.randn(15, *dense, device=ids.device, dtype=dtype)
+    shape = (5, 3) + dense
+    x = torch.sparse_coo_tensor(ids, values, shape, is_coalesced=True).requires_grad_()
+    before = values.clone()
+    y = flag_gems._sparse_log_softmax(x, dim, False)
+    saved = y.values().detach().clone()
+    ref = values.cpu().double().requires_grad_()
+    expected = ref.view(shape).log_softmax(dim).reshape_as(ref)
+    tol = 3e-6 if dtype == torch.float32 else 1e-11
+    torch.testing.assert_close(saved.cpu().double(), expected, atol=tol, rtol=tol)
+    g = torch.randn_like(saved)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        dy = torch.sparse_coo_tensor(ids, seed, shape, is_coalesced=True)
+        (got,) = torch.autograd.grad(y, x, dy, retain_graph=True)
+        (want,) = torch.autograd.grad(
+            expected, ref, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(
+            got.values().cpu().double(), want, rtol=tol, atol=tol
+        )
+        assert torch.equal(got.indices(), ids)
+        assert torch.equal(y.values(), saved)
+        assert torch.equal(values, before)
+        assert torch.equal(seed, old)
+
+
+@pytest.mark.sparse_log_softmax
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("dense", [(53,), (3, 137), (3, 513)])
+def test_vtc_sparse_log_softmax_wide(dense, dtype):
+    _vtc_log_compare(dense, len(dense) + 1, dtype)
