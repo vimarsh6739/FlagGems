@@ -1123,3 +1123,55 @@ def ctc_loss_from_logits(logits, targets, input_lengths, target_lengths, blank=0
     return _AlignmentLoss.apply(
         _LogProbabilities.apply(logits), targets, input_lengths, target_lengths, blank
     )
+
+
+def _rolling_workspace(logits, state_count):
+    from flag_gems.ops.log_softmax import log_softmax
+
+    scores = log_softmax(logits, -1)
+    b = scores.shape[1]
+    work = scores.new_empty((b, 2, state_count))
+    # Both rows alternate between reading and overwriting the same
+    # storage. The workspace is active in/out in combined reverse.
+    return (
+        scores,
+        scores.new_empty(b),
+        torch.zeros_like(scores),
+        vtc.Duplicated(work, torch.zeros_like(work)),
+    )
+
+
+def _rolling_logits_vjp(
+    logits, targets, input_lengths, target_lengths, offsets, state_count, seed, blank=0
+):
+    """Joint unreduced loss and logits VJP with prepared CTC metadata."""
+    from flag_gems.ops.log_softmax import log_softmax_inner_vjp
+
+    t, b, c = logits.shape
+    with torch_device_fn.device(logits.device):
+        scores, loss, ds, work = _rolling_workspace(logits, state_count)
+        vtc.autodiff(
+            _ctc_loss_forward_no_grad_kernel.jit_function,
+            fast_math=True,
+            strong_zero=True,
+            zeroed_grad_args=("log_probs",),
+        )[(b,)](
+            vtc.Duplicated(scores, ds),
+            vtc.Const(targets),
+            vtc.Const(input_lengths),
+            vtc.Const(target_lengths),
+            vtc.Const(offsets),
+            vtc.Duplicated(loss, seed.contiguous().clone()),
+            work,
+            t,
+            b,
+            c,
+            targets.shape[-1],
+            state_count,
+            blank,
+            targets.ndim == 1,
+            triton.next_power_of_2(state_count),
+            num_warps=1,
+            num_stages=1,
+        )
+    return loss, log_softmax_inner_vjp(ds, logits, scores)
