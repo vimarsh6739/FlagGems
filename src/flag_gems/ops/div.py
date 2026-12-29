@@ -524,3 +524,26 @@ def ts_vjp(grad, x, scalar):
         active=(0,),
     )
     return result.to(x.dtype)
+
+
+def st_vjp(grad, scalar, x):
+    """Pull back the scalar overload using the original promoted payload."""
+    from flag_gems.utils.vtc import pointwise_vjp
+
+    if not x.is_floating_point() or grad.shape != x.shape or grad.device != x.device:
+        raise ValueError("Expected a floating point input and matching cotangent")
+    compute, _ = promoted_dtypes(scalar, x, kind="INT_TO_FLOAT", allow_fp8_storage=True)
+    arg, bits = scalar_payload(scalar, compute)
+    value = x.to(compute)
+    (result,) = pointwise_vjp(
+        real_div_scalar_tensor,
+        grad.to(compute),
+        arg,
+        value,
+        kernel_dtype(compute),
+        bits,
+        False,
+        0,
+        active=(1,),
+    )
+    return result.to(x.dtype)
