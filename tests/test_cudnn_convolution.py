@@ -710,3 +710,58 @@ def test_cudnn_convolution_invalid_ndim(shape, kernel):
             deterministic=False,
             allow_tf32=False,
         )
+
+
+@pytest.mark.cudnn_convolution
+@pytest.mark.parametrize(
+    "ci,co,k,groups",
+    [(3, 6, (3, 3), 3), (17, 19, (1, 1), 1), (6, 10, (3, 2), 2), (4, 6, (2, 2, 3), 2)],
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_vtc_cudnn_autograd(ci, co, k, groups, dtype):
+    torch.manual_seed(42)
+    dim = len(k)
+    x = torch.randn(
+        2, ci, *(7, 9, 5)[:dim], device=flag_gems.device, dtype=dtype
+    ).transpose(-1, -2)
+    w = (
+        torch.randn(co, ci // groups, *k, device=x.device, dtype=dtype)
+        .transpose(-1, -2)
+        .contiguous()
+        .transpose(-1, -2)
+    )
+    p = (0,) * dim if max(k) == 1 else (1,) * dim
+    st = (1,) * dim if max(k) == 1 else (2, 1, 1)[:dim]
+    dl = (1,) * dim
+    a, f = [t.cpu().double().requires_grad_() for t in (x, w)]
+    conv = torch.nn.functional.conv3d if dim == 3 else torch.nn.functional.conv2d
+    expected = conv(a, f, None, st, p, dl, groups)
+    tol = 2e-3 if dtype == torch.float16 else 3e-6
+
+    def check(y, e):
+        delta = y.cpu().double() - e
+        assert delta.norm() <= tol * e.norm()
+        assert delta.abs().max() <= 3 * tol * e.abs().max()
+
+    for both in (False, True):
+        x.requires_grad_(both)
+        w.requires_grad_(True)
+        y = flag_gems.cudnn_convolution(x, w, p, st, dl, groups, False, False, False)
+        check(y, expected)
+        g = torch.randn_like(y)
+        for seed in (g, torch.zeros_like(g), -g, g):
+            old = seed.clone()
+            actual = torch.autograd.grad(
+                y, [x, w] if both else [w], seed, retain_graph=True
+            )
+            want = torch.autograd.grad(
+                expected,
+                [a, f] if both else [f],
+                seed.cpu().double(),
+                retain_graph=True,
+            )
+            for got, ref in zip(actual, want):
+                check(got, ref)
+            assert torch.equal(seed, old)
+            assert torch.equal(x.cpu().double(), a)
+            assert torch.equal(w.cpu().double(), f)

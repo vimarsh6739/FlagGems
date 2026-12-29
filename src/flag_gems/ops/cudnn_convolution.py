@@ -22,6 +22,7 @@ import triton.language as tl
 from flag_gems.ops.conv1d import conv1d
 from flag_gems.ops.conv2d import conv2d
 from flag_gems.ops.conv3d import conv3d
+from flag_gems.utils.vtc_conv import conv_operand, conv_results
 from flag_gems.utils.vtc_outer import product_launch
 
 try:
@@ -289,10 +290,34 @@ def _depthwise_conv_kernel(
     )
 
 
-def _conv_launch(fn, grid, seed, x, w, out, *args, **opts):
-    if seed is None:
+class _SelectedConv(torch.autograd.Function):
+    """Connect direct convolution launches to composed differentiable ops."""
+
+    @staticmethod
+    def forward(ctx, x, w, out, fn, grid, args, opts):
+        ctx.save_for_backward(x, w)
         fn[grid](x, w, out, *args, **opts)
+        if isinstance(fn, triton.runtime.Autotuner):
+            config = fn.best_config
+            opts.update(
+                config.kwargs, num_warps=config.num_warps, num_stages=config.num_stages
+            )
+            grid = grid(opts)
+            fn = fn.fn
+        ctx.params = fn, grid, args, opts
         return out
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, w = ctx.saved_tensors
+        fn, grid, args, opts = ctx.params
+        dtype = x.dtype
+        x, w, g = (conv_operand(t, dtype) for t in (x, w, dy))
+        values = _pullback(fn, grid, ctx.needs_input_grad[:2], x, w, g, args, opts)
+        return *conv_results(values, dtype), None, None, None, None, None
+
+
+def _pullback(fn, grid, needs, x, w, seed, args, opts):
     if x.untyped_storage().data_ptr() == w.untyped_storage().data_ptr():
         w = w.clone()
     if any(
@@ -300,6 +325,15 @@ def _conv_launch(fn, grid, seed, x, w, out, *args, **opts):
         for t in (x, w)
     ):
         seed = seed.clone()
+    return product_launch(fn, grid, needs, x, w, seed, *args, **opts)
+
+
+def _conv_launch(fn, grid, seed, x, w, out, *args, **opts):
+    if seed is None:
+        if torch.is_grad_enabled() and (x.requires_grad or w.requires_grad):
+            return _SelectedConv.apply(x, w, out, fn, grid, args, opts)
+        fn[grid](x, w, out, *args, **opts)
+        return out
     if isinstance(fn, triton.runtime.Autotuner):
         # A standalone call has no saved selection. Use a legal
         # configuration of the original autotuned forward.
@@ -309,9 +343,7 @@ def _conv_launch(fn, grid, seed, x, w, out, *args, **opts):
         )
         grid = grid(opts)
         fn = fn.fn
-    return product_launch(
-        fn, grid, (True, False), x, w, seed.view(out.shape), *args, **opts
-    )[0]
+    return _pullback(fn, grid, (True, False), x, w, seed.view(out.shape), args, opts)[0]
 
 
 def _depthwise_conv(input, weight, padding, stride, dilation, ndim, seed=None):
@@ -1015,6 +1047,16 @@ def _conv_forward(input, weight, padding, stride, dilation, groups):
     ndim = input.ndim - 2
 
     selected = _select_conv(input, weight, padding, stride, dilation, groups)
+    if (
+        selected not in (conv2d, conv3d)
+        and torch.is_grad_enabled()
+        and (input.requires_grad or weight.requires_grad)
+    ):
+        # Direct kernels accept arbitrary element strides. The adjoint
+        # uses floating opmath buffers with one binding for each point
+        # and shadow. Give them matching element strides, including for
+        # expanded or sliced operands.
+        input, weight = input.contiguous(), weight.contiguous()
     if selected is _depthwise_conv:
         return selected(input, weight, padding, stride, dilation, ndim)
     if selected is _pointwise_conv:
