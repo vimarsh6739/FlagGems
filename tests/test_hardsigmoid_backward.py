@@ -36,3 +36,14 @@ def test_hardsigmoid_backward(shape, dtype):
     res_out = flag_gems.hardsigmoid_backward(grad_output, inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.hardsigmoid_backward
+def test_hardsigmoid_boundary_vjp():
+    x = torch.tensor([[-3.0, 0.0, 3.0], [2.5, -5.0, 0.5]], device=flag_gems.device).T
+    seed = torch.linspace(-2, 3, 6, device=x.device).view_as(x)
+    ref = x.cpu().double().requires_grad_()
+    value = torch.nn.functional.hardsigmoid(ref)
+    (expected,) = torch.autograd.grad(value, ref, seed.cpu().double())
+    grad = flag_gems.hardsigmoid_backward(seed, x)
+    torch.testing.assert_close(grad.cpu(), expected.float(), atol=2e-7, rtol=1e-6)
