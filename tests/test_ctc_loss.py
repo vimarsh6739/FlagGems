@@ -944,3 +944,31 @@ def test_ctc_loss_vtc_rolling(packed):
         torch.testing.assert_close(grad.cpu().double(), expected, rtol=3e-6, atol=3e-6)
         assert torch.equal(direction.cpu(), seed)
         assert torch.equal(args[0].cpu(), x)
+
+
+@pytest.mark.ctc_loss
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("reduction", [1, 2])
+def test_ctc_loss_vtc_full(packed, reduction):
+    from flag_gems.ops.ctc_loss import _full_length_logits_vjp
+
+    generator = torch.Generator().manual_seed(514)
+    x = torch.randn((13, 3, 8), generator=generator)
+    target = torch.tensor([[1, 2, 2, 1], [2, 2, 0, 0], [3, 1, 2, 0]])
+    il, tlens = torch.tensor([13, 13, 13]), torch.tensor([4, 2, 3])
+    if packed:
+        target = torch.cat([a[:l] for a, l in zip(target, tlens)])
+    offsets = tlens.cumsum(0) - tlens
+    point = x.double().requires_grad_()
+    want = F.ctc_loss(point.log_softmax(-1), target, il, tlens, reduction="none")
+    if reduction == 1:
+        want = want / tlens / 3
+    args = [a.to(flag_gems.device) for a in (x, target, tlens, offsets)]
+    for seed in [torch.randn(3, generator=generator), torch.zeros(3)]:
+        direction = seed.to(flag_gems.device)
+        y, grad = _full_length_logits_vjp(*args, 9, direction, reduction=reduction)
+        expected = torch.autograd.grad(want, point, seed.double(), retain_graph=True)[0]
+        torch.testing.assert_close(y.cpu().double(), want, rtol=3e-6, atol=3e-6)
+        torch.testing.assert_close(grad.cpu().double(), expected, rtol=3e-6, atol=3e-6)
+        assert torch.equal(direction.cpu(), seed)
+        assert torch.equal(args[0].cpu(), x)

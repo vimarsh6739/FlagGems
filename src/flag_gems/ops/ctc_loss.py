@@ -1175,3 +1175,46 @@ def _rolling_logits_vjp(
             num_stages=1,
         )
     return loss, log_softmax_inner_vjp(ds, logits, scores)
+
+
+def _full_length_logits_vjp(
+    logits,
+    targets,
+    target_lengths,
+    offsets,
+    state_count,
+    seed,
+    blank=0,
+    reduction=_REDUCTION_SUM,
+):
+    """Full-length CTC contributions and their joint VJP at the logits."""
+    from flag_gems.ops.log_softmax import log_softmax_inner_vjp
+
+    t, b, c = logits.shape
+    with torch_device_fn.device(logits.device):
+        scores, loss, ds, work = _rolling_workspace(logits, state_count)
+        vtc.autodiff(
+            _ctc_loss_forward_full_length_reduce_kernel.jit_function,
+            fast_math=True,
+            strong_zero=True,
+            zeroed_grad_args=("log_probs",),
+        )[(b,)](
+            vtc.Duplicated(scores, ds),
+            vtc.Const(targets),
+            vtc.Const(target_lengths),
+            vtc.Const(offsets),
+            vtc.Duplicated(loss, seed.contiguous().clone()),
+            work,
+            t,
+            b,
+            c,
+            targets.shape[-1],
+            state_count,
+            blank,
+            targets.ndim == 1,
+            reduction,
+            triton.next_power_of_2(state_count),
+            num_warps=1,
+            num_stages=1,
+        )
+    return loss, log_softmax_inner_vjp(ds, logits, scores)
