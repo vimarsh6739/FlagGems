@@ -62,3 +62,29 @@ def test_vtc_rrelu_eval():
         assert torch.equal(actual.cpu(), expected.float())
         assert torch.equal(seed, before)
         assert torch.equal(noise, saved)
+
+
+@pytest.mark.rrelu_with_noise_backward
+def test_vtc_rrelu_sampled():
+    from flag_gems.ops.rrelu_with_noise import _rrelu_with_noise_train
+    from flag_gems.ops.rrelu_with_noise_backward import _sampled
+
+    x = torch.randn((17, 29), device=flag_gems.device).T
+    x[0] = 0.0
+    g = torch.randn_like(x)
+    raw = torch.rand_like(x) * 0.25 + 0.125
+    val, noise = _rrelu_with_noise_train(x, raw)
+    saved = noise.clone()
+    r = x.cpu().double().requires_grad_()
+    ref = torch.where(r <= 0, r * raw.cpu().double(), r)
+    torch.testing.assert_close(val.cpu(), ref.float())
+    assert torch.equal(noise, torch.where(x <= 0, raw, 1.0))
+    for seed in (g, torch.zeros_like(g), -g, g):
+        before = seed.clone()
+        actual = _sampled(seed, noise)
+        (expected,) = torch.autograd.grad(
+            ref, r, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(actual.cpu(), expected.float())
+        assert torch.equal(seed, before)
+        assert torch.equal(noise, saved)
