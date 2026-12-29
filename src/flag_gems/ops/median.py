@@ -855,67 +855,60 @@ def median_f16_strided_key_select_kernel(
     inner_size,
     BLOCK: tl.constexpr,
     BLOCK_OUT: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     out_offsets = tl.program_id(0) * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
     out_mask = out_offsets < total_outputs
     inner_offsets = out_offsets % inner_size
     outer_offsets = out_offsets // inner_size
-    cols = tl.arange(0, BLOCK)
-    valid = (cols[None, :] < reduction_size) & out_mask[:, None]
-    ptrs = (
-        inp
-        + outer_offsets[:, None] * reduction_size * inner_size
-        + cols[None, :] * inner_size
-        + inner_offsets[:, None]
+    if REUSE_INDEX:
+        first_match = tl.load(indices + out_offsets, out_mask, other=0)
+    else:
+        cols = tl.arange(0, BLOCK)
+        valid = (cols[None, :] < reduction_size) & out_mask[:, None]
+        ptrs = (
+            inp
+            + outer_offsets[:, None] * reduction_size * inner_size
+            + cols[None, :] * inner_size
+            + inner_offsets[:, None]
+        )
+        data = tl.load(ptrs, mask=valid, other=0.0)
+
+        nan_mask = valid & (data != data)
+        nan_i32 = nan_mask.to(tl.int32)
+        has_nan = tl.max(nan_i32, axis=1) != 0
+        first_nan = tl.argmax(nan_i32, axis=1)
+
+        keys = _f16_order_key(data).to(tl.uint32)
+        finite = valid & ~nan_mask
+        key_min_fill = tl.full((), 0xFFFF, dtype=tl.uint32)
+        key_max_fill = tl.full((), 0, dtype=tl.uint32)
+        row_min = tl.min(tl.where(finite, keys, key_min_fill), axis=1)
+        row_max = tl.max(tl.where(finite, keys, key_max_fill), axis=1)
+
+        lo = row_min
+        hi = row_max
+        rank = (reduction_size - 1) // 2
+        for _ in tl.static_range(0, 16):
+            mid = lo + ((hi - lo) >> 1)
+            le_count = tl.sum((finite & (keys <= mid[:, None])).to(tl.int32), axis=1)
+            take_left = le_count > rank
+            hi = tl.where(take_left, mid, hi)
+            lo = tl.where(take_left, lo, mid + 1)
+
+        selected_key = lo
+        key_match = finite & (keys == selected_key[:, None])
+        selected_key_first = tl.argmax(key_match.to(tl.int32), axis=1)
+
+        first_match = tl.where(has_nan, first_nan, selected_key_first)
+        tl.store(indices + out_offsets, first_match.to(tl.int64), out_mask)
+    loc = (
+        outer_offsets * reduction_size * inner_size
+        + first_match * inner_size
+        + inner_offsets
     )
-    data = tl.load(ptrs, mask=valid, other=0.0)
-
-    nan_mask = valid & (data != data)
-    nan_i32 = nan_mask.to(tl.int32)
-    has_nan = tl.max(nan_i32, axis=1) != 0
-    first_nan = tl.argmax(nan_i32, axis=1)
-    nan_value = tl.load(
-        inp
-        + outer_offsets * reduction_size * inner_size
-        + first_nan * inner_size
-        + inner_offsets,
-        mask=out_mask,
-        other=0.0,
-    )
-
-    keys = _f16_order_key(data).to(tl.uint32)
-    finite = valid & ~nan_mask
-    key_min_fill = tl.full((), 0xFFFF, dtype=tl.uint32)
-    key_max_fill = tl.full((), 0, dtype=tl.uint32)
-    row_min = tl.min(tl.where(finite, keys, key_min_fill), axis=1)
-    row_max = tl.max(tl.where(finite, keys, key_max_fill), axis=1)
-
-    lo = row_min
-    hi = row_max
-    rank = (reduction_size - 1) // 2
-    for _ in tl.static_range(0, 16):
-        mid = lo + ((hi - lo) >> 1)
-        le_count = tl.sum((finite & (keys <= mid[:, None])).to(tl.int32), axis=1)
-        take_left = le_count > rank
-        hi = tl.where(take_left, mid, hi)
-        lo = tl.where(take_left, lo, mid + 1)
-
-    selected_key = lo
-    key_match = finite & (keys == selected_key[:, None])
-    selected_key_first = tl.argmax(key_match.to(tl.int32), axis=1)
-    selected_value = tl.load(
-        inp
-        + outer_offsets * reduction_size * inner_size
-        + selected_key_first * inner_size
-        + inner_offsets,
-        mask=out_mask,
-        other=0.0,
-    )
-
-    selected_value = tl.where(has_nan, nan_value, selected_value)
-    first_match = tl.where(has_nan, first_nan, selected_key_first)
-    tl.store(values + out_offsets, selected_value, mask=out_mask)
-    tl.store(indices + out_offsets, first_match.to(tl.int64), mask=out_mask)
+    value = tl.load(inp + loc, out_mask, other=0.0)
+    tl.store(values + out_offsets, value, out_mask)
 
 
 @libentry()
@@ -1591,6 +1584,8 @@ def _median_entry(x, dim):
     width = x.shape[dim]
     if _use_fp32_key_select(x.dtype, width) and x.is_contiguous() and dim != x.ndim - 1:
         return median_fp32_strided_key_select_kernel
+    if _use_f16_key_select(x.dtype, width) and x.is_contiguous() and dim != x.ndim - 1:
+        return median_f16_strided_key_select_kernel
     if _use_fp32_key_select(x.dtype, width):
         return median_fp32_key_select_kernel
     if _use_f16_key_select(x.dtype, width):
