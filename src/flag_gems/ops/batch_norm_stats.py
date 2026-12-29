@@ -33,9 +33,9 @@ def batch_norm_stats_kernel_multi_channel(
     input_pointer,
     mean_pointer,
     invstd_pointer,
-    batch_dim,
+    batch_dim: tl.constexpr,
     channel_dim,
-    spatial_dim,
+    spatial_dim: tl.constexpr,
     input_batch_stride,
     input_feat_stride,
     input_spatial_stride,
@@ -53,7 +53,7 @@ def batch_norm_stats_kernel_multi_channel(
     feat_start = pid * CHANNELS_PER_PROG
 
     count = batch_dim * spatial_dim
-    fcount = count.to(tl.float32)
+    fcount = tl.full((), count, tl.float32)
 
     spatial_offsets = tl.arange(0, BLOCK_S)
     spatial_mask = spatial_offsets < spatial_dim
@@ -241,6 +241,19 @@ def _statistics(input, eps, ctx=None):
                 CHANNELS_PER_PROG=channels_per_prog,
                 num_warps=num_warps,
             )
+            if ctx is not None:
+                meta = dict(
+                    BLOCK_B=block_b,
+                    BLOCK_S=block_s,
+                    CHANNELS_PER_PROG=channels_per_prog,
+                    num_warps=num_warps,
+                )
+                ctx.launch = (
+                    batch_norm_stats_kernel_multi_channel.jit_function,
+                    grid,
+                    (N, C, spatial, *input_3d.stride(), eps),
+                    meta,
+                )
         else:
             # Standard path: one channel per program with autotune
             _, meta = batch_norm_stats_kernel[(C,)](
@@ -308,7 +321,5 @@ class _StatsVTC(torch.autograd.Function):
 
 def batch_norm_stats_vtc(input, eps):
     """Provide both statistics as differentiable results of the selected forward."""
-    n, c = input.shape[:2]
-    if c >= 256 and input.numel() <= 4096 * c and input.numel() >= 2 * n * c:
-        raise NotImplementedError("Expected one channel per program")
+
     return _StatsVTC.apply(input, eps)

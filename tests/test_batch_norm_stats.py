@@ -142,7 +142,7 @@ def test_batch_norm_stats_empty(shape, dtype):
     utils.gems_assert_close(res_invstd, ref_invstd, torch.float32, equal_nan=True)
 
 
-@pytest.mark.parametrize("channels", [7])
+@pytest.mark.parametrize("channels", [7, 257])
 def test_vtc_batch_norm_stats(channels):
     from flag_gems.ops.batch_norm_elemt import batch_norm_elemt_vtc
     from flag_gems.ops.batch_norm_stats import batch_norm_stats_vtc
