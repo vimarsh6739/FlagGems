@@ -291,6 +291,7 @@ def _fht_kernel_1d_native(
     LOG_N: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     SCALE: tl.constexpr,
+    GATHER: tl.constexpr = False,
 ):
     """FHT butterfly — 1D single-row, native fp16/bf16, reversed stage order."""
     pid = tl.program_id(0)
@@ -300,7 +301,7 @@ def _fht_kernel_1d_native(
 
     # Reversed butterfly: stride N/2, N/4, ..., 2, 1
     for s_rev in tl.static_range(LOG_N):
-        x = _butterfly_stage_1d(x, BLOCK_SIZE, 1 << (LOG_N - 1 - s_rev))
+        x = _butterfly_stage_1d(x, BLOCK_SIZE, 1 << (LOG_N - 1 - s_rev), GATHER)
 
     x = x * SCALE
     tl.store(
@@ -750,6 +751,7 @@ def _launch_kernel(
         if fn not in (
             _fht_kernel_1d,
             _fht_kernel_2d,
+            _fht_kernel_1d_native,
         ):
             raise NotImplementedError("No generated pullback for this Hadamard launch")
         # The linear transform needs no saved point. The incoming seed

@@ -232,7 +232,12 @@ def test_hadamard_transform_mn_leading_dims(shape, dtype):
 
 @pytest.mark.parametrize(
     "rows,width,dtype",
-    [(7, 64, torch.float32), (5, 1024, torch.float32), (5, 137, torch.float32)],
+    [
+        (7, 64, torch.float32),
+        (5, 1024, torch.float32),
+        (5, 64, torch.float16),
+        (5, 137, torch.float32),
+    ],
 )
 def test_vtc_hadamard_transform(rows, width, dtype):
     from flag_gems.ops.hadamard_transform import hadamard_transform_vtc
