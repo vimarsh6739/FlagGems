@@ -1276,3 +1276,39 @@ def linalg_cross_out(input, other, *, dim=-1, out):
     if out.shape != output_shape:
         out.resize_(output_shape)
     return _linalg_cross_impl(input, other, dim, output=out)
+
+
+def linalg_cross_unpacked_vjp(grad_output, input, other, needs_input_grad=(True, True)):
+    """Non-dispatched interleaved complex kernel with scalar component loads."""
+    if (
+        not input.is_complex()
+        or input.shape != other.shape
+        or input.shape != grad_output.shape
+        or input.shape[-1] != 3
+        or input.dtype != other.dtype
+        or input.dtype != grad_output.dtype
+    ):
+        raise ValueError("Expected matching complex vectors")
+    if not any(needs_input_grad) or not input.numel():
+        return tuple(
+            torch.zeros_like(x) if need else None
+            for x, need in zip((input, other), needs_input_grad)
+        )
+    x, y, seed = (
+        torch.view_as_real(_materialize_lazy_view(t).contiguous())
+        for t in (input, other, grad_output)
+    )
+    count = input.numel() // 3
+    grid = (triton.cdiv(count, 256),)
+    with torch_device_fn.device(input.device):
+        return _cross_launch(
+            _linalg_cross_complex_kernel,
+            grid,
+            needs_input_grad,
+            True,
+            x,
+            y,
+            seed,
+            count,
+            BLOCK_SIZE=256,
+        )

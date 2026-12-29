@@ -275,3 +275,26 @@ def test_linalg_cross_vtc(shape1, shape2, dim, is_complex, needs):
         and torch.equal(a, x.cpu().to(wide))
         and torch.equal(b, y.cpu().to(wide))
     )
+
+
+@pytest.mark.linalg_cross_backward
+def test_linalg_cross_vtc_unpacked():
+    from flag_gems.ops.linalg_cross import (
+        _linalg_cross_complex_kernel,
+        linalg_cross_unpacked_vjp,
+    )
+
+    x, y, g = (
+        torch.randn(263, 3, device=flag_gems.device, dtype=torch.complex64)
+        for _ in range(3)
+    )
+    a, b = (v.cpu().to(torch.complex128).requires_grad_() for v in (x, y))
+    ref = torch.linalg.cross(a, b)
+    out = torch.empty_like(x)
+    _linalg_cross_complex_kernel[(2,)](
+        *(torch.view_as_real(t) for t in (x, y, out)), 263, 256
+    )
+    torch.testing.assert_close(out.cpu(), ref.to(x.dtype))
+    gold = torch.autograd.grad(ref, (a, b), g.cpu().to(torch.complex128))
+    for got, want in zip(linalg_cross_unpacked_vjp(g, x, y), gold):
+        torch.testing.assert_close(got.cpu(), want.to(x.dtype))
