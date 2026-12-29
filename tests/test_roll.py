@@ -469,7 +469,9 @@ def test_roll_ascend_tile_boundaries(shape, step, shifts, dims):
 
 
 @pytest.mark.roll_backward
-@pytest.mark.parametrize("shape,shifts,dims", [((37, 113), 7, None)])
+@pytest.mark.parametrize(
+    "shape,shifts,dims", [((37, 113), 7, None), ((1024, 1025), 37, -1)]
+)
 def test_roll_vtc_repeated_seed(shape, shifts, dims):
     x = torch.randn(shape, device=flag_gems.device, requires_grad=True)
     ref = x.detach().cpu().double().requires_grad_()

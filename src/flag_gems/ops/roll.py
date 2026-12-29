@@ -80,6 +80,17 @@ def roll_backward(grad: torch.Tensor, shifts, dims=None) -> torch.Tensor:
             shift = shifts_by_axis[d]
             if _can_use_first_dim_triton(seed, d):
                 return _flat_vjp(seed, shift * seed.stride(0), 1024)
+            if _can_use_last_dim_triton(seed, d):
+                return linear_vjp(
+                    _roll_last_dim_kernel.jit_function,
+                    (triton.cdiv(n, 1024),),
+                    seed,
+                    seed.new_zeros(seed.shape),
+                    n,
+                    seed.shape[-1],
+                    shift,
+                    BLOCK=1024,
+                )
     inverse_shifts = tuple(-shift for shift in reversed(_as_tuple(shifts)))
     inverse_dims = None
     if dims is not None and not _is_empty_sequence(dims):
