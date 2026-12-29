@@ -94,3 +94,29 @@ def test_nll_loss2d_backward(shape, dtype, reduction, weight):
 
     reduce_dim = 1 if reduction == "none" else res_target.numel()
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=reduce_dim)
+
+
+@pytest.mark.nll_loss2d
+@pytest.mark.parametrize("mode", [0])
+@pytest.mark.parametrize("weighted", [True, False])
+def test_spatial_nll_vtc(mode, weighted):
+    x = torch.randn((5, 11, 13, 19), device=flag_gems.device, requires_grad=True)
+    t = torch.randint(11, (5, 13, 19), device=x.device)
+    t.view(-1)[::7] = -100
+    w = torch.rand(11, device=x.device) + 0.25 if weighted else None
+    y = flag_gems.nll_loss2d(x, t, w, mode, -100)
+    a = x.detach().cpu().double().requires_grad_()
+    ref = torch.nn.functional.nll_loss(
+        a,
+        t.cpu(),
+        None if w is None else w.cpu().double(),
+        reduction=("none", "mean", "sum")[mode],
+    )
+    torch.testing.assert_close(y.cpu(), ref.float(), rtol=1e-5, atol=1e-5)
+    g = torch.randn_like(y)
+    before = g.clone()
+    for seed in (g, torch.zeros_like(g), g):
+        (got,) = torch.autograd.grad(y, x, seed, retain_graph=True)
+        (want,) = torch.autograd.grad(ref, a, seed.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(got.cpu(), want.float())
+    assert torch.equal(g, before) and torch.equal(a, x.cpu().double())

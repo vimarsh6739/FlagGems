@@ -19,6 +19,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops.nllloss import nll_loss2d_backward
 
@@ -234,6 +235,39 @@ def _nll_loss2d_forward(self, target, weight, reduction_val, ignore_index_val):
     return out, partial_weight.sum().to(out_dtype)
 
 
+def _nll2d_vjp(seed, inp, target, weight, reduction, ignore):
+    x = inp.contiguous()
+    dx = torch.zeros_like(x)
+    if not x.numel():
+        return dx
+    seed = seed.resolve_neg().contiguous()
+    total = target.numel()
+    block = 1024
+    grid = (triton.cdiv(total, block),)
+    t = target.contiguous()
+    w = weight.contiguous() if weight is not None else None
+    opts = dict(
+        HAS_WEIGHT=w is not None,
+        IGNORE_INDEX=ignore,
+        BLOCK=block,
+        num_warps=8,
+        num_stages=2,
+    )
+    args = (*x.shape, total)
+    variables = (vtc.Duplicated(x, dx), vtc.Const(t), vtc.Const(w))
+    if reduction == 0:
+        reverse = vtc.autodiff(
+            _nll_loss2d_none_kernel,
+            fast_math=True,
+            zeroed_grad_args=("self_input_ptr",),
+        )
+        reverse[grid](
+            *variables, vtc.DuplicatedNoNeed.from_seed(seed.float()), *args, **opts
+        )
+        return dx
+    raise NotImplementedError("Expected direct stores")
+
+
 class _NLLLoss2dFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, self, target, weight, reduction, ignore_index):
@@ -248,6 +282,14 @@ class _NLLLoss2dFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         self, target, weight, total_weight = ctx.saved_tensors
+        if ctx.reduction == 0:
+            return (
+                _nll2d_vjp(grad_output, self, target, weight, 0, ctx.ignore_index),
+                None,
+                None,
+                None,
+                None,
+            )
         grad_input = nll_loss2d_backward(
             grad_output,
             self,
