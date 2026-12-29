@@ -60,13 +60,23 @@ def deconv_vjp(dispatch, seed, x, w, b, needs, *params):
     }
     # Residue subgrids write disjoint outputs but accumulate into
     # shared input shadows. Only the first reverse sees fresh zeros.
+    # With a biased sparse scatter the first launch initializes the
+    # whole result, and the second overwrites a subset. An ordinary
+    # Duplicated output consumes the seed at each store, so the init
+    # pullback sees only the positions that were never overwritten.
+    scatter = len(plan) == 2 and plan[0][0].arg_names[0] == "bias_pointer" and needs[2]
+    if scatter:
+        g = g.clone()
     fresh = True
     for fn, grid, scalars, opts in reversed(plan):
         names = fn.arg_names[: fn.arg_names.index("output_pointer")]
         active = tuple(n for n in names if isinstance(args[n], vtc.Duplicated))
         if not active or not g.numel():
             continue
-        output = vtc.DuplicatedNoNeed.from_seed(g)
+        if scatter and fresh:
+            output = vtc.Duplicated(torch.empty_like(g), g)
+        else:
+            output = vtc.DuplicatedNoNeed.from_seed(g)
         vtc.autodiff(fn, fast_math=True, zeroed_grad_args=active if fresh else ())[
             grid
         ](*(args[n] for n in names), output, *scalars, **opts)

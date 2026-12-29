@@ -550,6 +550,10 @@ def test_conv_transpose2d_noncontiguous_tensors_match_pytorch(
             *(6, 5, (2, 2), (4, 3), (1, 1), (1, 2), 2, (2, 1), False, torch.float32),
             id="scatter",
         ),
+        pytest.param(
+            *(6, 5, (2, 2), (4, 3), (1, 1), (1, 2), 2, (2, 1), True, torch.float32),
+            id="holes",
+        ),
     ],
 )
 def test_vtc_transpose2d(ci, co, k, st, pad, extra, groups, dl, bias, dtype):
