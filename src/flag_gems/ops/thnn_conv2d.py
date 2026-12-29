@@ -143,7 +143,7 @@ def _thnn_conv2d_direct64(
     SW,
     PH,
     PW,
-    K_TOTAL,
+    K_TOTAL: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -304,11 +304,12 @@ def thnn_conv2d(self, weight, kernel_size, bias=None, stride=1, padding=0):
     if MODE == 2:
         BM, BN = 32, 32
         grid = (triton.cdiv(total_pix, BM), triton.cdiv(C_out, BN))
-        bias_ptr = bias if bias is not None else x
-        _thnn_conv2d_direct64[grid](
+        return _launch(
+            _thnn_conv2d_direct64,
+            grid,
             x,
             weight,
-            bias_ptr,
+            bias,
             out,
             N,
             C_in,
@@ -329,7 +330,6 @@ def thnn_conv2d(self, weight, kernel_size, bias=None, stride=1, padding=0):
             BLOCK_N=BN,
             num_warps=4,
         )
-        return out
 
     if KH == 1 and KW == 1:
         # 1x1 conv is a pure strided GEMM (identity im2col): no padding mask, huge M.

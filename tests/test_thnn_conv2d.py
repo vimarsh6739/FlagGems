@@ -378,7 +378,9 @@ def test_thnn_conv2d_rejects_cin_mismatch():
 
 
 @pytest.mark.thnn_conv2d
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float16, torch.bfloat16, torch.float64]
+)
 @pytest.mark.parametrize("active", [(0,), (1,), (2,), (0, 1), (0, 1, 2)])
 def test_vtc_thnn_conv2d(dtype, active):
     torch.manual_seed(42)
