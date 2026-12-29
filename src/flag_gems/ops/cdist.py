@@ -19,6 +19,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
@@ -35,7 +36,7 @@ def _cdist_forward_kernel(
     output_ptr,
     P,
     R,
-    M,
+    M: tl.constexpr,
     batch_size,
     x1_stride_b,
     x1_stride_p,
@@ -99,7 +100,10 @@ def _cdist_forward_kernel(
         acc = acc + diff * diff
 
     # Finalize: sqrt for L2 norm
-    result = tl.sqrt(tl.sum(acc, axis=0))
+    # Identical points have zero distance. Keep zero on a constant
+    # branch so the unused square root has a finite derivative.
+    d2 = tl.sum(acc, axis=0)
+    result = tl.where(d2 == 0.0, 0.0, tl.sqrt(tl.where(d2 == 0.0, 1.0, d2)))
 
     # Store result
     tl.store(output_ptr_batch + output_offset, result.to(output_ptr.dtype.element_ty))
@@ -332,14 +336,47 @@ def _cdist_backward(grad, x1, x2, p, cdist):
     _, n2, _ = x2.shape
 
     # Mirror ATen: the zero-norm (p == 0) gradient is identically zero.
+    if p == 2.0:
+        # The only Triton cdist primal is Euclidean. The ATen helper
+        # requests one operand at a time and supplies the forward result.
+        shape = (batch_size, n1, n2)
+        if tuple(grad.shape) != shape or tuple(cdist.shape) != shape:
+            raise ValueError("Incompatible cdist or grad shape")
+        a = x1.contiguous().float()
+        b = x2.contiguous().float()
+        y = cdist.contiguous().float()
+        da = torch.zeros_like(a)
+        if y.numel() and dim:
+            rev = vtc.autodiff(
+                _cdist_forward_kernel.jit_function,
+                fast_math=True,
+                strong_zero=True,
+                zeroed_grad_args=("x1_ptr",),
+                saved_output_args=("output_ptr",),
+            )
+            with torch_device_fn.device(a.device):
+                rev[(n1, n2, batch_size)](
+                    vtc.Duplicated(a, da),
+                    vtc.Const(b),
+                    vtc.Duplicated(y, grad.contiguous().float().clone()),
+                    n1,
+                    n2,
+                    dim,
+                    batch_size,
+                    *a.stride(),
+                    *b.stride(),
+                    *y.stride(),
+                    BLOCK_M=min(triton.next_power_of_2(dim), 64),
+                )
+        return da.to(x1.dtype)
+    # Other p values have no FlagGems forward here and are outside
+    # this integration. Keep their standalone schema intact.
     if p == 0.0:
         return torch.zeros_like(x1)
 
     # Select the p-specific backward formula (mirrors the ATen CUDA dispatch).
     if p == 1.0:
         mode = 1
-    elif p == 2.0:
-        mode = 2
     elif math.isinf(p):
         mode = 3
     else:

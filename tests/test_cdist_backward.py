@@ -188,3 +188,26 @@ def test_cdist_backward_partial_zero_diff(p, dtype=torch.float32):
 
     assert torch.isfinite(res_out).all()
     _assert_cdist_backward_close(res_out, ref_out, dtype, p)
+
+
+def test_vtc_cdist_euclidean():
+    torch.manual_seed(817)
+    x = torch.randn(2, 7, 83, device=flag_gems.device)
+    b = torch.randn(2, 13, 83, device=x.device)
+    b[:, 3] = x[:, 0]
+    old = [t.clone() for t in (x, b)]
+    a = x.cpu().double().requires_grad_()
+    z = torch.cdist(
+        a, b.cpu().double(), p=2.0, compute_mode="donot_use_mm_for_euclid_dist"
+    )
+    y = flag_gems._cdist_forward(x, b, 2.0, None)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=2e-6, atol=2e-6)
+    seed = torch.randn(*y.shape, 2, device=x.device)[..., 1]
+    before = seed.clone()
+    saved = y.clone()
+    for g in (seed, torch.zeros_like(seed), seed):
+        got = flag_gems._cdist_backward(g, x, b, 2.0, y)
+        want = torch.autograd.grad(z, a, g.cpu().double(), retain_graph=True)[0]
+        torch.testing.assert_close(got.cpu(), want.float(), rtol=3e-6, atol=2e-6)
+    for v, v0 in zip((x, b, y, seed), (*old, saved, before)):
+        assert torch.equal(v, v0)
