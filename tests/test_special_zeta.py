@@ -317,7 +317,7 @@ def test_special_zeta_x_gradient_is_not_implemented():
 
 
 @pytest.mark.special_zeta
-@pytest.mark.parametrize("strided", [False])
+@pytest.mark.parametrize("strided", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_vtc_positive_zeta(strided, dtype):
     from flag_gems.ops.special_zeta import positive_zeta_vjp

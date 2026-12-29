@@ -316,10 +316,18 @@ def special_zeta_strided_kernel(
     Q_IS_TENSOR: tl.constexpr,
     FP64: tl.constexpr,
     BLOCK: tl.constexpr,
+    POSITIVE_VISITS: tl.constexpr = 0,
 ):
     block_start = tl.program_id(0) * BLOCK
     grid_stride = tl.num_programs(0) * BLOCK
-    while block_start < n_elements:
+    # The ordinary launch preserves the number of iterations of
+    # each program. Bound the replay grid from the host for AD.
+    visits = (
+        POSITIVE_VISITS
+        if POSITIVE_VISITS
+        else tl.cdiv(n_elements - block_start, grid_stride)
+    )
+    for _ in range(visits):
         offsets = block_start + tl.arange(0, BLOCK)
         mask = offsets < n_elements
         linear = offsets
@@ -345,7 +353,9 @@ def special_zeta_strided_kernel(
             compute_dtype = tl.float64
         else:
             compute_dtype = tl.float32
-        result = _zeta_compute(x_value.to(compute_dtype), q_value.to(compute_dtype))
+        result = _zeta_compute(
+            x_value.to(compute_dtype), q_value.to(compute_dtype), POSITIVE_VISITS > 0
+        )
         tl.store(out + out_offsets, result, mask=mask)
         block_start += grid_stride
 
@@ -383,10 +393,7 @@ def _broadcasted_stride(tensor, out_shape):
     return tuple(result)
 
 
-def _launch_strided(x, q, out, dtype, *, x_is_tensor, q_is_tensor):
-    n_elements = out.numel()
-    if n_elements == 0:
-        return out
+def _layout_meta(x, q, out, x_is_tensor, q_is_tensor):
     out_shape = tuple(out.shape) or (1,)
     ndim = len(out_shape)
     x_stride = (
@@ -401,6 +408,14 @@ def _launch_strided(x, q, out, dtype, *, x_is_tensor, q_is_tensor):
         device=out.device,
         dtype=torch.int32,
     )
+    return meta, ndim
+
+
+def _launch_strided(x, q, out, dtype, *, x_is_tensor, q_is_tensor):
+    n_elements = out.numel()
+    if n_elements == 0:
+        return out
+    meta, ndim = _layout_meta(x, q, out, x_is_tensor, q_is_tensor)
     grid = (min(triton.cdiv(n_elements, _FLAT_BLOCK), _MAX_FLAT_GRID),)
     with runtime.torch_device_fn.device(out.device):
         special_zeta_strided_kernel[grid](
@@ -743,7 +758,12 @@ def positive_zeta_vjp(grad, x, q):
         opts = {}
 
     else:
-        raise ValueError("Expected contiguous zeta arguments")
+        if q.stride() != dq.stride():
+            raise ValueError("Expected a dense non-overlapping q layout")
+        fn = special_zeta_strided_kernel
+        meta, ndim = _layout_meta(x, q, g, True, True)
+        args = (vtc.Const(meta),)
+        opts = dict(NDIM=ndim)
 
     grid = min(triton.cdiv(g.numel(), _FLAT_BLOCK), _MAX_FLAT_GRID)
     with runtime.torch_device_fn.device(g.device):
