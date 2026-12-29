@@ -49,7 +49,7 @@ def ldexp_inplace_func(x, other):
     # Build the scale explicitly so every backend produces the same result.
     xf = x.to(tl.float32)
     ef = other.to(tl.float32)
-    scale = _exp2(ef)
+    scale = tl.exp2(ef)
     zero_times_inf = (xf == 0.0) & (ef == float("inf"))
     return tl.where(zero_times_inf, float("nan"), xf * scale)
 
@@ -284,3 +284,29 @@ def ldexp_(self, other):
         else:
             func(self, other, out0=self)
     return self
+
+
+def real_vjp(grad, x, exponent, needs=(True, True)):
+    """Reverse the floating-exponent overwrite at its pre-mutation point."""
+    from flag_gems.ops.ldexp import _real_vjp
+    from flag_gems.ops.sum_to_size import sum_to_size
+
+    if (
+        not exponent.is_floating_point()
+        or not x.is_floating_point()
+        or grad.shape != x.shape
+        or x.dtype != grad.dtype
+        or x.device != grad.device
+    ):
+        raise ValueError("Expected a matching point and seed and a floating exponent")
+    if (
+        _result_dtype(x, exponent) not in (torch.float32, torch.float16, torch.bfloat16)
+        or torch.broadcast_shapes(x.shape, exponent.shape) != x.shape
+    ):
+        raise ValueError("Input does not select this in-place specialization")
+    dx, de = _real_vjp(ldexp_inplace_func, grad, x, exponent, torch.float32, needs)
+    if de is not None:
+        if de.shape != exponent.shape:
+            de = sum_to_size(de, exponent.shape)
+        de = de.to(device=exponent.device, dtype=exponent.dtype)
+    return dx, de
