@@ -360,3 +360,40 @@ def test_nested_from_padded_tensor_backward_needs_input_grad(dtype):
         None,
     )
     utils.gems_assert_close(res_out.values(), ref_out.values(), dtype)
+
+
+def test_vtc_nested_jagged():
+    lengths = [0, 7, 41, 28]
+    offsets = torch.tensor(
+        [0, 0, 7, 48, 76], device=flag_gems.device, dtype=torch.int64
+    )
+    shape = (4, 3, 41, 37)
+
+    def packed(x):
+        return flag_gems._nested_from_padded_tensor(
+            x, offsets, _nt_view_dummy(), 2, None, None, 76
+        ).values()
+
+    def oracle(a):
+        return torch.cat([a[i, :, :n] for i, n in enumerate(lengths)], dim=1)
+
+    torch.manual_seed(559)
+    x = torch.randn(shape, device=flag_gems.device, requires_grad=True)
+    old = x.detach().clone()
+    a = x.detach().cpu().double().requires_grad_()
+    z = oracle(a)
+    y = packed(x)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=0, atol=0)
+    seed = torch.randn((*y.shape, 2), device=x.device)[..., 1]
+    before = seed.clone()
+    want = torch.autograd.grad(z, a, seed.cpu().double())[0]
+    for g in (seed, torch.zeros_like(seed), seed):
+        got = torch.autograd.grad(y, x, g, retain_graph=True)[0]
+        torch.testing.assert_close(
+            got.cpu(),
+            want.float() if g is seed else torch.zeros_like(old.cpu()),
+            rtol=0,
+            atol=0,
+        )
+    assert torch.equal(seed, before)
+    assert torch.equal(x, old)
