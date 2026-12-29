@@ -60,3 +60,31 @@ def test_special_i0_out(shape, dtype):
     act_out = flag_gems.special_i0_out(x, out=out_act)
     utils.gems_assert_close(act_out, ref_out, dtype)
     utils.gems_assert_close(out_act, out_ref, dtype)
+
+
+@pytest.mark.special_i0
+def test_vtc_special_i0_pullback():
+    x = (
+        torch.tensor(
+            [-4.0, -3.75, -0.2, 0.0, 0.5, 1.0, 3.75, 5.0], device=flag_gems.device
+        )
+        .reshape(2, 4)
+        .T.requires_grad_()
+    )
+    old = x.detach().clone()
+    point = x.detach().cpu().double().requires_grad_()
+    result = flag_gems.special_i0(x)
+    ref = torch.special.i0(point)
+    torch.testing.assert_close(result.cpu().double(), ref, rtol=4e-6, atol=3e-7)
+    u = torch.linspace(-1.3, 0.85, x.numel(), device=x.device).reshape(x.shape)
+    for seed in (u, torch.zeros_like(u), -u, u, x.detach()):
+        before = seed.clone()
+        (actual,) = torch.autograd.grad(result, x, seed, retain_graph=True)
+        (expected,) = torch.autograd.grad(
+            ref, point, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(
+            actual.cpu().double(), expected, rtol=1e-5, atol=2e-6
+        )
+        assert torch.equal(x, old)
+        assert torch.equal(seed, before)

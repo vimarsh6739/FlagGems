@@ -16,8 +16,9 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
-from flag_gems.runtime import device
+from flag_gems.runtime import device, torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +115,7 @@ def _launch_special_i0(out: torch.Tensor, x: torch.Tensor):
     return out_in
 
 
-def special_i0(x: torch.Tensor):
+def _forward(x: torch.Tensor):
     """
     ATen wrapper: special_i0(Tensor self) -> Tensor
     Computes the zeroth order modified Bessel function of the first kind for each element.
@@ -148,3 +149,41 @@ def special_i0_out(x: torch.Tensor, out: torch.Tensor):
         )
     _launch_special_i0(out, x)
     return out
+
+
+def special_i0(x):
+    if torch.is_tensor(x) and x.requires_grad and torch.is_grad_enabled():
+        return _SpecialI0.apply(x)
+    return _forward(x)
+
+
+class _SpecialI0(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return _forward(x)
+
+    @staticmethod
+    def backward(ctx, g):
+        (x,) = ctx.saved_tensors
+        if x.untyped_storage().data_ptr() == g.untyped_storage().data_ptr():
+            g = g.clone()
+        point = x.resolve_neg().contiguous()
+        seed = g.resolve_neg().contiguous()
+        dx = torch.zeros_like(point)
+        n = x.numel()
+        if n:
+            reverse = vtc.autodiff(
+                _special_i0_kernel,
+                fast_math=True,
+                strong_zero=True,
+                zeroed_grad_args=("x_ptr",),
+            )
+            with torch_device_fn.device(x.device):
+                reverse[(triton.cdiv(n, 1024),)](
+                    vtc.Duplicated(point, dx),
+                    vtc.DuplicatedNoNeed.from_seed(seed),
+                    n,
+                    BLOCK_SIZE=1024,
+                )
+        return dx
