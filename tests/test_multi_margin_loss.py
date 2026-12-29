@@ -489,7 +489,7 @@ def _check_synchronous_target_validation(backward):
         op(*args, 1, 1.0, None, 0)
 
 
-@pytest.mark.parametrize("reduction", [0])
+@pytest.mark.parametrize("reduction", [0, 1, 2])
 @pytest.mark.parametrize("p", [1, 2])
 def test_vtc_multi_margin(reduction, p):
     torch.manual_seed(854)

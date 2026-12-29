@@ -421,11 +421,11 @@ def _multi_margin_loss_hygon_partial_2d_kernel(
 
 
 @libentry()
-@triton.jit(do_not_specialize=["N"])
+@triton.jit
 def _multi_margin_loss_reduce_kernel(
     input_ptr,
     output_ptr,
-    N,
+    N: tl.constexpr,
     REDUCTION: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -437,7 +437,7 @@ def _multi_margin_loss_reduce_kernel(
         values = tl.load(input_ptr + offsets, mask=mask, other=0.0).to(acc_dtype)
         total += tl.sum(tl.where(mask, values, 0.0), axis=0)
     if REDUCTION == 1:
-        total /= N.to(acc_dtype)
+        total /= tl.full((), N, acc_dtype)
     tl.store(output_ptr, total)
 
 
@@ -683,95 +683,6 @@ def _multi_margin_loss_rows_backward_kernel(
             grad_input_ptr + rows * C + safe_targets,
             target_grads[:, None],
             mask=row_mask & valid_target,
-        )
-
-
-@libentry()
-@triton.jit(
-    debug=True,
-    do_not_specialize=["N", "C", "margin"],
-)
-def _multi_margin_loss_backward_kernel(
-    grad_output_ptr,
-    input_ptr,
-    target_ptr,
-    weight_ptr,
-    grad_input_ptr,
-    N,
-    C,
-    margin,
-    P: tl.constexpr,
-    REDUCTION: tl.constexpr,
-    HAS_WEIGHT: tl.constexpr,
-    USE_DEVICE_ASSERT: tl.constexpr,
-    BLOCK_C: tl.constexpr,
-):
-    acc_dtype = tl.float64 if input_ptr.type.element_ty == tl.float64 else tl.float32
-    margin = margin.to(acc_dtype)
-    pid = tl.program_id(0)
-    program_count = tl.num_programs(0)
-
-    for row in range(pid, N, program_count):
-        target = tl.load(target_ptr + row)
-        valid_target = (target >= 0) & (target < C)
-        if USE_DEVICE_ASSERT:
-            tl.device_assert(
-                valid_target,
-                "multi_margin_loss_backward: target index is out of bounds",
-            )
-
-        safe_target = tl.where(valid_target, target, 0)
-        row_offset = row * C
-        target_value = tl.load(
-            input_ptr + row_offset + safe_target,
-            mask=valid_target,
-            other=0.0,
-        ).to(acc_dtype)
-
-        if HAS_WEIGHT:
-            target_weight = tl.load(
-                weight_ptr + safe_target,
-                mask=valid_target,
-                other=0.0,
-            ).to(acc_dtype)
-        else:
-            target_weight = tl.full((), 1.0, acc_dtype)
-
-        if REDUCTION == 0:
-            grad_output = tl.load(grad_output_ptr + row).to(acc_dtype)
-        else:
-            grad_output = tl.load(grad_output_ptr).to(acc_dtype)
-
-        scale = grad_output * target_weight / C.to(acc_dtype)
-        if REDUCTION == 1:
-            scale /= N.to(acc_dtype)
-
-        target_grad = tl.zeros((), dtype=acc_dtype)
-        for class_start in range(0, C, BLOCK_C):
-            classes = class_start + tl.arange(0, BLOCK_C)
-            class_mask = classes < C
-            values = tl.load(
-                input_ptr + row_offset + classes,
-                mask=class_mask,
-                other=0.0,
-            ).to(acc_dtype)
-            z = margin - target_value + values
-            active = class_mask & valid_target & (classes != safe_target) & (z > 0)
-            if P == 1:
-                grad = tl.where(active, scale, 0.0)
-            else:
-                grad = tl.where(active, 2.0 * z * scale, 0.0)
-            target_grad -= tl.sum(grad, axis=0)
-            tl.store(
-                grad_input_ptr + row_offset + classes,
-                grad,
-                mask=class_mask,
-            )
-
-        tl.store(
-            grad_input_ptr + row_offset + safe_target,
-            target_grad,
-            mask=valid_target,
         )
 
 
@@ -1315,11 +1226,28 @@ def _compute_backward(
                 BLOCK_N=_HYGON_ROWS_BLOCK_N,
                 BLOCK_C=_block_c(C),
             )
-        elif N == 1 or reduction == 0:
+        else:
             precision = torch.float64 if input.dtype == torch.float64 else torch.float32
             x = input.to(precision)
             dx = torch.zeros_like(x)
             seed = grad_output.to(precision)
+            if N > 1 and reduction != 0:
+                # The row reduction is linear, so its original inputs are
+                # not needed for the reverse.
+                point = seed.new_zeros((N,))
+                drows = torch.zeros_like(point)
+                vtc.autodiff(
+                    _multi_margin_loss_reduce_kernel.jit_function,
+                    fast_math=True,
+                    zeroed_grad_args=("input_ptr",),
+                )[(1,)](
+                    vtc.Duplicated(point, drows),
+                    vtc.DuplicatedNoNeed.from_seed(seed),
+                    N,
+                    REDUCTION=reduction,
+                    BLOCK_SIZE=_REDUCE_BLOCK_SIZE,
+                )
+                seed = drows
             rev = vtc.autodiff(
                 _multi_margin_loss_kernel.jit_function,
                 fast_math=True,
@@ -1339,22 +1267,6 @@ def _compute_backward(
                 BLOCK_C=_block_c(C),
             )
             grad_input.copy_(dx)
-        else:
-            _multi_margin_loss_backward_kernel[(grid_size,)](
-                grad_output,
-                input,
-                target,
-                weight_ptr,
-                grad_input,
-                N,
-                C,
-                margin,
-                P=p,
-                REDUCTION=reduction,
-                HAS_WEIGHT=weight is not None,
-                USE_DEVICE_ASSERT=_USE_DEVICE_ASSERT,
-                BLOCK_C=_block_c(C),
-            )
     return grad_input
 
 
