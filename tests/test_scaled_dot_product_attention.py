@@ -675,3 +675,125 @@ def test_scaled_dot_product_attention_ascend_d256_cached_gradients(dtype):
             atol=tolerance,
             rtol=tolerance,
         )
+
+
+@pytest.mark.scaled_dot_product_attention_forward
+@pytest.mark.scaled_dot_product_attention_backward
+@pytest.mark.parametrize(
+    "mask_kind,active",
+    [("bool", (0,)), ("bias", (1, 2, 3)), ("bias", (3,)), ("none", (0, 1, 2))],
+)
+def test_scaled_dot_product_attention_vtc(mask_kind, active):
+    # Share storage between K and V, with distinct batch/head strides.
+    # Bias broadcasts over both batches and query heads.
+    generator = torch.Generator().manual_seed(874)
+
+    def data(*s):
+        return (torch.randn(*s, generator=generator) * 0.25).to(device)
+
+    q = data(2, 4, 33, 32)
+    kv = data(2, 2, 37, 2, 32)
+    k = kv[:, 0]
+    v = kv[:, 1].transpose(1, 2)
+    k = k.transpose(1, 2) if mask_kind != "none" else k.reshape_as(v)
+    points = [q, k, v]
+    if mask_kind == "bool":
+        allowed = data(33, 37) > -0.1
+        allowed[0] = False
+        allowed[1, :32] = False
+        allowed[1, -1] = True
+        points.append(allowed)
+    elif mask_kind == "bias":
+        points.append(data(33, 37))
+    else:
+        points.append(None)
+    before = [x.clone() if x is not None else None for x in points]
+    cpu = [
+        (
+            x.cpu().double()
+            if x is not None and x.dtype != torch.bool
+            else (x.cpu() if x is not None else None)
+        )
+        for x in before
+    ]
+    for i in active:
+        points[i].requires_grad_()
+        cpu[i].requires_grad_()
+    kwargs = dict(scale=0.125, enable_gqa=True)
+    expected = torch.nn.functional.scaled_dot_product_attention(*cpu, **kwargs)
+    y = flag_gems.scaled_dot_product_attention(*points, **kwargs)
+    torch.testing.assert_close(y.cpu().double(), expected, rtol=1e-5, atol=1e-6)
+    seed = data(*y.shape)
+    for g in (seed, torch.zeros_like(seed), -seed):
+        want = torch.autograd.grad(
+            expected, [cpu[i] for i in active], g.double().cpu(), retain_graph=True
+        )
+        actual = torch.autograd.grad(
+            y, [points[i] for i in active], g, retain_graph=True
+        )
+        for z, w in zip(actual, want):
+            torch.testing.assert_close(z.cpu().double(), w, rtol=1e-5, atol=1e-6)
+    for x, initial in zip(points, before):
+        if x is not None:
+            assert torch.equal(x, initial)
+
+
+@pytest.mark.scaled_dot_product_attention_forward
+@pytest.mark.scaled_dot_product_attention_backward
+@pytest.mark.parametrize("scale", [0.0, -0.125])
+def test_scaled_dot_product_attention_vtc_scale(scale):
+    from flag_gems.ops.attention import (
+        scaled_dot_product_attention_backward,
+        scaled_dot_product_attention_forward,
+    )
+
+    generator = torch.Generator().manual_seed(255)
+    inputs = [
+        torch.randn(1, 2, r, 32, generator=generator) * 0.25 for r in (33, 37, 37)
+    ]
+    seed = torch.randn(inputs[0].shape, generator=generator)
+    qkv = [x.to(device) for x in inputs]
+    leaves = [x.double().requires_grad_() for x in inputs]
+    # Compute the reference explicitly. Some CPU SDPA specializations
+    # multiply the causal -inf sentinel by zero or a negative scale.
+    q, k, v = leaves
+    scores = (q @ k.transpose(-1, -2)) * scale
+    pad = torch.ones(33, 37, dtype=torch.bool).triu(1)
+    expected = scores.masked_fill(pad, -float("inf")).softmax(-1) @ v
+    grads = torch.autograd.grad(expected, leaves, seed.double())
+    y, lse = scaled_dot_product_attention_forward(*qkv, is_causal=True, scale=scale)
+    actual = scaled_dot_product_attention_backward(
+        seed.to(device), *qkv, y, lse, is_causal=True, scale=scale
+    )
+    for z, w in zip((y, *actual), (expected, *grads)):
+        torch.testing.assert_close(z.cpu().double(), w, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.scaled_dot_product_attention_forward
+@pytest.mark.scaled_dot_product_attention_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("active_bias", [False, True])
+def test_scaled_dot_product_attention_vtc_finite_bias(dtype, active_bias):
+    generator = torch.Generator().manual_seed(8675)
+
+    def tensor(*shape):
+        return (torch.randn(*shape, generator=generator) * 0.25).to(dtype)
+
+    inputs = [tensor(1, 2, m, 32) for m in (33, 37, 37)] + [tensor(33, 37)]
+    seed = tensor(*inputs[0].shape)
+    points = [
+        a.to(device).requires_grad_(i < 3 or active_bias) for i, a in enumerate(inputs)
+    ]
+    leaves = [x.double().requires_grad_() for x in inputs]
+    expected = torch.nn.functional.scaled_dot_product_attention(*leaves)
+    result = flag_gems.scaled_dot_product_attention(*points)
+    actual = torch.autograd.grad(
+        result, [p for p in points if p.requires_grad], seed.to(device)
+    )
+    want = torch.autograd.grad(expected, leaves[: len(actual)], seed.double())
+    bound = 0.002 if dtype == torch.float16 else 0.008
+    for x, y in zip((result, *actual), (expected, *want)):
+        assert (
+            float((x.detach().cpu().double() - y.detach()).norm() / y.detach().norm())
+            < bound
+        )
