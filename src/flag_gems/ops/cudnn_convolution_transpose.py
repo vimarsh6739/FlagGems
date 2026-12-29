@@ -22,7 +22,6 @@ import torch.nn.functional  # noqa: F401
 import triton
 import triton.language as tl
 
-from flag_gems.ops.convolution_backward import convolution_backward
 from flag_gems.ops.cudnn_convolution_transpose_backward import (
     cudnn_convolution_transpose_backward,
 )
@@ -72,11 +71,11 @@ def conv_transpose2d_kernel(
     in_c,
     input_height,
     input_width,
-    weight_height,
-    weight_width,
+    weight_height: tl.constexpr,
+    weight_width: tl.constexpr,
     out_height,
     out_width,
-    in_c_per_group,
+    in_c_per_group: tl.constexpr,
     out_c_per_group,
     input_n_stride,
     input_c_stride,
@@ -100,6 +99,7 @@ def conv_transpose2d_kernel(
     BLOCK_NI_HO_WO: tl.constexpr,
     BLOCK_CI: tl.constexpr,
     BLOCK_CO: tl.constexpr,
+    PREC: tl.constexpr = "ieee",
 ):
     # Transpose convolution as a gather: for each output pixel (ho, wo) and
     # output channel oc,
@@ -164,7 +164,7 @@ def conv_transpose2d_kernel(
         input_block = tl.load(curr_input_pointer, mask=input_mask, other=0.0)
         weight_block = tl.load(curr_weight_pointer, mask=weight_mask, other=0.0)
 
-        accum += tl.dot(input_block, weight_block, allow_tf32=False)
+        accum += tl.dot(input_block, weight_block, input_precision=PREC)
 
     out_ch = pid_group * out_c_per_group + co
     output_pointer += (
@@ -321,8 +321,6 @@ class CudnnConvolutionTranspose(torch.autograd.Function):
         ctx.dilation = (dilation_height, dilation_width)
         ctx.groups = groups
         ctx.allow_tf32 = allow_tf32
-        ctx.weight_info = (out_c, weight_c, weight_height, weight_width)
-        ctx.input_info = (in_n, in_c, input_height, input_width)
 
         return output
 
@@ -339,33 +337,18 @@ class CudnnConvolutionTranspose(torch.autograd.Function):
         allow_tf32 = ctx.allow_tf32
 
         # Both kernels use the full grad_output shape, including output padding.
-        grad_input = grad_weight = None
-        if ctx.needs_input_grad[0]:
-            grad_input = cudnn_convolution_transpose_backward(
-                grad_output,
-                input,
-                weight,
-                padding=padding,
-                output_padding=output_padding,
-                stride=stride,
-                dilation=dilation,
-                groups=groups,
-                allow_tf32=allow_tf32,
-            )
-        if ctx.needs_input_grad[1]:
-            _, grad_weight, _ = convolution_backward(
-                grad_output,
-                input,
-                weight,
-                bias_sizes=None,
-                stride=stride,
-                padding=padding,
-                dilation=dilation,
-                transposed=True,
-                output_padding=output_padding,
-                groups=groups,
-                output_mask=(False, True, False),
-            )
+        grad_input, grad_weight = cudnn_convolution_transpose_backward(
+            grad_output,
+            input,
+            weight,
+            padding=padding,
+            output_padding=output_padding,
+            stride=stride,
+            dilation=dilation,
+            groups=groups,
+            allow_tf32=allow_tf32,
+            _needs=ctx.needs_input_grad[:2],
+        )
 
         return (
             grad_input,

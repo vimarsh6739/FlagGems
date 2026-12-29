@@ -304,7 +304,7 @@ def test_cudnn_convolution_transpose_backward_through_dispatcher():
                 e.key for e in prof.key_averages() if e.self_device_time_total > 0
             }
             assert (
-                "_k_main" in kernel_names
+                "revdiffeconv_transpose2d_kernel" in kernel_names
             ), f"Triton backward did not run: {kernel_names}"
         else:
             res_in_grad, res_w_grad = torch.autograd.grad(
@@ -453,19 +453,26 @@ def test_cudnn_convolution_transpose_backward_honours_allow_tf32(
     grad_output = torch.randn((1, 2, 9, 9), dtype=dtype, device=flag_gems.device)
 
     seen = []
-    autotuned = backward_mod._k_main
+    if _GENERIC_BRIDGE:
+        launch = backward_mod.product_launch
 
-    class _PrecSpy:
-        """Records the PREC the wrapper selects, then launches for real."""
+        def record_precision(*args, **kwargs):
+            seen.append(kwargs["PREC"])
+            return launch(*args, **kwargs)
 
-        def __getitem__(self, grid):
-            def launch(*args, **kwargs):
-                seen.append(kwargs["PREC"])
-                return autotuned[grid](*args, **kwargs)
+        monkeypatch.setattr(backward_mod, "product_launch", record_precision)
+    else:
+        autotuned = backward_mod._k_main
 
-            return launch
+        class _PrecSpy:
+            def __getitem__(self, grid):
+                def launch_vendor(*args, **kwargs):
+                    seen.append(kwargs["PREC"])
+                    return autotuned[grid](*args, **kwargs)
 
-    monkeypatch.setattr(backward_mod, "_k_main", _PrecSpy())
+                return launch_vendor
+
+        monkeypatch.setattr(backward_mod, "_k_main", _PrecSpy())
     res = flag_gems.cudnn_convolution_transpose_backward(
         grad_output,
         inp,
@@ -489,3 +496,33 @@ def test_cudnn_convolution_transpose_backward_honours_allow_tf32(
         f"dtype={dtype} allow_tf32={allow_tf32} selected PREC={seen}, "
         f"expected {expected}"
     )
+
+
+@pytest.mark.cudnn_convolution_transpose_backward
+@_requires_generic_bridge
+@pytest.mark.parametrize("active", [(0,), (1,), (0, 1)])
+@pytest.mark.parametrize("allow_tf32", [False, True])
+def test_vtc_transpose_activity(active, allow_tf32):
+    x = torch.randn(2, 6, 7, 9, device=flag_gems.device).transpose(-1, -2)
+    w = torch.randn(6, 5, 2, 3, device=x.device).transpose(-1, -2)
+    args = (x, w)
+    leaves = [args[i].requires_grad_() for i in active]
+    points = [t.detach().cpu().double().requires_grad_() for t in args]
+    st, pad, extra, dl = (2, 1), (1, 1), (1, 0), (1, 2)
+    y = flag_gems.cudnn_convolution_transpose(
+        x, w, pad, extra, st, dl, 2, False, False, allow_tf32
+    )
+    ref = F.conv_transpose2d(*points, None, st, pad, extra, 2, dl)
+    torch.testing.assert_close(y.cpu().double(), ref, rtol=2e-5, atol=2e-5)
+    g = torch.randn_like(y)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        actual = torch.autograd.grad(y, leaves, seed, retain_graph=True)
+        expect = torch.autograd.grad(
+            ref, [points[i] for i in active], seed.cpu().double(), retain_graph=True
+        )
+        for r, e in zip(actual, expect):
+            torch.testing.assert_close(r.cpu().double(), e, rtol=2e-5, atol=2e-5)
+        assert torch.equal(seed, old)
+        for t, point in zip(args, points):
+            assert torch.equal(t.cpu().double(), point)
