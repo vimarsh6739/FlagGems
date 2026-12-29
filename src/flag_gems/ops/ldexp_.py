@@ -57,7 +57,7 @@ def ldexp_inplace_func(x, other):
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def ldexp_inplace_fp64_func(x, other):
-    return x.to(tl.float64) * _exp2(other.to(tl.float64))
+    return x.to(tl.float64) * tl.exp2(other.to(tl.float64))
 
 
 @pointwise_dynamic(is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")])
@@ -305,6 +305,32 @@ def real_vjp(grad, x, exponent, needs=(True, True)):
     ):
         raise ValueError("Input does not select this in-place specialization")
     dx, de = _real_vjp(ldexp_inplace_func, grad, x, exponent, torch.float32, needs)
+    if de is not None:
+        if de.shape != exponent.shape:
+            de = sum_to_size(de, exponent.shape)
+        de = de.to(device=exponent.device, dtype=exponent.dtype)
+    return dx, de
+
+
+def double_vjp(grad, x, exponent, needs=(True, True)):
+    """Reverse the floating-exponent overwrite at its pre-mutation point."""
+    from flag_gems.ops.ldexp import _real_vjp
+    from flag_gems.ops.sum_to_size import sum_to_size
+
+    if (
+        not exponent.is_floating_point()
+        or not x.is_floating_point()
+        or grad.shape != x.shape
+        or x.dtype != grad.dtype
+        or x.device != grad.device
+    ):
+        raise ValueError("Expected a matching point and seed and a floating exponent")
+    if (
+        _result_dtype(x, exponent) not in (torch.float64,)
+        or torch.broadcast_shapes(x.shape, exponent.shape) != x.shape
+    ):
+        raise ValueError("Input does not select this in-place specialization")
+    dx, de = _real_vjp(ldexp_inplace_fp64_func, grad, x, exponent, torch.float64, needs)
     if de is not None:
         if de.shape != exponent.shape:
             de = sum_to_size(de, exponent.shape)

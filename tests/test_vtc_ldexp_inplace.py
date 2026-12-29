@@ -84,3 +84,9 @@ def _check(fn, dtype, integer=False, nonreal=False):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_ldexp_inplace(dtype):
     _check("real_vjp", dtype, integer=False)
+
+
+@pytest.mark.ldexp_
+@pytest.mark.parametrize("dtype", [torch.float64])
+def test_vtc_ldexp_inplace_double(dtype):
+    _check("double_vjp", dtype, integer=False)
