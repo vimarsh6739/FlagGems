@@ -56,6 +56,7 @@ def _kernel_direct(
     OUT_PER_BLOCK: tl.constexpr,
     CHAN_PER_BLOCK: tl.constexpr,
     RETURN_INDICES: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     """Direct-scan: each thread independently scans one output element."""
     pid = tl.program_id(0)
@@ -108,31 +109,35 @@ def _kernel_direct(
             tl.full((OUT_PER_BLOCK,), -1, dtype=tl.int64) if RETURN_INDICES else acc_val
         )
 
-        for kd in range(MAX_WIN_D):
-            d_in_raw = d_start + kd
-            d_valid = (kd < win_d) & (d_in_raw < in_d) & chan_valid
-            d_s = tl.where(d_valid, d_in_raw, 0)
-            d_off = d_s * in_h * in_w
-            for kh in range(MAX_WIN_H):
-                h_in_raw = h_start + kh
-                h_valid = (kh < win_h) & (h_in_raw < in_h) & chan_valid
-                h_s = tl.where(h_valid, h_in_raw, 0)
-                dh_off = d_off + h_s * in_w
-                for kw in range(MAX_WIN_W):
-                    w_in_raw = w_start + kw
-                    w_valid = (kw < win_w) & (w_in_raw < in_w) & chan_valid
-                    in_mask = d_valid & h_valid & w_valid
-                    w_s = tl.where(w_valid, w_in_raw, 0)
-                    off = dh_off + w_s
-                    cv = tl.load(
-                        in_base + off, mask=in_mask, other=min_val, cache_modifier=".ca"
-                    )
-                    # Align with PyTorch: compare in input dtype directly.
-                    is_new = (cv > acc_val) | (cv != cv)
-                    acc_val = tl.where(is_new, cv, acc_val)
-                    if RETURN_INDICES:
-                        ci = d_s * in_h * in_w + h_s * in_w + w_s
-                        acc_idx = tl.where(is_new & in_mask, ci, acc_idx)
+        if not REUSE_INDEX:
+            for kd in range(MAX_WIN_D):
+                d_in_raw = d_start + kd
+                d_valid = (kd < win_d) & (d_in_raw < in_d) & chan_valid
+                d_s = tl.where(d_valid, d_in_raw, 0)
+                d_off = d_s * in_h * in_w
+                for kh in range(MAX_WIN_H):
+                    h_in_raw = h_start + kh
+                    h_valid = (kh < win_h) & (h_in_raw < in_h) & chan_valid
+                    h_s = tl.where(h_valid, h_in_raw, 0)
+                    dh_off = d_off + h_s * in_w
+                    for kw in range(MAX_WIN_W):
+                        w_in_raw = w_start + kw
+                        w_valid = (kw < win_w) & (w_in_raw < in_w) & chan_valid
+                        in_mask = d_valid & h_valid & w_valid
+                        w_s = tl.where(w_valid, w_in_raw, 0)
+                        off = dh_off + w_s
+                        cv = tl.load(
+                            in_base + off,
+                            mask=in_mask,
+                            other=min_val,
+                            cache_modifier=".ca",
+                        )
+                        # Align with PyTorch: compare in input dtype directly.
+                        is_new = (cv > acc_val) | (cv != cv)
+                        acc_val = tl.where(is_new, cv, acc_val)
+                        if RETURN_INDICES:
+                            ci = d_s * in_h * in_w + h_s * in_w + w_s
+                            acc_idx = tl.where(is_new & in_mask, ci, acc_idx)
 
         out_off = (
             n_idx * in_c * out_dhw
@@ -141,9 +146,18 @@ def _kernel_direct(
             + h_out_pos * out_w
             + w_out_pos
         )
-        tl.store(out_ptr + out_off, acc_val, mask=valid & chan_valid)
         if RETURN_INDICES:
-            tl.store(idx_ptr + out_off, acc_idx, mask=valid & chan_valid)
+            if REUSE_INDEX:
+                acc_idx = tl.load(idx_ptr + out_off, valid & chan_valid, other=-1)
+            else:
+                tl.store(idx_ptr + out_off, acc_idx, mask=valid & chan_valid)
+            # A depth reduction can leave its original depth in the high
+            # part of the flat index. Select within this stage's volume.
+            pos = acc_idx % (in_d * in_h * in_w)
+            acc_val = tl.load(
+                in_base + pos, valid & chan_valid & (acc_idx >= 0), other=min_val
+            )
+        tl.store(out_ptr + out_off, acc_val, mask=valid & chan_valid)
 
 
 # ==============================================================================

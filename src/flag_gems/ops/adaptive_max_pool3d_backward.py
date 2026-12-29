@@ -17,102 +17,32 @@ import logging
 
 import torch
 import triton
-import triton.language as tl
+import vtc
 
-from flag_gems import runtime
-from flag_gems.utils import libentry
+from flag_gems.ops.adaptive_max_pool3d import _compute_max_win, _kernel_direct
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc import pack_operand
 
 logger = logging.getLogger(__name__)
 
 
-@libentry()
-@triton.autotune(
-    configs=runtime.get_tuned_config("adaptive_max_pool3d_backward"),
-    key=["n_elements"],
-    reset_to_zero=["grad_input_ptr"],
-)
-@triton.jit
-def adaptive_max_pool3d_backward_kernel(
-    grad_output_ptr,
-    indices_ptr,
-    grad_input_ptr,
-    # Shapes
-    in_n,
-    in_c,
-    in_d,
-    in_h,
-    in_w,
-    out_d,
-    out_h,
-    out_w,
-    n_elements: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-
-    # Compute (n, c, d_out, h_out, w_out) from flat offset
-    # Total output elements per n,c is out_d * out_h * out_w
-    out_per_nc = out_d * out_h * out_w
-
-    # Flatten 5D position to 1D and then reconstruct
-    # output position = offsets[i]
-    # n = position // out_per_nc  (but actually position is already in range [0, n_elements))
-    # But n_elements = in_n * in_c * out_per_nc
-    # So we need to decode: position = ((n * in_c + c) * out_d + d_out) * out_h * out_w + h_out * out_w + w_out
-
-    nc_out = offsets // out_per_nc
-    remainder = offsets % out_per_nc
-    d_out = remainder // (out_h * out_w)
-    remainder2 = remainder % (out_h * out_w)
-    h_out = remainder2 // out_w
-    w_out = remainder2 % out_w
-
-    # n = nc_out // in_c, c = nc_out % in_c
-    n_idx = nc_out // in_c
-    c_idx = nc_out % in_c
-
-    # Load indices for these output positions
-    # output is laid out as (n, c, d_out, h_out, w_out) with contiguous strides for last 3 dims
-    # So offset = n * in_c * out_per_nc + c * out_per_nc + d_out * out_h * out_w + h_out * out_w + w_out
-    out_offset = (
-        n_idx * in_c * out_per_nc
-        + c_idx * out_per_nc
-        + d_out * out_h * out_w
-        + h_out * out_w
-        + w_out
+def _spatial(x, indices, seed):
+    n, c, d, h, w = x.shape
+    od, oh, ow = seed.shape[2:]
+    wd, wh, ww = (_compute_max_win(i, o) for i, o in zip((d, h, w), (od, oh, ow)))
+    total = seed.numel()
+    dx = torch.zeros_like(x)
+    point = vtc.Duplicated(x, dx)
+    out = vtc.DuplicatedNoNeed.from_seed(seed)
+    idx = vtc.Const(indices)
+    # The standalone ATen schema carries the positions but no selected
+    # config. Preserve the actual indexing scheme with one channel per block.
+    fn = _kernel_direct.jit_function
+    rev = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("in_ptr",))
+    rev[(triton.cdiv(total, 256),)](
+        point, out, idx, n, c, d, h, w, od, oh, ow, wd, wh, ww, 256, 1, True, True
     )
-
-    idx = tl.load(indices_ptr + out_offset, mask=mask, other=0)
-
-    # Convert flat index to 3D position in input (D, H, W)
-    # idx = d_in * in_h * in_w + h_in * in_w + w_in
-    spatial_size = in_h * in_w
-    d_in = idx // spatial_size
-    remainder = idx % spatial_size
-    h_in = remainder // in_w
-    w_in = remainder % in_w
-
-    # Load gradient at output position
-    grad_val = tl.load(grad_output_ptr + out_offset, mask=mask, other=0.0)
-
-    # Compute offset for input grad position
-    # Input is laid out as (n, c, d_in, h_in, w_in)
-    in_offset = (
-        n_idx * in_c * in_d * in_h * in_w
-        + c_idx * in_d * in_h * in_w
-        + d_in * in_h * in_w
-        + h_in * in_w
-        + w_in
-    )
-
-    # Atomically accumulate gradient at the corresponding input position.
-    # Atomic add is required because multiple output positions within the
-    # adaptive pooling window can map to the same input position when input
-    # spatial dims are not evenly divisible by the output size.
-    tl.atomic_add(grad_input_ptr + in_offset, grad_val, mask=mask)
+    return dx
 
 
 def adaptive_max_pool3d_backward(
@@ -122,35 +52,16 @@ def adaptive_max_pool3d_backward(
 ):
     logger.debug("GEMS ADAPTIVE_MAX_POOL3D_BACKWARD")
 
-    in_n, in_c, in_d, in_h, in_w = self.shape
-    out_d, out_h, out_w = (
-        grad_output.shape[2],
-        grad_output.shape[3],
-        grad_output.shape[4],
+    if not self.numel() or not grad_output.numel():
+        return self.new_zeros(self.shape, dtype=grad_output.dtype)
+    dtype = (
+        torch.float32
+        if grad_output.dtype in (torch.float16, torch.bfloat16)
+        else grad_output.dtype
     )
-
-    grad_input = torch.zeros_like(self, dtype=torch.float32)
-
-    if grad_input.numel() == 0:
-        return grad_input.to(grad_output.dtype)
-
-    n_elements = in_n * in_c * out_d * out_h * out_w
-
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
-
-    adaptive_max_pool3d_backward_kernel[grid](
-        grad_output,
-        indices,
-        grad_input,
-        in_n,
-        in_c,
-        in_d,
-        in_h,
-        in_w,
-        out_d,
-        out_h,
-        out_w,
-        n_elements,
-    )
-
-    return grad_input.to(grad_output.dtype)
+    with torch_device_fn.device(self.device):
+        x = pack_operand(self, dtype)
+        seed = pack_operand(grad_output, dtype)
+        idx = pack_operand(indices)
+        dx = _spatial(x, idx, seed)
+        return pack_operand(dx, grad_output.dtype)

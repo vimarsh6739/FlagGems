@@ -70,3 +70,23 @@ def test_adaptive_max_pool3d_backward(shape, output_size, dtype):
     res_out = flag_gems.adaptive_max_pool3d_backward(grad_output, inp, res_indices)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.adaptive_max_pool3d_backward
+def test_vtc_adaptive_direct():
+    torch.manual_seed(381)
+    x = torch.randn((2, 3, 7, 13, 17), device=flag_gems.device)
+    x[:, :, 1, 1:3, 1:3] = 7.0
+    point = x.detach().cpu().double().requires_grad_()
+    value, index = flag_gems.adaptive_max_pool3d(x, (4, 7, 8))
+    gold, idx = torch.nn.functional.adaptive_max_pool3d(
+        point, (4, 7, 8), return_indices=True
+    )
+    torch.testing.assert_close(value.cpu(), gold.float())
+    assert torch.equal(index.cpu(), idx)
+    seed = torch.randn_like(value)
+    for g in (seed, torch.zeros_like(seed), -seed):
+        dx = flag_gems.adaptive_max_pool3d_backward(g, x, index)
+        (want,) = torch.autograd.grad(gold, point, g.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(dx.cpu(), want.float())
+        assert torch.equal(index.cpu(), idx)
