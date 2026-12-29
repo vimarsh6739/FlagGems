@@ -22,6 +22,7 @@ import triton.language as tl
 from flag_gems.ops.conv1d import conv1d
 from flag_gems.ops.conv2d import conv2d
 from flag_gems.ops.conv3d import conv3d
+from flag_gems.utils.vtc_outer import product_launch
 
 try:
     from triton.knobs import autotuning as _autotuning_knobs
@@ -288,7 +289,32 @@ def _depthwise_conv_kernel(
     )
 
 
-def _depthwise_conv(input, weight, padding, stride, dilation, ndim):
+def _conv_launch(fn, grid, seed, x, w, out, *args, **opts):
+    if seed is None:
+        fn[grid](x, w, out, *args, **opts)
+        return out
+    if x.untyped_storage().data_ptr() == w.untyped_storage().data_ptr():
+        w = w.clone()
+    if any(
+        seed.untyped_storage().data_ptr() == t.untyped_storage().data_ptr()
+        for t in (x, w)
+    ):
+        seed = seed.clone()
+    if isinstance(fn, triton.runtime.Autotuner):
+        # A standalone call has no saved selection. Use a legal
+        # configuration of the original autotuned forward.
+        config = fn.configs[0]
+        opts.update(
+            config.kwargs, num_warps=config.num_warps, num_stages=config.num_stages
+        )
+        grid = grid(opts)
+        fn = fn.fn
+    return product_launch(
+        fn, grid, (True, False), x, w, seed.view(out.shape), *args, **opts
+    )[0]
+
+
+def _depthwise_conv(input, weight, padding, stride, dilation, ndim, seed=None):
     # Normalize every dimensionality to a 5D (N, C, D, H, W) view: 1D gets unit
     # depth and width, 2D gets unit depth. Padding/stride/dilation are expanded
     # the same way so the kernel sees a single 3D case.
@@ -330,7 +356,10 @@ def _depthwise_conv(input, weight, padding, stride, dilation, ndim):
     # MULT == 1 here would leave every output channel past the first C unwritten.
     mult = OC // C
     grid = lambda meta: (triton.cdiv(N * OD * OH * OW, meta["BLOCK_SP"]), OC)
-    _depthwise_conv_kernel[grid](
+    output = _conv_launch(
+        _depthwise_conv_kernel,
+        grid,
+        seed,
         input,
         weight,
         output,
@@ -919,15 +948,12 @@ def cudnn_convolution(
     return _conv_forward(input, weight, padding, stride, dilation, groups)
 
 
-def _conv_forward(input, weight, padding, stride, dilation, groups):
-    """Pick and run the convolution path. ``padding``/``stride``/``dilation``
-    are per-spatial-dimension lists by the time this runs."""
+def _select_conv(input, weight, padding, stride, dilation, groups):
     ndim = input.ndim - 2
-
     # Dedicated depthwise kernel: no cross-channel reduction, avoids the
     # channel-to-16 padding that the generic tl.dot path would otherwise do.
     if weight.shape[1] == 1 and groups == input.shape[1]:
-        return _depthwise_conv(input, weight, padding, stride, dilation, ndim)
+        return _depthwise_conv
 
     # Dedicated pointwise GEMM for 1x1 convolutions with a single group. Only
     # valid when there is no padding: a padded 1x1 conv has a larger output
@@ -944,7 +970,7 @@ def _conv_forward(input, weight, padding, stride, dilation, groups):
         and all(p == 0 for p in padding)
         and weight.shape[1] >= _DOT_MIN_K
     ):
-        return _pointwise_conv(input, weight, ndim)
+        return _pointwise_conv
 
     # Small per-group input-channel count (C_in/groups < 16): the generic conv2d
     # path pads the channel dim up to 16 to satisfy tl.dot's K >= 16, wasting the
@@ -962,11 +988,27 @@ def _conv_forward(input, weight, padding, stride, dilation, groups):
     if weight.shape[1] < _DOT_MIN_K:
         if input.dtype == torch.float32 or weight.shape[1] <= _DIRECT_MAX_C:
             if ndim == 3:
-                return _direct_conv3d(input, weight, padding, stride, dilation, groups)
+                return _direct_conv3d
             if ndim <= 2:
-                return _direct_conv(
-                    input, weight, padding, stride, dilation, groups, ndim
-                )
+                return _direct_conv
+
+    return conv3d if ndim == 3 else conv2d
+
+
+def _conv_forward(input, weight, padding, stride, dilation, groups):
+    """Pick and run the convolution path. ``padding``/``stride``/``dilation``
+    are per-spatial-dimension lists by the time this runs."""
+    ndim = input.ndim - 2
+
+    selected = _select_conv(input, weight, padding, stride, dilation, groups)
+    if selected is _depthwise_conv:
+        return selected(input, weight, padding, stride, dilation, ndim)
+    if selected is _pointwise_conv:
+        return selected(input, weight, ndim)
+    if selected is _direct_conv3d:
+        return selected(input, weight, padding, stride, dilation, groups)
+    if selected is _direct_conv:
+        return selected(input, weight, padding, stride, dilation, groups, ndim)
 
     if ndim == 1:
         stride_val = stride[0]

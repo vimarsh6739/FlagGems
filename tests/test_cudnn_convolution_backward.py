@@ -148,3 +148,39 @@ def test_cudnn_convolution_backward_shape_and_dtype(shape, kernel, dtype):
     )
     assert grad.shape == inp.shape
     assert grad.dtype == dtype
+
+
+@pytest.mark.cudnn_convolution_backward
+@pytest.mark.parametrize("c,co,groups,k", [(3, 2, 3, (3, 3))])
+def test_vtc_cudnn_input(c, co, groups, k):
+    dim = len(k)
+    h = (7, 9, 6)[:dim]
+    x = torch.randn(2, c, *h, device=flag_gems.device)
+    if dim > 1:
+        x = x.transpose(-1, -2)
+    w = torch.randn(
+        co * groups if c == groups else co, c // groups, *k, device=x.device
+    )
+    pad = (0,) * dim if max(k) == 1 else (1,) * dim
+    st = (1,) * dim if max(k) == 1 else (2, 1, 1)[:dim]
+    dl = (1,) * dim
+    params = (pad, st, dl, groups, False, False, False)
+    y = flag_gems.cudnn_convolution(x, w, *params)
+    a = x.cpu().double().requires_grad_()
+    f = w.cpu().double()
+    fun = (
+        torch.nn.functional.conv1d,
+        torch.nn.functional.conv2d,
+        torch.nn.functional.conv3d,
+    )[dim - 1]
+    ref = fun(a, f, None, st, pad, dl, groups)
+    torch.testing.assert_close(y.cpu().double(), ref, rtol=3e-5, atol=3e-5)
+    g = torch.randn_like(y)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        actual = flag_gems.cudnn_convolution_backward(seed, x, w, *params)
+        expect = torch.autograd.grad(ref, a, seed.cpu().double(), retain_graph=True)[0]
+        torch.testing.assert_close(actual.cpu().double(), expect, rtol=3e-5, atol=3e-5)
+        assert torch.equal(seed, old)
+        assert torch.equal(x.cpu().double(), a)
+        assert torch.equal(w.cpu().double(), f)
