@@ -998,3 +998,32 @@ def test_multilabel_margin_loss_invalid_rank():
     target = torch.full((2, 3, 4), -1, dtype=torch.int64, device=flag_gems.device)
     with pytest.raises((RuntimeError, TypeError)):
         flag_gems.multilabel_margin_loss(inp, target, 1)
+
+
+@pytest.mark.parametrize("classes,reduction", [(37, 0)])
+def test_vtc_multilabel_margin(classes, reduction):
+    torch.manual_seed(344)
+    x = torch.randn(5, classes, 2, device=flag_gems.device)[..., 1]
+    x[0, 0] = 1.0
+    x[0, 3] = 0.0
+    x.requires_grad_()
+    labels = torch.full((5, classes, 2), -1, dtype=torch.long, device=x.device)[..., 1]
+    labels[0, 0] = 0
+    labels[1, :2] = 1
+    labels[2, :3] = torch.tensor([0, 2, 3], device=x.device)
+    labels[3, 1] = 4
+    labels[4, 0] = classes - 1
+    a = x.detach().cpu().double().requires_grad_()
+    ref = torch.nn.functional.multilabel_margin_loss(
+        a, labels.cpu(), reduction=("none", "mean", "sum")[reduction]
+    )
+    got = flag_gems.multilabel_margin_loss(x, labels, reduction)
+    torch.testing.assert_close(got.cpu(), ref.float(), rtol=3e-6, atol=1e-6)
+    seed = torch.randn(*got.shape, 2, device=x.device)[..., 1]
+    saved = [t.clone() for t in (x, labels, seed, got)]
+    for g in (seed, torch.zeros_like(seed), seed):
+        expected = torch.autograd.grad(ref, a, g.double().cpu(), retain_graph=True)[0]
+        dx = torch.autograd.grad(got, x, g, retain_graph=True)[0]
+        torch.testing.assert_close(dx.cpu(), expected.float(), rtol=3e-6, atol=1e-6)
+    for v, u in zip((x, labels, seed, got), saved):
+        assert torch.equal(v, u)

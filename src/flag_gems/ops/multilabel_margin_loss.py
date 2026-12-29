@@ -81,6 +81,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -133,7 +134,7 @@ def _row_loss_kernel(
     t_ptr,
     o_ptr,
     N,
-    C,
+    C: tl.constexpr,
     cstride,
     n_ct,
     srs,
@@ -145,22 +146,20 @@ def _row_loss_kernel(
     BLOCK_T: tl.constexpr,
     BLOCK_C: tl.constexpr,
     BLOCK_J: tl.constexpr,
+    VALUE_TYPE: tl.constexpr = None,
 ):
     """Partial (or final) ``sum_{j in A} sum_{d in NT} relu(1 - x[t[j]] + x[d])``.
 
     One program per (row, class tile) pair, so a few-row / large-C shape still
     fills the device.  ``FINAL`` (single class tile) writes ``total / C`` to
     ``o_ptr[row]``; otherwise the raw partial goes to ``o_ptr[row * cstride +
-    pid_c]`` and ``_finish_kernel`` folds the per-row tiles.  A row whose active
-    target prefix has exactly one entry takes a vector-width path that evaluates
-    only the real pairs, and class tiles holding no non-target class are skipped
-    entirely (which collapses the all-targets case).
+    pid_c]`` and ``_finish_kernel`` folds the per-row tiles.
     """
     row = tl.program_id(0)
     pid_c = tl.program_id(1)
     bx = row * srs
     bt = row * trs
-    stop = C
+    stop = tl.full((), C, tl.int32)
     for t0 in range(0, C, BLOCK_T):
         offs = t0 + tl.arange(0, BLOCK_T)
         m = offs < C
@@ -170,69 +169,56 @@ def _row_loss_kernel(
         tot = tl.zeros((), dtype=tl.float64)
     else:
         tot = tl.zeros((), dtype=tl.float32)
-    for c0 in range(pid_c * BLOCK_C, C, n_ct * BLOCK_C):
-        offs = c0 + tl.arange(0, BLOCK_C)
-        cm = offs < C
-        xd = tl.load(x_ptr + bx + offs * scs, mask=cm, other=0.0)
-        if stop == 1:
-            # Exactly one active target: the target set is that single id, so the
-            # whole pair tile collapses to one BLOCK_C-wide vector instead of a
-            # BLOCK_J x BLOCK_C outer product that would spend 15/16 of its lanes
-            # on padding.
-            raw0 = tl.load(t_ptr + bt)
-            id0 = _safe_class_index(raw0, C)
-            in_range0 = (raw0 >= 0) & (raw0 < C)
-            xj = tl.load(x_ptr + bx + id0 * scs)
-            # Hinge in the input element type, exactly as the native CUDA kernel.
-            marg = (1.0 - xj) + xd
-            # The non-target set excludes the raw id, so an out-of-range id
-            # leaves the whole tile inactive exactly as it does below.
-            keep = cm & in_range0 & (offs != raw0) & (marg > 0.0)
-            if ACC64:
-                tot += tl.sum(tl.where(keep, marg, 0.0), axis=0)
-            else:
-                tot += tl.sum(tl.where(keep, marg.to(tl.float32), 0.0), axis=0)
+    # The class grid covers the full axis exactly once.
+    c0 = pid_c * BLOCK_C
+    offs = c0 + tl.arange(0, BLOCK_C)
+    cm = offs < C
+    xd = tl.load(x_ptr + bx + offs * scs, mask=cm, other=0.0)
+    # A one-entry target and an all-target tile also use the masked loop.
+    mem = tl.zeros((BLOCK_C,), dtype=tl.int32)
+    for j0 in range(0, stop, BLOCK_J):
+        jj = j0 + tl.arange(0, BLOCK_J)
+        jm = jj < stop
+        ids = tl.load(t_ptr + bt + jj * tcs, mask=jm, other=-2)
+        mem += tl.sum(
+            ((ids[:, None] == offs[None, :]) & jm[:, None]).to(tl.int32),
+            axis=0,
+        )
+    nt = cm & (mem == 0)
+    for j0 in range(0, stop, BLOCK_J):
+        jj = j0 + tl.arange(0, BLOCK_J)
+        jm = jj < stop
+        raw = tl.load(t_ptr + bt + jj * tcs, mask=jm, other=-2)
+        # Masks come from the raw id, addresses from the clamp.
+        jm = jm & (raw >= 0) & (raw < C)
+        xj = tl.load(
+            x_ptr + bx + _safe_class_index(raw, C) * scs,
+            mask=jm,
+            other=0.0,
+        )
+        # Hinge in the input element type, exactly as the native CUDA
+        # kernel: rounding the margin back to the element type before
+        # the accumulation reproduces its saturating fp16 rows.
+        if VALUE_TYPE is not None:
+            xj = xj.to(VALUE_TYPE)
+            xd_work = xd.to(VALUE_TYPE)
         else:
-            mem = tl.zeros((BLOCK_C,), dtype=tl.int32)
-            for j0 in range(0, stop, BLOCK_J):
-                jj = j0 + tl.arange(0, BLOCK_J)
-                jm = jj < stop
-                ids = tl.load(t_ptr + bt + jj * tcs, mask=jm, other=-2)
-                mem += tl.sum(
-                    ((ids[:, None] == offs[None, :]) & jm[:, None]).to(tl.int32),
-                    axis=0,
-                )
-            nt = cm & (mem == 0)
-            if tl.sum(nt.to(tl.int32), axis=0) != 0:
-                for j0 in range(0, stop, BLOCK_J):
-                    jj = j0 + tl.arange(0, BLOCK_J)
-                    jm = jj < stop
-                    raw = tl.load(t_ptr + bt + jj * tcs, mask=jm, other=-2)
-                    # Masks come from the raw id, addresses from the clamp.
-                    jm = jm & (raw >= 0) & (raw < C)
-                    xj = tl.load(
-                        x_ptr + bx + _safe_class_index(raw, C) * scs,
-                        mask=jm,
-                        other=0.0,
-                    )
-                    # Hinge in the input element type, exactly as the native CUDA
-                    # kernel: rounding the margin back to the element type before
-                    # the accumulation reproduces its saturating fp16 rows.
-                    marg = (1.0 - xj)[:, None] + xd[None, :]
-                    keep = jm[:, None] & nt[None, :]
-                    if ACC64:
-                        tot += tl.sum(
-                            tl.sum(tl.where(keep & (marg > 0.0), marg, 0.0), axis=1),
-                            axis=0,
-                        )
-                    else:
-                        tot += tl.sum(
-                            tl.sum(
-                                tl.where(keep & (marg > 0.0), marg.to(tl.float32), 0.0),
-                                axis=1,
-                            ),
-                            axis=0,
-                        )
+            xd_work = xd
+        marg = (1.0 - xj)[:, None] + xd_work[None, :]
+        keep = jm[:, None] & nt[None, :]
+        if ACC64:
+            tot += tl.sum(
+                tl.sum(tl.where(keep & (marg > 0.0), marg, 0.0), axis=1),
+                axis=0,
+            )
+        else:
+            tot += tl.sum(
+                tl.sum(
+                    tl.where(keep & (marg > 0.0), marg.to(tl.float32), 0.0),
+                    axis=1,
+                ),
+                axis=0,
+            )
     if FINAL:
         tl.store(o_ptr + row, (tot / C).to(o_ptr.dtype.element_ty))
     else:
@@ -548,6 +534,48 @@ def _launch_forward(self, target, reduction, dest):
 
 
 def _launch_backward(self, target, reduction, grad_out):
+    rows, classes = _row_col(self)
+    if not rows:
+        return torch.empty_like(self)
+    acc64 = self.dtype == torch.float64
+    cap = _R0_SINGLE_TILE_BLOCK_CAP_FP64 if acc64 else _R0_SINGLE_TILE_BLOCK_CAP
+    reduced = reduction != 0 or self.dim() <= 1
+    single = not reduced and classes <= min(_R0_SINGLE_TILE_MAX, cap)
+    block = triton.next_power_of_2(classes) if single else _BLOCK_C
+    tiles = triton.cdiv(classes, block)
+    if reduced or tiles != 1:
+        return _remaining_backward(self, target, reduction, grad_out)
+    with torch_device_fn.device(self.device):
+        precision = torch.float64 if acc64 else torch.float32
+        seed = grad_out.contiguous().to(precision)
+        x = self.contiguous().to(precision)
+        dx = torch.zeros_like(x)
+        rev = vtc.autodiff(
+            _row_loss_kernel.jit_function, fast_math=True, zeroed_grad_args=("x_ptr",)
+        )
+        rev[(rows, tiles)](
+            vtc.Duplicated(x, dx),
+            vtc.Const(target),
+            vtc.DuplicatedNoNeed.from_seed(seed),
+            rows,
+            classes,
+            tiles,
+            tiles,
+            *_strides2d(x),
+            *_strides2d(target),
+            ACC64=acc64,
+            FINAL=tiles == 1,
+            BLOCK_T=_BLOCK_T,
+            BLOCK_C=block,
+            BLOCK_J=_BLOCK_J,
+            VALUE_TYPE={torch.float16: tl.float16, torch.bfloat16: tl.bfloat16}.get(
+                self.dtype
+            ),
+        )
+        return dx.to(self.dtype)
+
+
+def _remaining_backward(self, target, reduction, grad_out):
     """Gradient of the loss w.r.t. ``self``, produced by the kernels above.
 
     ``g`` is allocated in the input dtype and each class tile stores its slice
