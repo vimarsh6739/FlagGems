@@ -4,6 +4,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -105,3 +106,61 @@ def addr_(input, vec1, vec2, *, beta=1, alpha=1):
             BLOCK_SIZE_N=BLOCK_SIZE_N,
         )
     return input
+
+
+def inplace_vjp(grad, x, u, v, *, beta=1.0, alpha=1.0, needs=(True, True, True)):
+    """Differentiate the original two-dimensional overwrite and vector reads."""
+    if (
+        grad.shape != x.shape
+        or grad.dtype != x.dtype
+        or x.ndim != 2
+        or u.shape != (x.size(0),)
+        or v.shape != (x.size(1),)
+    ):
+        raise ValueError("Expected a matching matrix seed and two vectors")
+    if len(needs) != 3 or not all(
+        t.device == x.device and t.dtype == x.dtype for t in (grad, u, v)
+    ):
+        raise ValueError("Expected matching operands and three activity flags")
+    m, n = x.shape
+    # The kernel evaluates in float32. Accumulate contributions across
+    # row and column tiles before a single conversion to the input dtype.
+    point = x.resolve_neg().to(
+        torch.float32, copy=True, memory_format=torch.contiguous_format
+    )
+    shadow = grad.resolve_neg().to(
+        torch.float32, copy=True, memory_format=torch.contiguous_format
+    )
+    params = [vtc.Duplicated(point, shadow)]
+    parts = [shadow if needs[0] else None]
+    zeroed = []
+    for t, key, active in zip((u, v), ("vec1_ptr", "vec2_ptr"), needs[1:]):
+        a = t.resolve_neg().to(torch.float32).contiguous()
+        if active:
+            dx = torch.zeros_like(a)
+            params.append(vtc.Duplicated(a, dx))
+            parts.append(dx)
+            zeroed.append(key)
+        else:
+            params.append(vtc.Const(a))
+            parts.append(None)
+    if m and n and any(needs):
+        with torch_device_fn.device(x.device):
+            reverse = vtc.autodiff(
+                addr_inplace_kernel.jit_function,
+                fast_math=True,
+                zeroed_grad_args=tuple(zeroed),
+            )
+            reverse[(triton.cdiv(m, 32), triton.cdiv(n, 32))](
+                *params,
+                float(beta),
+                float(alpha),
+                m,
+                n,
+                *point.stride(),
+                1,
+                1,
+                BLOCK_SIZE_M=32,
+                BLOCK_SIZE_N=32,
+            )
+    return tuple(a.to(x.dtype) if a is not None else None for a in parts)
