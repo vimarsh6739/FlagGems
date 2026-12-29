@@ -19,6 +19,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -643,3 +644,39 @@ def nll_loss_forward_raw(self, target, weight=None, reduction=1, ignore_index=-1
         total_weight = torch.empty([], dtype=self.dtype, device=self.device)
 
     return output, total_weight
+
+
+def nll_unreduced_vjp(grad, inp, target, weight=None, ignore_index=-100):
+    """Pull back the direct stores of the unreduced NLL primitive.
+
+    The other ABI writes an atomic buffer and elects a final program.
+    That separate synchronization contract is outside this VJP.
+    """
+    if inp.ndim not in (1, 2) or grad.shape != target.shape:
+        raise ValueError("Expected a matching unreduced NLL target and seed")
+    x = copy_tensor(inp)
+    dx = torch.zeros_like(x)
+    if not x.numel():
+        return dx
+    t = copy_tensor(target)
+    w = copy_tensor(weight) if weight is not None else None
+    g = copy_tensor(grad.resolve_neg())
+    block = 128
+    n = 1 if x.ndim == 1 else x.shape[0]
+    fn = nll_loss_forward_kernel.jit_function
+    sizes = (n, x.shape[-1])
+    grid = (triton.cdiv(target.numel(), block),)
+    reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("inp_ptr",))
+    with torch_device_fn.device(inp.device):
+        reverse[grid](
+            vtc.Duplicated(x, dx),
+            vtc.Const(t),
+            vtc.Const(w),
+            vtc.DuplicatedNoNeed.from_seed(g),
+            ignore_index,
+            *sizes,
+            w is not None,
+            0,
+            block,
+        )
+    return dx
