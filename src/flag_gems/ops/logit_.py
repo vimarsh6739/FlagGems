@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc_experimental import overwrite_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -44,21 +45,24 @@ def logit_kernel(
     if COMPUTE_FP32:
         xc = x.to(tl.float32)
         if has_eps:
-            xc = tl.maximum(xc, eps)
-            xc = tl.minimum(xc, 1.0 - eps)
+            # The ends belong to the interior branch of ATen logit.
+            xc = tl.where(xc >= eps, xc, eps)
+            xc = tl.where(xc <= 1.0 - eps, xc, 1.0 - eps)
         y = tl.log(xc / (1.0 - xc))
         out = y.to(x.dtype)
     elif COMPUTE_FP64:
         xc = x
         if has_eps:
-            xc = tl.maximum(xc, eps)
-            xc = tl.minimum(xc, 1.0 - eps)
+            # The ends belong to the interior branch of ATen logit.
+            xc = tl.where(xc >= eps, xc, eps)
+            xc = tl.where(xc <= 1.0 - eps, xc, 1.0 - eps)
         out = tl.log(xc / (1.0 - xc))
     else:
         xc = x
         if has_eps:
-            xc = tl.maximum(xc, eps)
-            xc = tl.minimum(xc, 1.0 - eps)
+            # The ends belong to the interior branch of ATen logit.
+            xc = tl.where(xc >= eps, xc, eps)
+            xc = tl.where(xc <= 1.0 - eps, xc, 1.0 - eps)
         out = tl.log(xc / (1.0 - xc))
 
     tl.store(x_ptr + offsets, out, mask=mask)
@@ -112,3 +116,17 @@ def logit_(*args, **kwargs):
         x.copy_(buf)
 
     return x
+
+
+def inplace_vjp(grad, x, eps=None):
+    """Replay the overwritten vector from its pre-mutation point."""
+    return overwrite_vjp(
+        logit_kernel,
+        grad,
+        x,
+        0.0 if eps is None else float(eps),
+        has_eps=eps is not None,
+        COMPUTE_FP32=x.dtype in (torch.float16, torch.bfloat16),
+        COMPUTE_FP64=x.dtype == torch.float64,
+        allow_double=True,
+    )
