@@ -21,7 +21,6 @@ import triton.language as tl
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.vtc import pointwise_vjp
 
-pow = tl_extra_shim.pow
 tanh = tl_extra_shim.tanh
 logger = logging.getLogger(__name__)
 
@@ -42,40 +41,9 @@ def gelu_tanh_and_mul_kernel(x, y):
     x_gelu = (
         0.5
         * x_fp32
-        * (
-            1
-            + tanh(x_fp32 * 0.79788456 * (1 + 0.044715 * pow(x_fp32.to(tl.float32), 2)))
-        )
+        * (1 + tanh(x_fp32 * 0.79788456 * (1 + 0.044715 * (x_fp32 * x_fp32))))
     )
     return x_gelu * y
-
-
-@pointwise_dynamic(
-    promotion_methods=[(0, 1, 2, "DEFAULT"), (0, 1, 2, "DEFAULT")], num_outputs=2
-)
-@triton.jit
-def gelu_tanh_and_mul_grad_kernel(x, y, dgrad):
-    x_fp32 = x.to(tl.float32)
-    y_fp32 = y.to(tl.float32)
-
-    sqrt_2_over_pi = 0.7978845608028654  # sqrt(2 / pi)
-    a_cubed = x_fp32 * x_fp32 * x_fp32
-    tanh_arg = sqrt_2_over_pi * (x_fp32 + 0.044715 * a_cubed)
-    tanh_result = tanh(tanh_arg)
-    geglu_a = 0.5 * x_fp32 * (1 + tanh_result)
-    dy = geglu_a * dgrad
-
-    term1 = 0.5 * (1 + tanh_result)
-    tanh_sq = tanh_result * tanh_result
-    term2 = (
-        0.5
-        * x_fp32
-        * (1 - tanh_sq)
-        * (sqrt_2_over_pi * (1 + 3 * 0.044715 * x_fp32 * x_fp32))
-    )
-    dx = dgrad * y_fp32 * (term1 + term2)
-
-    return dx, dy
 
 
 class GeluAndMul(torch.autograd.Function):
@@ -98,7 +66,7 @@ class GeluAndMul(torch.autograd.Function):
         if ctx.approximate == "none":
             dx, dy = pointwise_vjp(gelu_none_and_mul_kernel, dgrad, x, y, active=(0, 1))
         else:
-            dx, dy = gelu_tanh_and_mul_grad_kernel(x, y, dgrad)
+            dx, dy = pointwise_vjp(gelu_tanh_and_mul_kernel, dgrad, x, y, active=(0, 1))
         return dx, dy, None
 
 
