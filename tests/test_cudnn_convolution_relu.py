@@ -470,3 +470,29 @@ def test_cudnn_convolution_relu_out_scalar_args(
 # ---------------------------------------------------------------------------
 # .out variant
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.cudnn_convolution_relu
+def test_vtc_bias_free_epilogue():
+    from flag_gems.ops.cudnn_convolution_relu import _relu_epilogue
+
+    values = torch.tensor([-1.0, 0.0, 1.0], device=flag_gems.device, requires_grad=True)
+    y = _relu_epilogue(values)
+    g = torch.tensor([0.5, 2.0, -1.5], device=y.device)
+    ref = values.detach().cpu().double().requires_grad_()
+    got = torch.autograd.grad(y, values, g)[0]
+    expected = torch.autograd.grad(torch.relu(ref), ref, g.cpu().double())[0]
+    torch.testing.assert_close(got.cpu().double(), expected)
+
+    x = torch.randn(2, 6, 7, 9, device=y.device, requires_grad=True)
+    w = torch.randn(10, 3, 3, 2, device=x.device, requires_grad=True)
+    st, pad, dl = (2, 1), (1, 1), (1, 2)
+    result = flag_gems.cudnn_convolution_relu(x, w, None, st, pad, dl, 2)
+    a, f = [t.detach().cpu().double().requires_grad_() for t in (x, w)]
+    target = torch.relu(torch.nn.functional.conv2d(a, f, None, st, pad, dl, 2))
+    torch.testing.assert_close(result.cpu().double(), target, rtol=3e-5, atol=3e-5)
+    seed = torch.randn_like(result)
+    grads = torch.autograd.grad(result, (x, w), seed)
+    refs = torch.autograd.grad(target, (a, f), seed.cpu().double())
+    for r, e in zip(grads, refs):
+        torch.testing.assert_close(r.cpu().double(), e, rtol=3e-5, atol=3e-5)

@@ -28,6 +28,7 @@ from flag_gems.ops.cudnn_convolution import (
     cudnn_convolution,
 )
 from flag_gems.utils import libentry, pointwise_dynamic
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -399,6 +400,26 @@ def conv3d_relu_forward_kernel(
     tl.store(output_pointer, accum, mask=output_mask)
 
 
+class _ReluEpilogue(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        y = relu_epi_func(x)
+        ctx.save_for_backward(y)
+        return y
+
+    @staticmethod
+    def backward(ctx, g):
+        # ReLU's output has exactly the same strictly positive set.
+        (y,) = ctx.saved_tensors
+        return pointwise_vjp(relu_epi_func, g, y)[0]
+
+
+def _relu_epilogue(x):
+    if x.requires_grad and torch.is_grad_enabled():
+        return _ReluEpilogue.apply(x)
+    return relu_epi_func(x)
+
+
 def _to_list(param, ndim):
     """Broadcast a scalar spatial parameter to one entry per spatial dimension."""
     if isinstance(param, (list, tuple)):
@@ -662,11 +683,11 @@ def _dispatch(input, weight, bias, stride, padding, dilation, groups, ndim):
         )
         out = out.squeeze(-1)
         if bias is None:
-            return relu_epi_func(out)
+            return _relu_epilogue(out)
         return out
     conv = _conv_forward(input, weight, bias, stride, padding, dilation, groups, ndim)
     if bias is None:
-        return relu_epi_func(conv)
+        return _relu_epilogue(conv)
     return conv
 
 
