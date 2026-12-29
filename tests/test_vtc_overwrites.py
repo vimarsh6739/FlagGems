@@ -177,6 +177,14 @@ def test_vtc_floor_inplace(dtype):
     _check("floor", dtype, *())
 
 
+@pytest.mark.sgn
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float16, torch.bfloat16, torch.float64]
+)
+def test_vtc_sgn_inplace(dtype):
+    _check("sgn", dtype, *())
+
+
 @pytest.mark.log
 def test_vtc_log_inplace_capped_grid(monkeypatch):
     from types import SimpleNamespace

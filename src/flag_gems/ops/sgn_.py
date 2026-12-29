@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems.ops.sgn import _sgn_impl, sgn_backward
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc_experimental import overwrite_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -52,10 +53,9 @@ def sgn_kernel_(x_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
     pos = x > 0
     neg = x < 0
-    # Build the 0/1/-1 result through float32: a direct int1 -> bfloat16 cast
-    # becomes an invalid llvm.uitofp on MACA. 0/1/-1 round-trip exactly
-    # through every supported output dtype (sign_kernel uses the same relay).
-    res = (pos.to(tl.float32) - neg.to(tl.float32)).to(x.dtype)
+    # Select floating constants to keep the two comparisons passive.
+    # Preserve the original float32 relay to the output type.
+    res = tl.where(pos, 1.0, tl.where(neg, -1.0, 0.0)).to(x.dtype)
 
     # Propagate NaNs for floating types
     is_nan = x != x
@@ -143,3 +143,8 @@ def sgn_(*args, **kwargs):
     with torch_device_fn.device(x.device):
         sgn_kernel_[grid](x, n_elements, BLOCK_SIZE=1024)
     return x
+
+
+def inplace_vjp(grad, x):
+    """Replay the overwritten vector from its pre-mutation point."""
+    return overwrite_vjp(sgn_kernel_, grad, x, allow_double=True)
