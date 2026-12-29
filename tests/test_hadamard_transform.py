@@ -236,6 +236,7 @@ def test_hadamard_transform_mn_leading_dims(shape, dtype):
         (7, 64, torch.float32),
         (5, 1024, torch.float32),
         (5, 64, torch.float16),
+        (3, 256, torch.float16),
         (5, 137, torch.float32),
     ],
 )
