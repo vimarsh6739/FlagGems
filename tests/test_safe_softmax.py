@@ -98,3 +98,16 @@ def _check_vtc_safe(forward, vjp, dtype, dim, width):
         )
         check(vjp(seed, x, y, dim), expected)
     assert all(torch.equal(v, w) for v, w in zip((x, y, g), saved))
+
+
+@pytest.mark.safe_softmax
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="CUDA specialization")
+@pytest.mark.parametrize("width", [197, 4149])
+@pytest.mark.parametrize("dim", [0, -1])
+def test_vtc_turing_safe_softmax(width, dim):
+    from flag_gems.runtime.backend._nvidia.turing.ops._safe_softmax import (
+        _safe_softmax,
+        safe_softmax_vjp,
+    )
+
+    _check_vtc_safe(_safe_softmax, safe_softmax_vjp, torch.float32, dim, width)
