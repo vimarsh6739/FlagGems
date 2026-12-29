@@ -356,8 +356,8 @@ def masked_scatter_vjp(grad, inp, mask, source, needs=(True, True)):
             inp.new_zeros(shape) if nx else None,
             torch.zeros_like(source) if ns else None,
         )
-    if not dense:
-        raise NotImplementedError("Expected dense source coverage")
+    if not dense and (nx or n > 4096):
+        raise NotImplementedError("Expected a small sparse source or a dense update")
     x = inp.new_zeros(shape)
     src = source.new_zeros(source.shape)
     ds = torch.zeros_like(src) if ns else None
@@ -403,4 +403,13 @@ def masked_scatter_vjp(grad, inp, mask, source, needs=(True, True)):
                 False,
             )
             return dx, ds
-        raise AssertionError("Unexpected sparse update")
+
+        if tiles == 1:
+            reverse = vtc.autodiff(
+                _small_masked_scatter.jit_function,
+                fast_math=True,
+                zeroed_grad_args=active,
+            )
+            reverse[grid](output, vtc.Const(mask), binding, n, src.numel(), block)
+
+        return None, ds

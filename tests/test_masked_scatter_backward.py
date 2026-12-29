@@ -112,7 +112,7 @@ def test_accuracy_masked_scatter_backward_persistent(numel, density, extra_tail,
     utils.gems_assert_equal(res_out, ref_out)
 
 
-@pytest.mark.parametrize("n,full", [(731, True), (5593, True)])
+@pytest.mark.parametrize("n,full", [(731, True), (5593, True), (817, False)])
 def test_vtc_masked_scatter(n, full):
     from flag_gems.ops.masked_scatter import masked_scatter, masked_scatter_vjp
 
