@@ -730,7 +730,12 @@ def test_vtc_input_projection():
 @pytest.mark.rnn_tanh_data
 @pytest.mark.parametrize(
     "i,h,layers,directions,transposed,drop,dtype",
-    [(7, 9, 2, 2, True, 0.0, torch.float32), (7, 9, 1, 1, False, 0.0, torch.float16)],
+    [
+        (7, 9, 2, 2, True, 0.0, torch.float32),
+        (7, 9, 1, 1, False, 0.0, torch.float16),
+        (19, 17, 2, 2, False, 0.0, torch.float32),
+        (19, 71, 1, 1, True, 0.0, torch.float16),
+    ],
 )
 def test_vtc_packed_recurrence(i, h, layers, directions, transposed, drop, dtype):
     torch.manual_seed(42)

@@ -1509,8 +1509,8 @@ def rnn_tanh_packed_forward_step_dot_kernel(
     row_offset,
     active_batch,
     max_batch,
-    input_size,
-    hidden_size,
+    input_size: tl.constexpr,
+    hidden_size: tl.constexpr,
     input_stride_row,
     input_stride_i,
     weight_ih_stride_h,
@@ -1530,6 +1530,7 @@ def rnn_tanh_packed_forward_step_dot_kernel(
     BLOCK_B: tl.constexpr,
     BLOCK_I: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    TILE_K: tl.constexpr = False,
 ):
     batch_start = tl.program_id(0) * BLOCK_B
     b_offs = batch_start + tl.arange(0, BLOCK_B)
@@ -1552,38 +1553,82 @@ def rnn_tanh_packed_forward_step_dot_kernel(
         mask=b_mask[:, None] & h_mask[None, :],
     )
 
-    input_offsets = (row_offset + b_offs[:, None]) * input_stride_row + i_offs[
-        None, :
-    ] * input_stride_i
-    input_mask = b_mask[:, None] & (i_offs[None, :] < input_size)
-    x = tl.load(input_ptr + input_offsets, mask=input_mask, other=0.0)
-    if APPLY_DROPOUT:
-        random_offsets = (
-            dropout_base + (row_offset + b_offs[:, None]) * input_size + i_offs[None, :]
+    if TILE_K:
+        acc = tl.zeros((BLOCK_B, BLOCK_H), tl.float32)
+        for start in range(0, input_size, BLOCK_I):
+            k = start + i_offs
+            x = _load_input(
+                input_ptr,
+                0,
+                row_offset + b_offs,
+                k,
+                row_offset + active_batch,
+                input_size,
+                0,
+                input_stride_row,
+                input_stride_i,
+                dropout_p,
+                dropout_seed,
+                dropout_base,
+                APPLY_DROPOUT,
+            )
+            u = tl.load(
+                weight_ih_ptr
+                + h_offs[:, None] * weight_ih_stride_h
+                + k[None, :] * weight_ih_stride_i,
+                h_mask[:, None] & (k[None, :] < input_size),
+                other=0.0,
+            )
+            acc = tl.dot(x.to(u.dtype), tl.trans(u), acc, input_precision="ieee")
+        acc += _recurrent_tiles(
+            hidden,
+            weight_hh_ptr,
+            h_offs,
+            hidden_size,
+            weight_hh_stride_h0,
+            weight_hh_stride_h1,
+            BLOCK_B,
+            BLOCK_H,
         )
-        keep = tl.rand(dropout_seed, random_offsets) > dropout_p
-        x = tl.where(keep & input_mask, x / (1.0 - dropout_p), 0.0)
+    else:
+        input_offsets = (row_offset + b_offs[:, None]) * input_stride_row + i_offs[
+            None, :
+        ] * input_stride_i
+        input_mask = b_mask[:, None] & (i_offs[None, :] < input_size)
+        x = tl.load(input_ptr + input_offsets, mask=input_mask, other=0.0)
+        if APPLY_DROPOUT:
+            random_offsets = (
+                dropout_base
+                + (row_offset + b_offs[:, None]) * input_size
+                + i_offs[None, :]
+            )
+            keep = tl.rand(dropout_seed, random_offsets) > dropout_p
+            x = tl.where(
+                keep & input_mask,
+                x / (tl.where(dropout_p < 1.0, 1.0 - dropout_p, 1.0)),
+                0.0,
+            )
 
-    w_ih = tl.load(
-        weight_ih_ptr
-        + h_offs[:, None] * weight_ih_stride_h
-        + i_offs[None, :] * weight_ih_stride_i,
-        mask=(h_offs[:, None] < hidden_size) & (i_offs[None, :] < input_size),
-        other=0.0,
-    )
-    w_hh = tl.load(
-        weight_hh_ptr
-        + h_offs[:, None] * weight_hh_stride_h0
-        + h_offs[None, :] * weight_hh_stride_h1,
-        mask=h_mask[:, None] & h_mask[None, :],
-        other=0.0,
-    )
-    acc = tl.dot(x.to(w_ih.dtype), tl.trans(w_ih), input_precision=_DOT_PRECISION).to(
-        tl.float32
-    )
-    acc += tl.dot(
-        hidden.to(w_hh.dtype), tl.trans(w_hh), input_precision=_DOT_PRECISION
-    ).to(tl.float32)
+        w_ih = tl.load(
+            weight_ih_ptr
+            + h_offs[:, None] * weight_ih_stride_h
+            + i_offs[None, :] * weight_ih_stride_i,
+            mask=(h_offs[:, None] < hidden_size) & (i_offs[None, :] < input_size),
+            other=0.0,
+        )
+        w_hh = tl.load(
+            weight_hh_ptr
+            + h_offs[:, None] * weight_hh_stride_h0
+            + h_offs[None, :] * weight_hh_stride_h1,
+            mask=h_mask[:, None] & h_mask[None, :],
+            other=0.0,
+        )
+        acc = tl.dot(
+            x.to(w_ih.dtype), tl.trans(w_ih), input_precision=_DOT_PRECISION
+        ).to(tl.float32)
+        acc += tl.dot(
+            hidden.to(w_hh.dtype), tl.trans(w_hh), input_precision=_DOT_PRECISION
+        ).to(tl.float32)
     if HAS_BIAS:
         bias = tl.load(
             bias_ih_ptr + h_offs * bias_ih_stride, mask=h_mask, other=0.0
@@ -3004,6 +3049,9 @@ def _launch_packed_forward(
                     block_b = 16
                     block_i = max(16, triton.next_power_of_2(current_input_size))
                     block_h = max(16, triton.next_power_of_2(hidden_size))
+                    narrow = runtime.device.vendor_name == "nvidia" and (
+                        block_h > 64 or block_i > 64
+                    )
                     rnn_tanh_packed_forward_step_dot_kernel[
                         (triton.cdiv(active_batch, block_b),)
                     ](
@@ -3034,7 +3082,8 @@ def _launch_packed_forward(
                         HAS_BIAS=has_biases,
                         APPLY_DROPOUT=apply_dropout,
                         BLOCK_B=block_b,
-                        BLOCK_I=block_i,
+                        BLOCK_I=16 if narrow else block_i,
+                        TILE_K=narrow,
                         BLOCK_H=block_h,
                         num_warps=8 if block_h >= 128 else 4,
                         num_stages=2,
@@ -3661,6 +3710,7 @@ def _packed_vjp(ctx, go, gh, data, hx, params, layers, previous):
         apply_dropout = ctx.train and ctx.dropout > 0.0 and layer > 0
         base_rng = ctx.dropout_offset + (layer - 1) * rows * i
         meta = dict(HAS_BIAS=ctx.has_biases, APPLY_DROPOUT=apply_dropout)
+        use_dot = 16 <= i <= 256 and 16 <= h <= 256 and data.dtype != torch.bfloat16
         for direction in range(directions):
             state = layer * directions + direction
             base = state * width
@@ -3714,6 +3764,27 @@ def _packed_vjp(ctx, go, gh, data, hx, params, layers, previous):
                         ("weight_ih_ptr", "weight_hh_ptr", "bias_ih_ptr", "bias_hh_ptr")
                     )
                 seed = vtc.DuplicatedNoNeed.from_seed(g[seg])
+                if use_dot:
+                    block = triton.next_power_of_2(h)
+                    opts = dict(
+                        meta,
+                        BLOCK_H=block,
+                        BLOCK_B=16,
+                        BLOCK_I=16,
+                        TILE_K=True,
+                        num_warps=8 if block >= 128 else 4,
+                        num_stages=1,
+                    )
+                    _dense_launch(
+                        rnn_tanh_packed_forward_step_dot_kernel,
+                        (triton.cdiv(b, 16),),
+                        operands,
+                        (seed, vtc.Const(torch.empty_like(prev))),
+                        sizes,
+                        opts,
+                        accumulated=accumulated,
+                    )
+                    continue
                 tmp = torch.zeros_like(prev)
                 _dense_launch(
                     rnn_tanh_packed_forward_step_vector_kernel,
@@ -3787,13 +3858,7 @@ class RnnTanhDataFunction(torch.autograd.Function):
         params = saved[2:param_end]
         layer_outputs = saved[param_end:layer_end]
         previous_states = saved[layer_end:]
-        widths = (data.shape[-1], *(layer.shape[-1] for layer in layer_outputs[:-1]))
-        use_dot = (
-            any(16 <= i <= 256 for i in widths)
-            and 16 <= hx.shape[-1] <= 256
-            and data.dtype != torch.bfloat16
-        )
-        if not use_dot and runtime.device.vendor_name != "ascend":
+        if runtime.device.vendor_name != "ascend":
             with runtime.torch_device_fn.device(data.device):
                 grad_data, grad_hx, grad_params = _packed_vjp(
                     ctx,
