@@ -104,3 +104,9 @@ def test_vtc_multiply(dtype):
 @pytest.mark.multiply
 def test_vtc_multiply_broadcast():
     _check("multiply", torch.float32, broadcast=True)
+
+
+@pytest.mark.multiply
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_multiply_scalar(dtype):
+    _check("multiply_scalar", dtype)

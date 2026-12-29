@@ -153,3 +153,17 @@ def tensor_vjp(grad, x, y, needs=(True, True)):
     return binary_vjp(
         _multiply_tt_kernel, grad, x, y, needs, dtype=_result_dtype_for(x, y)
     )
+
+
+def scalar_vjp(grad, x, other):
+    """The Python multiplier is a passive scalar."""
+    if not isinstance(other, Number):
+        raise TypeError("Expected a scalar multiplier")
+    return binary_vjp(
+        _multiply_ts_kernel,
+        grad,
+        x,
+        other,
+        (True, False),
+        dtype=_result_dtype_for(x, other),
+    )[0]
