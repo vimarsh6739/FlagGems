@@ -178,3 +178,43 @@ def test_euclidean_dist_backward_batched(dtype):
 
     _assert_close(res_out1, ref_out1, dtype, 10)
     _assert_close(res_out2, ref_out2, dtype, 10)
+
+
+@pytest.mark.euclidean_dist_backward
+@pytest.mark.parametrize("width", [0, 47, 1051])
+def test_vtc_euclidean_dist(width):
+    a = torch.randn(1, 5, width, device=flag_gems.device)
+    b = torch.randn(3, width, 7, device=a.device).transpose(1, 2)
+    b[:, 1] = a[:, 2]
+    b[0, 2, ::7] = a[0, 3, ::7]
+    x, y = [v.cpu().double().requires_grad_() for v in (a, b)]
+    expected = torch.cdist(x, y, compute_mode="donot_use_mm_for_euclid_dist")
+    a.requires_grad_()
+    b.requires_grad_()
+    out = flag_gems._euclidean_dist(a, b)
+    torch.testing.assert_close(out.cpu().double(), expected, rtol=3e-6, atol=1e-6)
+    g = torch.randn_like(out)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        grads = torch.autograd.grad(out, (a, b), seed, retain_graph=True)
+        reference = torch.autograd.grad(
+            expected, (x, y), seed.cpu().double(), retain_graph=True
+        )
+        for r, t in zip(grads, reference):
+            torch.testing.assert_close(r.cpu().double(), t, rtol=5e-6, atol=1e-6)
+        assert torch.equal(seed, old)
+        assert torch.equal(a.cpu().double(), x)
+        assert torch.equal(b.cpu().double(), y)
+
+
+@pytest.mark.euclidean_dist_backward
+def test_vtc_euclidean_dist_large_offset():
+    a = torch.tensor([[10000.0, 10000.0]], device=flag_gems.device, requires_grad=True)
+    b = torch.tensor([[10000.0, 10001.0]], device=a.device, requires_grad=True)
+    x, y = [p.detach().cpu().double().requires_grad_() for p in (a, b)]
+    expected = torch.linalg.vector_norm(x - y)
+    d = flag_gems._euclidean_dist(a, b)
+    assert expected.item() == d.item() == 1.0
+    want = torch.autograd.grad(expected, (x, y))
+    for grad, ref in zip(torch.autograd.grad(d.sum(), (a, b)), want):
+        assert torch.equal(grad.cpu().double(), ref)

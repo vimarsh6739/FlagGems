@@ -19,10 +19,13 @@ from math import prod
 import torch
 import triton
 import triton.language as tl
+import vtc
 
+from flag_gems.ops.sum_to_size import sum_to_size
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.reduction_helpers import accumulation_dtype, contiguous_cast
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +38,7 @@ def _euclidean_dist_kernel(
     output_ptr,
     N,
     M,
-    D,
+    D: tl.constexpr,
     stride_x1,
     stride_x2,
     stride_out,
@@ -82,13 +85,16 @@ def _euclidean_dist_kernel(
     sq_dist = tl.sum(acc, axis=0)
 
     # Compute Euclidean distance (square root)
-    dist = tl.sqrt(sq_dist)
+    # At coincident points PyTorch takes the zero subgradient.
+    # Do not evaluate sqrt at its singularity on masked lanes.
+    zero = sq_dist == 0.0
+    dist = tl.where(zero, 0.0, tl.sqrt(tl.where(zero, 1.0, sq_dist)))
 
     # Store result
     tl.store(output_ptr_out, dist)
 
 
-def _euclidean_dist(x1, x2):
+def _forward(x1, x2):
     """Compute Euclidean distances with broadcastable batch dimensions.
 
     x1: (..., N, D)
@@ -118,6 +124,8 @@ def _euclidean_dist(x1, x2):
         device=x1.device,
     )
 
+    if D == 0:
+        return torch.zeros_like(output)
     if output.numel() == 0:
         return output
 
@@ -139,3 +147,103 @@ def _euclidean_dist(x1, x2):
         )
 
     return output
+
+
+def _direct_vjp(grad, x1, x2):
+    """Gradient of the pairwise Euclidean distance w.r.t. both inputs.
+
+    All three inputs may have broadcastable batch shapes: the forward
+    broadcasts them to the common batch shape, computes one N x M distance
+    matrix per batch item, and the native backward reduces each gradient
+    back to its operand shape (``sum_to_size``).
+
+    Args:
+        grad: Upstream gradient matching the ``torch._euclidean_dist(x1, x2)``
+            output shape (common batch shape + ``(N, M)``).
+        x1: Tensor of shape ``(..., N, D)``.
+        x2: Tensor of shape ``(..., M, D)``.
+
+    Returns:
+        Tuple ``(grad_x1, grad_x2)`` with the shapes of ``x1`` and ``x2``.
+    """
+    logger.debug("GEMS DIRECT EUCLIDEAN VJP")
+    assert x1.ndim >= 2 and x2.ndim >= 2, "euclidean_dist inputs must be at least 2D"
+    D = x1.shape[-1]
+    assert x2.shape[-1] == D, "x1 and x2 must have the same feature dimension"
+    N = x1.shape[-2]
+    M = x2.shape[-2]
+    batch_shape = torch.broadcast_shapes(x1.shape[:-2], x2.shape[:-2])
+    assert grad.shape == batch_shape + (
+        N,
+        M,
+    ), "grad shape must match the euclidean_dist output shape"
+
+    # Empty dimensions reach the kernels before any guard otherwise, so bail
+    # out early with zeros (matching native: empty operands yield zero grads).
+    if x1.numel() == 0 or x2.numel() == 0 or grad.numel() == 0:
+        grad_x1 = torch.zeros_like(x1, dtype=x1.dtype)
+        grad_x2 = torch.zeros_like(x2, dtype=x2.dtype)
+        return grad_x1, grad_x2
+
+    B = 1
+    for s in batch_shape:
+        B *= s
+
+    # Broadcast all three inputs to the common batch shape and fold the
+    # batch axis into one contiguous 3-D view; the per-pair computation is
+    # independent of batch structure.
+    grad2 = grad.expand(*batch_shape, N, M).reshape(B, N, M).contiguous()
+    x1_2 = x1.expand(*batch_shape, N, D).reshape(B, N, D).contiguous()
+    x2_2 = x2.expand(*batch_shape, M, D).reshape(B, M, D).contiguous()
+
+    dtype = accumulation_dtype(x1.dtype)
+    a = contiguous_cast(x1_2.resolve_neg(), dtype)
+    b = contiguous_cast(x2_2.resolve_neg(), dtype)
+    g = contiguous_cast(grad2.resolve_neg(), dtype)
+    if any(
+        t.untyped_storage().data_ptr() == g.untyped_storage().data_ptr() for t in (a, b)
+    ):
+        g = g.clone()
+    u = torch.zeros_like(a)
+    v = torch.zeros_like(b)
+    reverse = vtc.autodiff(
+        _euclidean_dist_kernel.jit_function,
+        fast_math=True,
+        zeroed_grad_args=("x1_ptr", "x2_ptr"),
+    )
+    with torch_device_fn.device(a.device):
+        reverse[(B * N, M)](
+            vtc.Duplicated(a, u),
+            vtc.Duplicated(b, v),
+            vtc.DuplicatedNoNeed.from_seed(g),
+            N,
+            M,
+            D,
+            D,
+            D,
+            M,
+            BLOCK_D=min(triton.next_power_of_2(D), 1024),
+        )
+        ux = sum_to_size(u.view(*batch_shape, N, D), x1.shape)
+        vx = sum_to_size(v.view(*batch_shape, M, D), x2.shape)
+    return contiguous_cast(ux, x1.dtype), contiguous_cast(vx, x2.dtype)
+
+
+class _DirectEuclidean(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a, b):
+        ctx.save_for_backward(a, b)
+        return _forward(a, b)
+
+    @staticmethod
+    def backward(ctx, seed):
+        return _direct_vjp(seed, *ctx.saved_tensors)
+
+
+def _euclidean_dist(x1, x2):
+    # This kernel takes differences before squaring. The separate
+    # euclidean_dist_backward primitive emulates ATen's padded GEMM,
+    # whose cancellation can yield zero even at nonzero distances.
+    if torch.is_grad_enabled() and (x1.requires_grad or x2.requires_grad):
+        return _DirectEuclidean.apply(x1, x2)
+    return _forward(x1, x2)
