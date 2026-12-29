@@ -23,6 +23,7 @@ from flag_gems.ops.adaptive_max_pool3d import (
     _COOP_THREADS,
     IS_METAX,
     _compute_max_win,
+    _d_reduce_kernel,
     _kernel_cooperative,
     _kernel_direct,
 )
@@ -82,6 +83,36 @@ def _spatial(x, indices, seed):
     return dx
 
 
+def _depth(x, indices, seed):
+    n, c, d, h, w = x.shape
+    m, k = n * c, h * w
+    bm, bk = 64, min(64, triton.next_power_of_2(k))
+    grid = (triton.cdiv(m, bm), triton.cdiv(k, bk))
+    middle = vtc.DuplicatedNoNeed.from_seed(seed)
+    saved = indices
+    dx = torch.zeros_like(x)
+    reverse = vtc.autodiff(
+        _d_reduce_kernel.jit_function,
+        fast_math=True,
+        zeroed_grad_args=("in_ptr",),
+        saved_output_args=(),
+    )
+    reverse[grid](
+        vtc.Duplicated(x, dx),
+        middle,
+        vtc.Const(saved),
+        m,
+        d,
+        k,
+        bm,
+        bk,
+        True,
+        True,
+        True,
+    )
+    return dx
+
+
 def adaptive_max_pool3d_backward(
     grad_output: torch.Tensor,
     self: torch.Tensor,
@@ -100,5 +131,13 @@ def adaptive_max_pool3d_backward(
         x = pack_operand(self, dtype)
         seed = pack_operand(grad_output, dtype)
         idx = pack_operand(indices)
-        dx = _spatial(x, idx, seed)
+        if (
+            x.shape[2] > 16
+            and seed.shape[2] == 1
+            and seed.shape[3] * seed.shape[4] > 1
+            and seed.shape[3:] == x.shape[3:]
+        ):
+            dx = _depth(x, idx, seed)
+        else:
+            dx = _spatial(x, idx, seed)
         return pack_operand(dx, grad_output.dtype)

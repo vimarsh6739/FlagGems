@@ -341,6 +341,8 @@ def _d_reduce_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
     RETURN_INDICES: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
+    FLAT_INDEX: tl.constexpr = False,
 ):
     """NaN-aware max-reduce over the N dimension of a (M, N, K) tensor.
 
@@ -359,17 +361,24 @@ def _d_reduce_kernel(
     acc = tl.full((BLOCK_M, BLOCK_K), min_val, dtype=dtype)
     acc_idx = tl.zeros((BLOCK_M, BLOCK_K), dtype=tl.int32)
     base = m[:, None] * (N * K) + k[None, :]
-    for d in range(N):
-        v = tl.load(in_ptr + base + d * K, mask=mask, other=min_val)
-        # NaN-aware max: a NaN in the window must win (matches torch.max).
-        better = (v > acc) | (v != v)
-        acc = tl.where(better, v, acc)
-        if RETURN_INDICES:
-            acc_idx = tl.where(better, d, acc_idx)
+    if not REUSE_INDEX:
+        for d in range(N):
+            v = tl.load(in_ptr + base + d * K, mask=mask, other=min_val)
+            # NaN-aware max: a NaN in the window must win (matches torch.max).
+            better = (v > acc) | (v != v)
+            acc = tl.where(better, v, acc)
+            if RETURN_INDICES:
+                acc_idx = tl.where(better, d, acc_idx)
     out_base = m[:, None] * K + k[None, :]
-    tl.store(out_val_ptr + out_base, acc.to(dtype), mask=mask)
     if RETURN_INDICES:
-        tl.store(out_idx_ptr + out_base, acc_idx.to(tl.int64), mask=mask)
+        if REUSE_INDEX:
+            acc_idx = tl.load(out_idx_ptr + out_base, mask, other=0)
+            if FLAT_INDEX:
+                acc_idx = acc_idx // K
+        else:
+            tl.store(out_idx_ptr + out_base, acc_idx.to(tl.int64), mask=mask)
+        acc = tl.load(in_ptr + base + acc_idx * K, mask, other=min_val)
+    tl.store(out_val_ptr + out_base, acc.to(dtype), mask=mask)
 
 
 # ==============================================================================
