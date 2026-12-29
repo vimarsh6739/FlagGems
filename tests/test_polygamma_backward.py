@@ -483,7 +483,8 @@ def test_higher_order_index_uses_compact_derivative_loop(dtype, order, strided):
 
 @pytest.mark.polygamma_backward
 @pytest.mark.parametrize(
-    "order,layout", [(0, "small"), (0, "tuned"), (0, "pointwise"), (1, "small")]
+    "order,layout",
+    [(0, "small"), (0, "tuned"), (0, "pointwise"), (1, "small"), (1, "tuned")],
 )
 def test_vtc_polygamma(order, layout):
     count = 65611 if layout == "tuned" else 257

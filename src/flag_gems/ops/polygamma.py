@@ -555,6 +555,7 @@ def _reverse_spec(x, order, inplace):
         if inplace or x.numel() <= _SMALL_N_THRESHOLD:
             block = _SMALL_BLOCK if x.numel() <= _SMALL_N_THRESHOLD else 1024
             return trigamma_kernel_small, dict(BLOCK=block, num_warps=8), ()
+        return trigamma_kernel, "auto", ()
     return None
 
 
