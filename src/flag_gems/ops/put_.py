@@ -18,6 +18,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -492,7 +493,7 @@ def _flatten(t):
     return t.contiguous().reshape(-1)
 
 
-def _launch(inp, index_flat, source_flat, accumulate):
+def _launch(inp, index_flat, source_flat, accumulate, *, shadow=None, dsource=None):
     """Launch `put_kernel` over an already-validated, already-flat triple."""
     N = index_flat.numel()
     inp_numel = inp.numel()
@@ -533,11 +534,30 @@ def _launch(inp, index_flat, source_flat, accumulate):
     grid = (triton.cdiv(N, BLOCK_SIZE),)
 
     with torch_device_fn.device(inp.device):
-        put_kernel[grid](
-            inp,
-            index_flat,
-            source_flat,
-            layout_arg,
+        if shadow is None:
+            launch = put_kernel
+            tensors = inp, index_flat, source_flat, layout_arg
+        else:
+            # The destination is already seeded. Only the source
+            # cotangent is fresh, even when the update accumulates.
+            launch = vtc.autodiff(
+                put_kernel.jit_function,
+                fast_math=True,
+                zeroed_grad_args=("source_ptr",) if dsource is not None else (),
+            )
+            src = (
+                vtc.Duplicated(source_flat, dsource)
+                if dsource is not None
+                else vtc.Const(source_flat)
+            )
+            tensors = (
+                vtc.Duplicated(inp, shadow),
+                vtc.Const(index_flat),
+                src,
+                vtc.Const(layout_arg if has_precomputed else index_flat),
+            )
+        launch[grid](
+            *tensors,
             inp_numel,
             N,
             *shape,
@@ -764,3 +784,51 @@ def put_(inp, index, source, accumulate=False):
     source = _check_and_unalias(inp, source)
 
     return _put_impl(inp, index, source, accumulate)
+
+
+def inplace_vjp(grad, x, index, source, accumulate=False, needs=(True, True)):
+    """Pull back valid put_ calls. Replacement indices must be unique."""
+    if grad.shape != x.shape or grad.dtype != x.dtype or grad.device != x.device:
+        raise ValueError("Expected a matching seed")
+    if (
+        index.dtype != torch.long
+        or index.numel() != source.numel()
+        or source.dtype != x.dtype
+        or x.device != index.device
+        or x.device != source.device
+    ):
+        raise ValueError("Mismatched source or index")
+    if not x.is_floating_point() and not x.is_complex():
+        raise TypeError("Expected floating or complex inputs")
+    nx, ns = needs
+    if not nx and not ns:
+        return None, None
+    if _has_internal_overlap(x) == "yes":
+        raise ValueError("Overlapping target view")
+    # Preserve physical indexing on transposed and dense layouts.
+    point = x.resolve_conj().resolve_neg().clone()
+    dx = torch.empty_like(point).copy_(grad)
+    idx = _flatten(index)
+    src = _flatten(source.resolve_conj().resolve_neg())
+    ds = torch.zeros_like(src) if ns else None
+    if idx.numel():
+        if not x.numel():
+            raise IndexError("Cannot put into an empty target")
+        if x.is_complex():
+            values = torch.view_as_real(src)
+            for j in range(2):
+                src_part = values[:, j].contiguous()
+                tmp = torch.zeros_like(src_part) if ns else None
+                _launch(
+                    torch.view_as_real(point)[..., j],
+                    idx,
+                    src_part,
+                    accumulate,
+                    shadow=torch.view_as_real(dx)[..., j],
+                    dsource=tmp,
+                )
+                if ns:
+                    torch.view_as_real(ds)[:, j].copy_(tmp)
+        else:
+            _launch(point, idx, src, accumulate, shadow=dx, dsource=ds)
+    return dx if nx else None, ds.view(source.shape) if ns else None
