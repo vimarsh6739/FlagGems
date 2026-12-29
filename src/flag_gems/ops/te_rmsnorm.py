@@ -128,7 +128,7 @@ def rmsnorm_fwd_loop_kernel(
     rsigma_ptr,  # pointer to rsigma
     in_ptr,  # pointer to the input
     weight_ptr,  # pointer to the weights
-    N,  # number of columns
+    N: tl.constexpr,  # number of columns
     eps,  # epsilon
     zero_centered_gamma: tl.constexpr,
     TILE_N: tl.constexpr,
@@ -660,7 +660,8 @@ def te_rmsnorm_bwd_vtc(
         kernel = rmsnorm_fwd_kernel
         args = (n, 1, n, 1, n, eps, zero_centered_gamma, triton.next_power_of_2(n))
     else:
-        raise NotImplementedError("Generated loop RMSNorm is not supported")
+        kernel = rmsnorm_fwd_loop_kernel
+        args = (n, eps, zero_centered_gamma, 1024)
     # Match the input/weight precision and row layout of the actual
     # primal before providing its write-only result as a saved output.
     reuse = (
