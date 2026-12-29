@@ -363,3 +363,14 @@ def bce_vjp(grad_output, x, target):
     return _probability_vjp(
         _binary_cross_entropy_elementwise_kernel, grad_output, x, target, reduced=False
     )
+
+
+def bce_weight_vjp(grad_output, x, target, weight):
+    return _probability_vjp(
+        _binary_cross_entropy_weighted_elementwise_kernel,
+        grad_output,
+        x,
+        target,
+        weight,
+        reduced=False,
+    )

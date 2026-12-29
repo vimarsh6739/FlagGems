@@ -96,3 +96,29 @@ def test_bce_vjp(dtype):
         )[0]
         dx = bce_vjp(g, x, target)
         torch.testing.assert_close(dx.cpu(), expected.to(dtype))
+
+
+@pytest.mark.binary_cross_entropy_backward
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_bce_weight_vjp(dtype):
+    from flag_gems.ops.binary_cross_entropy import bce_weight_vjp
+
+    x = (torch.rand(37, 43, device=flag_gems.device) * 0.75 + 0.125).to(dtype)
+    target = torch.rand_like(x)
+    weight = torch.rand_like(x)
+    point = x.cpu().double().requires_grad_()
+    gold = torch.nn.functional.binary_cross_entropy(
+        point,
+        target.cpu().double(),
+        weight=None if weight is None else weight.cpu().double(),
+        reduction="none",
+    )
+    y = flag_gems.binary_cross_entropy(x, target, weight, 0)
+    torch.testing.assert_close(y.cpu(), gold.to(dtype))
+    dy = torch.randn_like(y)
+    for g in (dy, torch.zeros_like(y), dy):
+        expected = torch.autograd.grad(
+            gold, point, g.cpu().double(), retain_graph=True
+        )[0]
+        dx = bce_weight_vjp(g, x, target, weight)
+        torch.testing.assert_close(dx.cpu(), expected.to(dtype))
