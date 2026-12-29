@@ -765,7 +765,7 @@ def prod_kernel(
     inp,
     out,
     M,
-    N,
+    N: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -932,5 +932,32 @@ def prod_dim_primal_vjp(grad, x, y, dim):
             vtc.Duplicated(point, dx),
             *sizes,
             **meta,
+        )
+    return dx
+
+
+def prod_rows_vjp(grad, x, y):
+    """Differentiate the standalone row reduction with a bounded tile."""
+    m, n = x.shape
+    if grad.numel() != m or y.numel() != m:
+        raise ValueError("Wrong product or seed size")
+    point = x.contiguous()
+    dx = torch.zeros_like(point)
+    if not point.numel():
+        return dx
+    reverse = vtc.autodiff(
+        prod_kernel.jit_function,
+        fast_math=True,
+        zeroed_grad_args=("inp",),
+        saved_output_args=("out",),
+    )
+    with torch_device_fn.device(x.device):
+        reverse[(m,)](
+            vtc.Duplicated(point, dx),
+            vtc.Duplicated(y.contiguous(), grad.resolve_neg().contiguous()),
+            m,
+            n,
+            1,
+            min(1024, triton.next_power_of_2(n)),
         )
     return dx
