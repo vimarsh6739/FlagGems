@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import overwrite_vjp
+
 
 @triton.jit
 def erf_(x_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
@@ -27,7 +29,8 @@ def erf_(x_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     x = tl.load(x_ptr + offsets, mask=mask)
     x32 = x.to(tl.float32)
 
-    ax = tl.abs(x32)
+    # Match the right branch at zero on both uses of the sign.
+    ax = tl.where(x32 >= 0.0, x32, -x32)
     t = 1.0 / (1.0 + 0.5 * ax)
 
     p = 1.00002368 + t * (
@@ -95,3 +98,8 @@ def erf_(*args, **kwargs):
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     erf__kernel[grid](x, n_elements, BLOCK_SIZE=BLOCK_SIZE)
     return x
+
+
+def inplace_vjp(grad, x):
+    """Differentiate the overwritten vector from its original point."""
+    return overwrite_vjp(erf__kernel, grad, x)
