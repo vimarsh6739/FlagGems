@@ -49,3 +49,47 @@ def overwrite_vjp(kernel, grad, x, *params, **options):
                 **options,
             )
     return shadow
+
+
+def unary_vjp(kernel, grad, x, *params, saved=None, return_value=False, **options):
+    """Reverse a flat (point, result, count, ...) experiment.
+
+    Keep a value only for a joint step, or accept the matching result
+    from the original forward. Otherwise the result is write-only.
+    """
+    if return_value and saved is not None:
+        raise ValueError("Cannot request a new and saved result together")
+    if not x.is_cuda or not x.is_floating_point():
+        raise TypeError("Expected a real CUDA point")
+    for t in (grad,) if saved is None else (grad, saved):
+        if t.shape != x.shape or t.dtype != x.dtype or t.device != x.device:
+            raise ValueError("Expected matching shape, dtype and device")
+    point = x.resolve_neg().contiguous()
+    dx = torch.zeros_like(point)
+    if return_value:
+        result = torch.empty_like(point)
+    if point.numel():
+        seed = grad.resolve_neg().contiguous()
+        if saved is not None:
+            output = vtc.Duplicated(saved.resolve_neg().contiguous(), seed)
+        elif return_value:
+            output = vtc.Duplicated(result, seed.clone())
+        else:
+            output = vtc.DuplicatedNoNeed.from_seed(seed)
+        with torch_device_fn.device(x.device):
+            reverse = vtc.autodiff(
+                kernel,
+                fast_math=True,
+                strong_zero=True,
+                zeroed_grad_args=(kernel.arg_names[0],),
+                saved_output_args=(kernel.arg_names[1],) if saved is not None else (),
+            )
+            reverse[(triton.cdiv(point.numel(), 1024),)](
+                vtc.Duplicated(point, dx),
+                output,
+                point.numel(),
+                *(vtc.Const(p) for p in params),
+                BLOCK_SIZE=1024,
+                **options,
+            )
+    return (result, dx) if return_value else dx

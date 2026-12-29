@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import unary_vjp
+
 
 @triton.jit
 def arctanh_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
@@ -71,3 +73,8 @@ def arctanh(x: torch.Tensor):
 def arctanh_out(x: torch.Tensor, out: torch.Tensor):
     _launch_arctanh(x, out)
     return out
+
+
+def primal_vjp(grad, x):
+    """Differentiate the contiguous CUDA specialization at x."""
+    return unary_vjp(arctanh_kernel, grad, x)
