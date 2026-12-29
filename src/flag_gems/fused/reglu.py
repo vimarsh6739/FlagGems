@@ -18,67 +18,12 @@ from typing import Any, Optional
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)
-
-
-@libentry()
-@libtuner(
-    configs=runtime.get_tuned_config("gated_activation"),
-    key=["M", "N"],
-)
-@triton.jit
-def dreglu_kernel(
-    grad_output_ptr,
-    input_ptr,
-    grad_input_ptr,
-    M,
-    N,
-    stride_grad_out_m,
-    stride_grad_out_n,
-    stride_in_m,
-    stride_in_n,
-    stride_grad_in_m,
-    stride_grad_in_n,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    pid_m = tl.program_id(axis=0)
-    pid_n = tl.program_id(axis=1)
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    grad_output_ptr += (
-        offs_m[:, None] * stride_grad_out_m + offs_n[None, :] * stride_grad_out_n
-    )
-    input_ptr_a = (
-        input_ptr + offs_m[:, None] * stride_in_m + offs_n[None, :] * stride_in_n
-    )
-    input_ptr_b = (
-        input_ptr + offs_m[:, None] * stride_in_m + (offs_n[None, :] + N) * stride_in_n
-    )
-    grad_input_ptr_a = (
-        grad_input_ptr
-        + offs_m[:, None] * stride_grad_in_m
-        + offs_n[None, :] * stride_grad_in_n
-    )
-    grad_input_ptr_b = (
-        grad_input_ptr
-        + offs_m[:, None] * stride_grad_in_m
-        + (offs_n[None, :] + N) * stride_grad_in_n
-    )
-    mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
-    grad_out = tl.load(grad_output_ptr, mask=mask, other=0.0)
-    block_a = tl.load(input_ptr_a, mask=mask, other=0.0)
-    block_b = tl.load(input_ptr_b, mask=mask, other=0.0)
-    relu_a = tl.maximum(block_a, 0.0)
-    d_relu_a = tl.where(block_a > 0, 1.0, 0.0)
-    grad_a = grad_out * d_relu_a * block_b
-    grad_b = grad_out * relu_a
-    tl.store(grad_input_ptr_a, grad_a, mask=mask)
-    tl.store(grad_input_ptr_b, grad_b, mask=mask)
 
 
 @libentry()
@@ -114,6 +59,33 @@ def reglu_kernel(
     gate = tl.where(block_a > 0, block_a, 0.0)
     output = gate * block_b
     tl.store(y_ptr, output, mask=mask)
+
+
+class _ReGLUBackward:
+    # Expose raw buffers to LibTuner so every trial starts with a clean dx.
+    fn = reglu_kernel.jit_function
+    arg_names = ["dy", "x", "dx", "M", "N", "BLOCK_M", "BLOCK_N"]
+    reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("x_ptr",))
+
+    def run(self, dy, x, dx, M, N, *, grid, warmup, **meta):
+        return self.reverse.run(
+            vtc.Duplicated(x, dx),
+            vtc.DuplicatedNoNeed.from_seed(dy),
+            M,
+            N,
+            *x.stride(),
+            *dy.stride(),
+            grid=grid,
+            warmup=warmup,
+            **meta,
+        )
+
+
+dreglu_kernel = libtuner(
+    configs=runtime.get_tuned_config("gated_activation"),
+    key=["M", "N"],
+    reset_to_zero=["dx"],
+)(_ReGLUBackward())
 
 
 def reglu(input_tensor: torch.Tensor, quantizer: Optional[Any] = None) -> torch.Tensor:
@@ -170,22 +142,10 @@ def dreglu(
     N = grad_output.shape[-1]
     grad_output_2d = grad_output.contiguous().view(M, N)
     input_2d = input_tensor.contiguous().view(M, 2 * N)
-    grad_input = torch.empty_like(input_2d)
+    grad_input = torch.zeros_like(input_2d)
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_M"]),
         triton.cdiv(N, META["BLOCK_N"]),
     )
-    dreglu_kernel[grid](
-        grad_output_2d,
-        input_2d,
-        grad_input,
-        M,
-        N,
-        grad_output_2d.stride(0),
-        grad_output_2d.stride(1),
-        input_2d.stride(0),
-        input_2d.stride(1),
-        grad_input.stride(0),
-        grad_input.stride(1),
-    )
+    dreglu_kernel[grid](grad_output_2d, input_2d, grad_input, M, N)
     return grad_input.view(shape)
