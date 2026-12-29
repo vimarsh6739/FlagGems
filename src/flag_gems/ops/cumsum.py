@@ -1270,3 +1270,12 @@ def cumsum_column_vjp(grad, x):
         tile,
         num_warps=8 if tile > 2048 else 4,
     ).t()
+
+
+def block_totals_vjp(grad, x, tile, tiles_per_cta=1):
+    """Reverse an isolated row reduction into contiguous block totals."""
+    from flag_gems.utils.vtc_partitions import block_vjp
+
+    return block_vjp(
+        reduce_then_scan_block_sum_kernel_row, grad, x, tile, tiles_per_cta
+    )

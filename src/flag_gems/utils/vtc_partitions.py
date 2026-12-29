@@ -1,0 +1,56 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+"""Compose generated scan kernels in reverse order without retaining partials."""
+
+import torch
+import triton
+import vtc
+
+from flag_gems.runtime import torch_device_fn
+
+
+def block_vjp(
+    kernel, grad, x, tile, tiles_per_cta=1, *, accumulate=None, programs=None
+):
+    rows, n = x.shape
+    if tile < 1 or tile & (tile - 1) or tiles_per_cta < 1:
+        raise ValueError("Expected a power-of-two tile and positive number of steps")
+    if grad.dtype != x.dtype or x.dtype != torch.float32:
+        raise TypeError("Expected FP32 blocks and seeds")
+    if programs is None:
+        programs = triton.cdiv(n, tile * tiles_per_cta)
+    if grad.shape != (rows, programs) or grad.device != x.device:
+        raise ValueError("Expected one block cotangent per program")
+    point = x.contiguous()
+    dx = torch.zeros_like(point) if accumulate is None else accumulate
+    if x.numel():
+        # The three-stage scan reaches x along two paths. Only an
+        # isolated reduction starts this particular VJP at zero.
+        reverse = vtc.autodiff(
+            kernel,
+            fast_math=True,
+            zeroed_grad_args=("in_ptr",) if accumulate is None else (),
+        )
+        with torch_device_fn.device(x.device):
+            reverse[(rows, programs, 1)](
+                vtc.Duplicated(point, dx),
+                vtc.DuplicatedNoNeed.from_seed(grad.resolve_neg().contiguous()),
+                n,
+                tiles_per_cta,
+                tile,
+                num_warps=8 if tile > 2048 else 4,
+            )
+    return dx
