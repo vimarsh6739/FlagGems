@@ -21,81 +21,12 @@ from typing import Tuple
 
 import torch
 import triton
-import triton.language as tl
 import vtc
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
-
-_BLOCK = 1024
-_NUM_WARPS = 4
-
-
-@libentry()
-@triton.jit
-def _vdot_bwd_complex_kernel(
-    g_ptr,
-    a_ptr,
-    b_ptr,
-    ga_ptr,
-    gb_ptr,
-    n_elements,
-    S_STRIDE: tl.constexpr,
-    O_STRIDE: tl.constexpr,
-    BLOCK: tl.constexpr,
-    EVEN_N: tl.constexpr,
-):
-    """Complex case, addressed through the real storage.
-
-    Triton has no complex dtype, so ``a``/``b``/the outputs are read as
-    interleaved ``(real, imag)`` pairs: a complex stride ``s`` is a real stride
-    ``2 * s`` and the imaginary lane sits one float further along. The upstream
-    gradient is a *scalar*, so its real and imaginary parts are loaded once and
-    the four partial-lane formulas are expanded by hand:
-
-        grad_a = conj(g) * b        grad_b = g * a
-
-    Neither formula is expressible as a plain fp32 multiply of the storage, which
-    is exactly the mistake this kernel avoids.
-    """
-    pid = tl.program_id(0)
-    idx = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = idx < n_elements
-    g_re = tl.load(g_ptr)
-    g_im = tl.load(g_ptr + 1)
-
-    a_re = tl.load(a_ptr + idx * (2 * S_STRIDE), mask=mask, other=0.0)
-    a_im = tl.load(a_ptr + idx * (2 * S_STRIDE) + 1, mask=mask, other=0.0)
-    b_re = tl.load(b_ptr + idx * (2 * O_STRIDE), mask=mask, other=0.0)
-    b_im = tl.load(b_ptr + idx * (2 * O_STRIDE) + 1, mask=mask, other=0.0)
-
-    # conj(g) * b = (g_re - i*g_im) * (b_re + i*b_im)
-    ga_re = g_re * b_re + g_im * b_im
-    ga_im = g_re * b_im - g_im * b_re
-    # g * a = (g_re + i*g_im) * (a_re + i*a_im)
-    gb_re = g_re * a_re - g_im * a_im
-    gb_im = g_re * a_im + g_im * a_re
-
-    out_re = ga_ptr + idx * 2
-    out_im = out_re + 1
-    tl.store(out_re, ga_re.to(ga_ptr.dtype.element_ty), mask=mask)
-    tl.store(out_im, ga_im.to(ga_ptr.dtype.element_ty), mask=mask)
-    out_re = gb_ptr + idx * 2
-    out_im = out_re + 1
-    tl.store(out_re, gb_re.to(gb_ptr.dtype.element_ty), mask=mask)
-    tl.store(out_im, gb_im.to(gb_ptr.dtype.element_ty), mask=mask)
-
-
-def _flat_stride(t):
-    """Element stride used when addressing a tensor by a flat linear index."""
-    if t.dim() == 1:
-        return t.stride(0)
-    if t.is_contiguous():
-        return 1
-    raise ValueError("vdot_backward expects 1-D or contiguous operands")
 
 
 def vdot_backward(
@@ -142,32 +73,8 @@ def vdot_backward(
     if grad_output.is_neg():
         grad_output = grad_output.resolve_neg()
 
-    if not a.is_complex():
-        with torch_device_fn.device(a.device):
-            return _pullback(grad_output, a, b, _needs)
-    n = a.numel()
-    grad_a = torch.empty(a.size(), dtype=a.dtype, device=a.device)
-    grad_b = torch.empty(b.size(), dtype=b.dtype, device=b.device)
-    if n == 0:
-        return grad_a, grad_b
-
-    grid = (triton.cdiv(n, _BLOCK),)
     with torch_device_fn.device(a.device):
-        if a.is_complex():
-            _vdot_bwd_complex_kernel[grid](
-                torch.view_as_real(grad_output),
-                torch.view_as_real(a),
-                torch.view_as_real(b),
-                torch.view_as_real(grad_a),
-                torch.view_as_real(grad_b),
-                n,
-                S_STRIDE=_flat_stride(a),
-                O_STRIDE=_flat_stride(b),
-                BLOCK=_BLOCK,
-                EVEN_N=(n % _BLOCK == 0),
-                num_warps=_NUM_WARPS,
-            )
-    return grad_a, grad_b
+        return _pullback(grad_output, a, b, _needs)
 
 
 def _pullback(grad, a, b, needs):
@@ -194,7 +101,13 @@ def _pullback(grad, a, b, needs):
     active = tuple(k for k, need in zip(("inp_ptr", "other_ptr"), needs) if need)
     strides = [v.stride(0) for v in points]
     size = n
-    buffers = shadows
+    if a.is_complex():
+        size *= 2
+        points = [torch.view_as_real(v) for v in points]
+        grad = torch.view_as_real(grad)
+        buffers = [torch.view_as_real(v) if v is not None else None for v in shadows]
+    else:
+        buffers = shadows
     args = [
         vtc.Duplicated(v, dv) if dv is not None else vtc.Const(v)
         for v, dv in zip(points, buffers)
@@ -214,6 +127,13 @@ def _pullback(grad, a, b, needs):
         blocks = min(1024, blocks)
         dtype = torch.float64 if a.dtype == torch.float64 else torch.float32
         partial = torch.zeros(blocks, device=a.device, dtype=dtype)
+        if a.is_complex():
+            from flag_gems.ops.vdot import reduce_kernel_complex, vdot_kernel_complex
+
+            kernel = vdot_kernel_complex
+            final = reduce_kernel_complex
+            flags = (False, False)
+            partial = grad.new_zeros(2 * blocks)
         # The final reduction is linear and needs no saved partials.
         dp = torch.zeros_like(partial)
         jit = final.jit_function

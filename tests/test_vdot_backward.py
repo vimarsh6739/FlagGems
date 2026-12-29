@@ -316,7 +316,10 @@ def test_vdot_backward_keeps_cpu_autograd():
         flag_gems.current_work_registrar = previous_registrar
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.float64])
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.float32, torch.float16, torch.float64, torch.complex64, torch.complex128],
+)
 @pytest.mark.parametrize("needs", [(True, True), (True, False), (False, True)])
 def test_vtc_vdot(dtype, needs):
     torch.manual_seed(274)
@@ -354,7 +357,7 @@ def test_vtc_vdot(dtype, needs):
         assert torch.equal(v, u)
 
 
-@pytest.mark.parametrize("dtype", [torch.float64])
+@pytest.mark.parametrize("dtype", [torch.float64, torch.complex64])
 def test_vtc_vdot_partial_limit(dtype):
     # One element beyond 1024 full tiles must use a second grid pass.
     n = 1024 * 1024 + 1

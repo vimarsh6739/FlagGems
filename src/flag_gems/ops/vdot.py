@@ -69,22 +69,27 @@ def vdot_kernel_complex(
     inp_ptr,
     other_ptr,
     out_ptr,
-    n_elements,
+    n_elements: tl.constexpr,
     inp_is_conj: tl.constexpr,
     other_is_conj: tl.constexpr,
     inp_stride: tl.constexpr,
     other_stride: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
+    precision: tl.constexpr = (
+        tl.float64 if inp_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
     pid = tl.program_id(0)
     num_progs = tl.num_programs(0)
 
     grid_stride = num_progs * BLOCK_SIZE
 
-    acc_real = tl.zeros([], dtype=tl.float32)
-    acc_imag = tl.zeros([], dtype=tl.float32)
+    acc_real = tl.zeros([], dtype=precision)
+    acc_imag = tl.zeros([], dtype=precision)
 
-    for current_start in range(0, n_elements // 2, grid_stride):
+    # The launch caps the number of partial sums at 1024.
+    for turn in range(tl.cdiv(n_elements // 2, 1024 * BLOCK_SIZE)):
+        current_start = turn * grid_stride
         complex_idx = current_start + pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = complex_idx < n_elements // 2
 
