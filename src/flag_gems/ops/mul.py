@@ -1339,7 +1339,26 @@ def _launch_mul_vjp(grid, x, y, grad, seed, shape, runtime_meta, dense):
     params = dict(dtype=_dtype_name(seed.dtype), BLOCK_SIZE=256)
     sizes = (n,)
     if seed.is_complex():
-        raise NotImplementedError("This complex layout has no mul_primal_vjp yet")
+
+        def components(z):
+            return (None, None) if z is None else torch.view_as_real(z).unbind(-1)
+
+        points = (*components(x), *components(y))
+        shadows = (*components(grad[0]), *components(grad[1]))
+        seeds = components(seed)
+        strides, r, i = _complex_layout(shape, points, *seeds)
+        params["NDIM"] = len(shape)
+        fn = mul_complex_generic_nd_kernel
+        params.update(
+            SHAPE=shape,
+            AR_STRIDE=strides[0],
+            AI_STRIDE=strides[1],
+            BR_STRIDE=strides[2],
+            BI_STRIDE=strides[3],
+            OUT_R_STRIDE=r,
+            OUT_I_STRIDE=i,
+        )
+
     else:
         points = (x, y)
         shadows = grad
@@ -1374,7 +1393,14 @@ def _launch_mul_vjp(grid, x, y, grad, seed, shape, runtime_meta, dense):
         vtc.Duplicated(t, g) if g is not None else vtc.Const(t)
         for t, g in zip(points, shadows)
     ]
-    args.append(vtc.DuplicatedNoNeed.from_seed(seeds[0]))
+    if seed.is_complex():
+        # from_seed materializes a contiguous view. Both component
+        # stores here have stride two, so clone the pair as one tensor.
+        outputs = torch.view_as_real(torch.empty_like(seed)).unbind(-1)
+        private = torch.view_as_real(seed.clone()).unbind(-1)
+        args.extend(vtc.Duplicated(out, dy) for out, dy in zip(outputs, private))
+    else:
+        args.append(vtc.DuplicatedNoNeed.from_seed(seeds[0]))
     reverse = vtc.autodiff(kernel, fast_math=True, zeroed_grad_args=names)
     reverse[grid](*args, *sizes, **params)
 
