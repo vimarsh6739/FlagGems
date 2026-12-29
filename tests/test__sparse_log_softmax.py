@@ -833,3 +833,10 @@ def test_vtc_sparse_log_softmax_wide(dense, dtype):
 @pytest.mark.parametrize("size", [1, 31, 65, 128, 139])
 def test_vtc_sparse_log_softmax_dense(size, dtype):
     _vtc_log_compare((2, size, 5), 3, dtype)
+
+
+@pytest.mark.sparse_log_softmax
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("dense", [(), (3, 23)])
+def test_vtc_sparse_log_softmax_group(dense, dtype):
+    _vtc_log_compare(dense, 0, dtype)

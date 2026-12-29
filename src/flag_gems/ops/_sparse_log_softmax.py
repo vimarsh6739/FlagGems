@@ -328,20 +328,28 @@ def _group_lse(
     F64: tl.constexpr,
     VIA32: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    BOUND: tl.constexpr = 0,
+    STABILIZER=None,
 ):
     """Case B: max, sum of exp in member order, then write, per group."""
     g = tl.program_id(0)
     lo = tl.load(START + g)
     hi = tl.load(START + g + 1)
+    length = hi - lo
+    if BOUND:
+        # Coalesced coordinates along the sparse reduction axis are unique.
+        length = tl.minimum(length, BOUND)
     off = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
     md = off < Dn
     if F64:
         mx = tl.full([BLOCK_D], float("-inf"), dtype=tl.float64)
     else:
         mx = tl.full([BLOCK_D], float("-inf"), dtype=tl.float32)
-    for j in range(lo, hi):
+    for offset in range(0, length):
+        j = lo + offset
         p = tl.load(ORDER + j)
-        raw = tl.load(V + p * Dn + off, mask=md, other=float("-inf"))
+        source = STABILIZER if BOUND else V
+        raw = tl.load(source + p * Dn + off, mask=md, other=float("-inf"))
         if F64:
             x = raw.to(tl.float32).to(tl.float64) if VIA32 else raw.to(tl.float64)
         else:
@@ -351,16 +359,18 @@ def _group_lse(
         s = tl.zeros([BLOCK_D], dtype=tl.float64)
     else:
         s = tl.zeros([BLOCK_D], dtype=tl.float32)
-    for j in range(lo, hi):
+    for offset in range(0, length):
+        j = lo + offset
         p = tl.load(ORDER + j)
         raw = tl.load(V + p * Dn + off, mask=md, other=0.0)
         if F64:
             x = raw.to(tl.float32).to(tl.float64) if VIA32 else raw.to(tl.float64)
         else:
             x = raw.to(tl.float32)
-        s += _ld.exp(x - mx)
+        s += _lse_exp(x - mx, BOUND)
     ls = tl.log(s)
-    for j in range(lo, hi):
+    for offset in range(0, length):
+        j = lo + offset
         p = tl.load(ORDER + j)
         raw = tl.load(V + p * Dn + off, mask=md, other=0.0)
         if F64:
@@ -368,81 +378,6 @@ def _group_lse(
         else:
             x = raw.to(tl.float32)
         tl.store(OUT + p * Dn + off, (x - mx) - ls, mask=md)
-
-
-# --------------------------------------------------------------------------
-# backward
-# --------------------------------------------------------------------------
-
-
-@triton.jit
-def _bwd_dense(DY, OUT, DO, R, INNER, OI, F64: tl.constexpr, BLOCK_CI: tl.constexpr):
-    """dO = dY - exp(OUT) * sum_dense(dY) in the input's own precision."""
-    row = tl.program_id(0)
-    oi = tl.program_id(1) * BLOCK_CI + tl.arange(0, BLOCK_CI)
-    m = oi < OI
-    o = oi // INNER
-    c = oi - o * INNER
-    base = row * (OI * R) + o * (R * INNER) + c
-    if F64:
-        acc = tl.zeros([BLOCK_CI], dtype=tl.float64)
-        for r in range(0, R):
-            acc += tl.load(DY + base + r * INNER, mask=m, other=0.0).to(tl.float64)
-        for r in range(0, R):
-            dy = tl.load(DY + base + r * INNER, mask=m, other=0.0).to(tl.float64)
-            ov = tl.load(OUT + base + r * INNER, mask=m, other=0.0).to(tl.float64)
-            tl.store(DO + base + r * INNER, dy - _ld.exp(ov) * acc, mask=m)
-    else:
-        acc = tl.zeros([BLOCK_CI], dtype=tl.float32)
-        for r in range(0, R):
-            acc += tl.load(DY + base + r * INNER, mask=m, other=0.0).to(tl.float32)
-        for r in range(0, R):
-            dy = tl.load(DY + base + r * INNER, mask=m, other=0.0).to(tl.float32)
-            ov = tl.load(OUT + base + r * INNER, mask=m, other=0.0).to(tl.float32)
-            tl.store(DO + base + r * INNER, dy - _ld.exp(ov) * acc, mask=m)
-
-
-@triton.jit
-def _bwd_gseq(DY, START, ORDER, ACC, Dn, F64: tl.constexpr, BLOCK_D: tl.constexpr):
-    """Deterministic per-group sum of grad_output in member order."""
-    g = tl.program_id(0)
-    lo = tl.load(START + g)
-    hi = tl.load(START + g + 1)
-    off = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
-    md = off < Dn
-    if F64:
-        acc = tl.zeros([BLOCK_D], dtype=tl.float64)
-        for j in range(lo, hi):
-            p = tl.load(ORDER + j)
-            acc += tl.load(DY + p * Dn + off, mask=md, other=0.0).to(tl.float64)
-    else:
-        acc = tl.zeros([BLOCK_D], dtype=tl.float32)
-        for j in range(lo, hi):
-            p = tl.load(ORDER + j)
-            acc += tl.load(DY + p * Dn + off, mask=md, other=0.0).to(tl.float32)
-    tl.store(ACC + g * Dn + off, acc, mask=md)
-
-
-@triton.jit
-def _bwd_gwrite(
-    DY, OUT, START, ORDER, ACC, DO, Dn, F64: tl.constexpr, BLOCK_D: tl.constexpr
-):
-    g = tl.program_id(0)
-    lo = tl.load(START + g)
-    hi = tl.load(START + g + 1)
-    off = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
-    md = off < Dn
-    for j in range(lo, hi):
-        p = tl.load(ORDER + j)
-        if F64:
-            dy = tl.load(DY + p * Dn + off, mask=md, other=0.0).to(tl.float64)
-            ov = tl.load(OUT + p * Dn + off, mask=md, other=0.0).to(tl.float64)
-            a = tl.load(ACC + g * Dn + off, mask=md, other=0.0).to(tl.float64)
-        else:
-            dy = tl.load(DY + p * Dn + off, mask=md, other=0.0).to(tl.float32)
-            ov = tl.load(OUT + p * Dn + off, mask=md, other=0.0).to(tl.float32)
-            a = tl.load(ACC + g * Dn + off, mask=md, other=0.0).to(tl.float32)
-        tl.store(DO + p * Dn + off, dy - _ld.exp(ov) * a, mask=md)
 
 
 # --------------------------------------------------------------------------
@@ -914,22 +849,29 @@ def _value_vjp(oval, dy, dim, sparse_dim, size, dense_shape, ginfo):
         return dx
     nnz, cn = oval.shape
     f64 = oval.dtype == torch.float64
-    a = dim - sparse_dim
-    red = dense_shape[a]
-    outer = math.prod(dense_shape[:a])
-    inner = math.prod(dense_shape[a + 1 :])
-    bound = red
-    n2 = triton.next_power_of_2(red)
-    if inner == 1:
-        kernel = _lse_wide
-        grid = (nnz, outer)
-        args = (red, n2, outer, f64, False)
+    if dim < sparse_dim:
+        start, order = ginfo
+        kernel = _group_lse
+        grid = (start.numel() - 1, triton.cdiv(cn, _BLOCK_D))
+        bound = min(size[dim], nnz)
+        args = (vtc.Const(start), vtc.Const(order), cn, f64, False, _BLOCK_D)
     else:
-        oi = inner * outer
-        bci = 32 if red > 64 else 64 if red > 32 else _BLOCK_CI
-        kernel = _lse_dense
-        grid = (nnz, triton.cdiv(oi, bci))
-        args = (red, inner, oi, f64, False, n2, red <= 128, bci)
+        a = dim - sparse_dim
+        red = dense_shape[a]
+        outer = math.prod(dense_shape[:a])
+        inner = math.prod(dense_shape[a + 1 :])
+        bound = red
+        n2 = triton.next_power_of_2(red)
+        if inner == 1:
+            kernel = _lse_wide
+            grid = (nnz, outer)
+            args = (red, n2, outer, f64, False)
+        else:
+            oi = inner * outer
+            bci = 32 if red > 64 else 64 if red > 32 else _BLOCK_CI
+            kernel = _lse_dense
+            grid = (nnz, triton.cdiv(oi, bci))
+            args = (red, inner, oi, f64, False, n2, red <= 128, bci)
     reverse = vtc.autodiff(kernel, fast_math=True, zeroed_grad_args=("V",))
     # A finite maximum only shifts the logits. Keep this stabilizer
     # passive to avoid accumulating cancellation error in its lane.
@@ -998,87 +940,7 @@ class _SparseLogSoftmax(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
-        if ctx.dim >= ctx.sparse_dim:
-            return _log_softmax_vjp(ctx, grad_out)
-        oval = ctx.saved_tensors[0]
-        nnz = oval.shape[0]
-        # Rank <= 8 takes the fast path; beyond that the general kernels below
-        # stay authoritative.  The fast path joins grad_output to the output by
-        # coordinate, so it needs the two support matrices rather than a reshape.
-        if ctx.sparse_dim <= 8 and ctx.in_dtype in (torch.float32, torch.float64):
-            if grad_out.is_coalesced():
-                # An already-coalesced support needs no sort: its indices are
-                # ordered and duplicate-free, so only the payload is reshaped.
-                f_idx = grad_out._indices().contiguous()
-                f_vals = grad_out._values()
-                f_total = grad_out._nnz()
-            else:
-                f_idx, f_vals, f_total = triton_coalesce(grad_out)
-            fast = _bwd_fast_backward(
-                ctx.dim,
-                ctx.sparse_dim,
-                ctx.size,
-                ctx.dense_shape,
-                oval,
-                ctx.indices,
-                f_idx,
-                f_vals.reshape(f_total, ctx.dnumel),
-                ctx.ginfo,
-            )
-            return (
-                torch.sparse_coo_tensor(  # allow-torch-compute: package gradient values
-                    ctx.indices,
-                    fast.reshape((nnz,) + tuple(ctx.dense_shape)),
-                    ctx.size,
-                    dtype=ctx.in_dtype,
-                    device=ctx.indices.device,
-                    is_coalesced=True,
-                ),
-                None,
-                None,
-            )
-        if grad_out.is_coalesced():
-            dy = grad_out._values().reshape(nnz, ctx.dnumel)
-        else:
-            _, g_vals, total = triton_coalesce(grad_out)
-            dy = g_vals.reshape(total, ctx.dnumel)
-        do = torch.empty_like(dy)
-        dnumel = ctx.dnumel
-        f64 = ctx.in_dtype == torch.float64
-        if nnz > 0:
-            if ctx.dim >= ctx.sparse_dim:
-                a = ctx.dim - ctx.sparse_dim
-                outer = 1
-                for s in ctx.dense_shape[:a]:
-                    outer *= s
-                red = ctx.dense_shape[a]
-                inner = 1
-                for s in ctx.dense_shape[a + 1 :]:
-                    inner *= s
-                oi = outer * inner
-                _bwd_dense[(nnz, triton.cdiv(oi, _BLOCK_CI))](
-                    dy, oval, do, red, inner, oi, f64, BLOCK_CI=_BLOCK_CI
-                )
-            else:
-                gstart, order = ctx.ginfo
-                ng = gstart.numel() - 1
-                adt = torch.float64 if f64 else do.dtype
-                acc = torch.empty(ng * dnumel, dtype=adt, device=oval.device)
-                _bwd_gseq[(ng, triton.cdiv(dnumel, _BLOCK_D))](
-                    dy, gstart, order, acc, dnumel, f64, BLOCK_D=_BLOCK_D
-                )
-                _bwd_gwrite[(ng, triton.cdiv(dnumel, _BLOCK_D))](
-                    dy, oval, gstart, order, acc, do, dnumel, f64, BLOCK_D=_BLOCK_D
-                )
-        grads = torch.sparse_coo_tensor(
-            ctx.indices,
-            do.reshape((nnz,) + ctx.dense_shape),
-            ctx.size,
-            dtype=ctx.in_dtype,
-            device=ctx.indices.device,
-            is_coalesced=True,
-        )
-        return grads, None, None
+        return _log_softmax_vjp(ctx, grad_out)
 
 
 def _resolve_dtype(self, dtype):
@@ -1486,6 +1348,9 @@ def _aligned_grad(shape, sparse_dim, y_vals, y_indices, grad_indices, grad_value
     return dy
 
 
+# The standalone backward-data API still accepts caller-provided
+# output values, which need not be normalized logits. The autograd
+# node above always differentiates its original forward kernel.
 def _bwd_fast_backward(
     dim,
     sparse_dim,
