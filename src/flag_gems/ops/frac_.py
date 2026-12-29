@@ -18,9 +18,10 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.utils import pointwise_dynamic
-from flag_gems.utils.triton_lang_extension import trunc
+from flag_gems.utils.vtc import _BoundEntry, _reverse, pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +32,43 @@ def frac_func(x):
     # frac(x) = x - trunc(x), where trunc(x) is truncation toward zero
     # Convert to float32 for computation to avoid precision issues with bfloat16
     x_fp32 = x.to(tl.float32)
-    return (x_fp32 - trunc(x_fp32)).to(x.dtype)
+    # Express truncation in TTIR. libdevice.trunc lacks a reverse rule.
+    integer = tl.where(x_fp32 >= 0.0, tl.floor(x_fp32), tl.ceil(x_fp32))
+    return (x_fp32 - integer).to(x.dtype)
+
+
+def frac_value_and_vjp(x, seed):
+    """Joint value and pullback for a callback that used no GPU launch."""
+    if (
+        x.shape != seed.shape
+        or x.dtype != seed.dtype
+        or x.device != seed.device
+        or not x.is_floating_point()
+    ):
+        raise ValueError("Expected a matching real input and cotangent")
+    point = x.resolve_neg().contiguous().view(-1)
+    y = torch.empty_like(point)
+    dx = torch.zeros_like(point)
+    if point.numel():
+        g = seed.resolve_neg().clone(memory_format=torch.contiguous_format).view(-1)
+        primal = frac_func.materialize(1)
+        reverse = _reverse(primal.jit_function, (0,), False)
+        entry = _BoundEntry(reverse, (vtc.Duplicated(point, dx), vtc.Duplicated(y, g)))
+        primal.wrapper(point, out0=y, _entry=entry)
+    return y.view_as(x), dx.view_as(x)
+
+
+class _FracPullback(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, g):
+        # No saved input in the original ABI. The pullback is independent
+        # of the point, including at integers under ATen's convention.
+        return pointwise_vjp(frac_func, g.resolve_neg(), torch.zeros_like(g))[0]
+
+    @staticmethod
+    def backward(ctx, g):
+        # The transpose of this constant diagonal map is the same map.
+        return _FracPullback.apply(g)
 
 
 class FracFunction(torch.autograd.Function):
@@ -41,8 +78,7 @@ class FracFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        # ATen's frac autograd formula is the identity, including at integers.
-        return grad_output
+        return _FracPullback.apply(grad_output)
 
 
 def frac(A):

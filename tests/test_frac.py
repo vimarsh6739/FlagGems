@@ -74,3 +74,31 @@ def test_frac_backward_dispatch_registration():
         flag_gems.AUTOGRAD_DISPATCH_KEY,
         torch.library.fallthrough_kernel,
     ) in entries[0][3]
+
+
+@pytest.mark.frac
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_vtc_frac_joint(dtype):
+    from flag_gems.ops.frac_ import frac, frac_value_and_vjp
+
+    x = torch.randn(67, 71, device=flag_gems.device, dtype=dtype).T
+    x[0, :4] = x.new_tensor([-1.0, -0.0, 0.0, 1.0])
+    g = torch.randn_like(x)
+    before = x.clone(), g.clone()
+    a = x.cpu().double().requires_grad_()
+    expected = torch.frac(a)
+    for seed in (g, torch.zeros_like(g), g):
+        y, dx = frac_value_and_vjp(x, seed)
+        (ref,) = torch.autograd.grad(
+            expected, a, seed.cpu().double(), retain_graph=True
+        )
+        assert torch.equal(y.cpu().double(), expected) and torch.equal(
+            dx.cpu().double(), ref
+        )
+    assert torch.equal(x, before[0]) and torch.equal(g, before[1])
+    x.requires_grad_()
+    g.requires_grad_()
+    (grad,) = torch.autograd.grad(frac(x), x, g, create_graph=True)
+    h = torch.randn_like(g)
+    (second,) = torch.autograd.grad(grad, g, h)
+    assert torch.equal(second, h)
