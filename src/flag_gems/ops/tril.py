@@ -526,6 +526,8 @@ def _launch_flat(
     block_size: int = 1024,
     num_warps: int = 4,
     num_stages: int = 2,
+    *,
+    ctx=None,
 ):
     M, N = input.shape[-2:]
     total = input.numel()
@@ -534,7 +536,10 @@ def _launch_flat(
 
     grid = (triton.cdiv(total, block_size),)
     with torch_device_fn.device(input.device):
-        _tril_flat_kernel[grid](
+        _apply_tril(
+            ctx,
+            _tril_flat_kernel,
+            grid,
             input,
             out,
             total,
@@ -885,6 +890,7 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int, *, ctx=N
             diagonal,
             block_size=4096,
             num_warps=4,
+            ctx=ctx,
         )
     if batch > 1:
         if M >= 256 and N >= 256:
