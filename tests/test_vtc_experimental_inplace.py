@@ -89,3 +89,9 @@ def test_vtc_sin_inplace(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_cosh_inplace(dtype):
     _check("cosh", dtype)
+
+
+@pytest.mark.neg
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_neg_inplace(dtype):
+    _check("neg", dtype)
