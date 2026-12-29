@@ -352,4 +352,7 @@ def test_addcmul_backward_fused_kernel_count():
     ]
     backward = [(name, count) for name, count in launches if "addcmul" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
-    assert sum(count for _, count in launches) == 1, launches
+    # One primal evaluation point and three fresh input shadows.
+    fills = [n for key, n in launches if "FillFunctor" in key or "Memset" in key]
+    assert sum(fills) == 4, launches
+    assert sum(count for _, count in launches) == 5, launches

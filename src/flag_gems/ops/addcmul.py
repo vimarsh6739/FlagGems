@@ -24,6 +24,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -36,44 +37,19 @@ def _addcmul_kernel(x, t1, t2, value):
     return x + value * t1 * t2
 
 
-@pointwise_dynamic(
-    is_tensor=[True, True, True, False],
-    promotion_methods=[
-        (0, 1, 2, "DEFAULT"),
-        (0, 1, 2, "DEFAULT"),
-        (0, 1, 2, "DEFAULT"),
-    ],
-    num_outputs=3,
-)
-@triton.jit
-def addcmul_backward_kernel(grad_output, tensor1, tensor2, value):
-    grad_self = grad_output
-    # Do not round the scaled operands back to the input dtype: tensor2 may be
-    # an integer tensor whose product with a fractional scalar must stay float,
-    # and narrow float operands should not round before the final multiply.
-    scaled_tensor2 = tensor2.to(tl.float32) * value
-    scaled_tensor1 = tensor1.to(tl.float32) * value
-    grad_tensor1 = grad_output * scaled_tensor2
-    grad_tensor2 = grad_output * scaled_tensor1
-    return grad_self, grad_tensor1, grad_tensor2
-
-
 def addcmul_backward(grad_output, tensor1, tensor2, value=1.0):
-    """Return all three addcmul gradients from one fused Triton launch."""
     logger.debug("GEMS ADDCMUL_BACKWARD")
-    grad_self = torch.empty_like(grad_output)
-    grad_tensor1 = torch.empty_like(grad_output)
-    grad_tensor2 = torch.empty_like(grad_output)
-    addcmul_backward_kernel(
+    # The additive input is absent from the original saved state. None of
+    # the three partials depend on its value, so evaluate at the origin.
+    return pointwise_vjp(
+        _addcmul_kernel,
         grad_output,
-        tensor1,
-        tensor2,
+        torch.zeros_like(grad_output),
+        tensor1.to(grad_output.dtype),
+        tensor2.to(grad_output.dtype),
         value,
-        out0=grad_self,
-        out1=grad_tensor1,
-        out2=grad_tensor2,
+        active=(0, 1, 2),
     )
-    return grad_self, grad_tensor1, grad_tensor2
 
 
 class AddcmulFunction(torch.autograd.Function):
