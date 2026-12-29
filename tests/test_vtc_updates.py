@@ -140,3 +140,9 @@ def test_vtc_hypot_inplace(dtype):
 @pytest.mark.hypot_
 def test_vtc_hypot_inplace_broadcast():
     _check("hypot", torch.float32, True)
+
+
+@pytest.mark.rrelu_
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_rrelu_eval_inplace(dtype):
+    _check("rrelu_eval", dtype)
