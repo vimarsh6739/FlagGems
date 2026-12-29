@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.ops.sqrt import _sqrt, sqrt_func
@@ -82,3 +83,58 @@ def sqrt_(A):
     sqrt_kernel[grid](A, output, n_elements)
     A.copy_(output)
     return A
+
+
+class _SqrtReverse:
+    """Expose raw tensors to the autotuner so trials can reset the shadow."""
+
+    fn = sqrt_kernel.jit_function
+    arg_names = ["x", "out", "seed", "dx", "n_elements", "BLOCK_SIZE"]
+    reverse = vtc.autodiff(
+        fn,
+        fast_math=True,
+        zeroed_grad_args=("input_ptr",),
+        saved_output_args=("output_ptr",),
+    )
+
+    def run(self, x, out, seed, dx, n_elements, *, grid, warmup=False, **opts):
+        return self.reverse.run(
+            vtc.Duplicated(x, dx),
+            vtc.Duplicated(out, seed),
+            n_elements,
+            grid=grid,
+            warmup=warmup,
+            **opts,
+        )
+
+
+_sqrt_reverse = libtuner(
+    configs=runtime.get_tuned_config("sqrt"),
+    key=["n_elements"],
+    strategy=["align32"],
+    warmup=5,
+    rep=10,
+    reset_to_zero=["dx"],
+)(_SqrtReverse())
+
+
+def sqrt_primal_vjp(grad, x, out):
+    """Reverse the contiguous specialization at the original point and result."""
+    if (
+        x.shape != grad.shape
+        or x.shape != out.shape
+        or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or not x.is_contiguous()
+        or not out.is_contiguous()
+        or any(t.device != x.device or t.dtype != x.dtype for t in (grad, out))
+    ):
+        raise ValueError(
+            "Expected matching tensors for the contiguous sqrt specialization"
+        )
+    dx = torch.zeros_like(x)
+    n = x.numel()
+    if n:
+        grid = lambda meta: (triton.cdiv(n, meta["BLOCK_SIZE"]),)
+        with runtime.torch_device_fn.device(x.device):
+            _sqrt_reverse[grid](x, out, grad.resolve_neg().contiguous(), dx, n)
+    return dx

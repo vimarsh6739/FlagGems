@@ -165,3 +165,39 @@ def test_sqrt_primal_vjp(dtype):
         torch.testing.assert_close(got.cpu(), dx.to(dtype))
     for t, before in zip((x, result, seed), saved):
         torch.testing.assert_close(t, before, rtol=0, atol=0)
+
+
+@pytest.mark.sqrt
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia" or not flag_gems.runtime.get_tuned_config("sqrt"),
+    reason="Requires NVIDIA Hopper sqrt configurations (ARCH=9)",
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_hopper_sqrt(dtype):
+    from flag_gems.runtime.backend._nvidia.hopper.ops.sqrt import sqrt, sqrt_primal_vjp
+
+    torch.manual_seed(43)
+    x = torch.randn(43, 149, device=flag_gems.device, dtype=dtype).abs() + 0.25
+    g = torch.randn(149, 43, device=x.device, dtype=dtype).t()
+    y = sqrt(x)
+    before = [t.clone() for t in (x, y, g)]
+    a = x.cpu().double().requires_grad_()
+    target = torch.sqrt(a)
+
+    def check(got, want):
+        err = (got.cpu().double() - want).abs()
+        l2, peak = {
+            torch.float32: (3e-6, 1e-5),
+            torch.float16: (0.002, 0.005),
+            torch.bfloat16: (0.008, 0.016),
+        }[dtype]
+        assert err.norm() <= l2 * want.norm()
+        assert err.max() <= peak * want.abs().max()
+
+    check(y, target)
+    for seed in (g, torch.zeros_like(g), g):
+        dx = sqrt_primal_vjp(seed, x, y)
+        (want,) = torch.autograd.grad(target, a, seed.cpu().double(), retain_graph=True)
+        check(dx, want)
+    for v, w in zip((x, y, g), before):
+        assert torch.equal(v, w)
