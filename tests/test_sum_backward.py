@@ -154,3 +154,25 @@ def test_sum_backward_cpu_scope():
     finally:
         lib._destroy()
     assert torch.sum(inp, dim=1).requires_grad
+
+
+@pytest.mark.sum
+@pytest.mark.parametrize("input_dtype", [torch.float16, torch.float32, torch.float64])
+def test_sum_vtc_repeated_seed(input_dtype):
+    x = (
+        torch.randn((19, 53), device=flag_gems.device, dtype=input_dtype)
+        .t()
+        .requires_grad_()
+    )
+    before = x.detach().clone()
+    result = flag_gems.sum(x, dtype=torch.float64)
+    ref = before.cpu().double().requires_grad_()
+    gold = ref.sum()
+    torch.testing.assert_close(result.cpu(), gold)
+    for value in (-0.375, 0.0, 2.75):
+        seed = result.new_tensor(value)
+        (dx,) = torch.autograd.grad(result, x, seed, retain_graph=True)
+        (expected,) = torch.autograd.grad(gold, ref, seed.cpu(), retain_graph=True)
+        torch.testing.assert_close(dx.cpu(), expected.to(input_dtype))
+        assert seed.item() == value
+        assert torch.equal(x, before)

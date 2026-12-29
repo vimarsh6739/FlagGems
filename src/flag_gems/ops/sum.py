@@ -34,6 +34,7 @@ from flag_gems.utils.reduction_helpers import (
     prepare_out,
     reduction_dtype,
 )
+from flag_gems.utils.vtc_reduce import full_reduction_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +146,7 @@ class _Sum(torch.autograd.Function):
     def forward(ctx, inp, dtype, forward_impl):
         ctx.input_shape = inp.shape
         ctx.input_dtype = inp.dtype
+        ctx.generic = forward_impl is None
         ctx.keep_shape = [1] * inp.ndim
         if forward_impl is not None:
             return forward_impl(inp, dtype=dtype)
@@ -152,6 +154,19 @@ class _Sum(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
+        if ctx.generic:
+            return (
+                full_reduction_vjp(
+                    grad_output,
+                    ctx.input_shape,
+                    ctx.input_dtype,
+                    sum_kernel_1,
+                    sum_kernel_2,
+                ),
+                None,
+                None,
+            )
+        # Vendor hooks have their own forward implementation.
         return _sum_input_grad(ctx, grad_output), None, None
 
 
