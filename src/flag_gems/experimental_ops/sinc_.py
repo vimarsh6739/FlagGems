@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import overwrite_vjp
+
 
 @triton.jit
 def sinc_(x_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
@@ -29,11 +31,17 @@ def sinc_(x_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
     pi = 3.141592653589793
     z = x_f32 * pi
-    is_zero = x_f32 == 0.0
-    denom = tl.where(is_zero, 1.0, z)
-    s = tl.sin(z)
-    y_f32 = s / denom
-    y_f32 = tl.where(is_zero, 1.0, y_f32)
+    # The quotient loses its first-order information near zero.
+    # The first omitted term on |z| < 1/4 is below 3e-13.
+    small = tl.abs(z) < 0.25
+    arg = tl.where(small, 1.0, z)
+    phase = tl.where(small, z, 0.0)
+    r = phase * phase
+    p = 1.0 / 362880.0
+    p = p * r - 1.0 / 5040.0
+    p = p * r + 1.0 / 120.0
+    p = p * r - 1.0 / 6.0
+    y_f32 = tl.where(small, 1.0 + r * p, tl.sin(arg) / arg)
 
     y = y_f32.to(x.dtype)
     tl.store(x_ptr + offsets, y, mask=mask)
@@ -55,3 +63,8 @@ def sinc_(x: torch.Tensor):
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     _sinc_kernel[grid](x, n_elements, BLOCK_SIZE=BLOCK_SIZE)
     return x
+
+
+def inplace_vjp(grad, x):
+    """Differentiate the overwritten vector from its original point."""
+    return overwrite_vjp(_sinc_kernel, grad, x)
