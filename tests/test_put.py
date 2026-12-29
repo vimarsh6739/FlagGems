@@ -846,7 +846,7 @@ def test_put_complex32_rejected():
     assert str(ref_err.value) == str(res_err.value)
 
 
-@pytest.mark.parametrize("active", [(1,)])
+@pytest.mark.parametrize("active", [(0,), (1,), (0, 1)])
 @pytest.mark.parametrize(
     "dtype,accumulate,transpose",
     [

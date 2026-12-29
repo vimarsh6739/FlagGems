@@ -24,6 +24,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
+from flag_gems.utils.vtc_linear import linear_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -760,6 +761,29 @@ class _PutScatterVTC(torch.autograd.Function):
         return shadow if nx else None, None, ds, None
 
 
+class _PutCopyVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, strides):
+        out = torch.empty_strided(x.shape, strides, dtype=x.dtype, device=x.device)
+        return _flat_copy(out, x)
+
+    @staticmethod
+    def backward(ctx, seed):
+        real = _real(seed.resolve_conj().resolve_neg().contiguous())
+        n = real.numel()
+        dx = linear_vjp(
+            put_flat_copy_kernel.jit_function,
+            (triton.cdiv(n, 1024),),
+            real,
+            real.new_zeros(real.shape),
+            n,
+            1024,
+            output_first=True,
+            num_warps=4,
+        )
+        return torch.view_as_complex(dx) if seed.is_complex() else dx, None
+
+
 def put_vtc(self, index, source, accumulate=False):
     """VTC put for dense real and complex allocations and valid indices.
 
@@ -774,9 +798,7 @@ def put_vtc(self, index, source, accumulate=False):
         or self.is_neg()
     ):
         raise NotImplementedError("Expected a dense floating or complex allocation")
-    if self.requires_grad:
-        raise NotImplementedError("Expected source activity only")
-    out = _flat_copy(torch.empty_like(self), self)
+    out = _PutCopyVTC.apply(self, self.stride())
     ind = index.contiguous().reshape(-1)
     if accumulate and self.dtype == torch.bfloat16 and ind.numel():
         raise NotImplementedError("The staged cast needs a separate reverse")
