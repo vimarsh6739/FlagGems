@@ -88,10 +88,15 @@ def rem_tt(x, y, PORTABLE: tl.constexpr):
     return _remainder(x, y, PORTABLE)
 
 
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
+@_ordinary
+@pointwise_dynamic(
+    is_tensor=[True, False, False],
+    dtypes=[None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "DEFAULT")],
+)
 @triton.jit
-def rem_ts(x, y):
-    return _remainder(x, y)
+def rem_ts(x, y, PORTABLE: tl.constexpr):
+    return _remainder(x, y, PORTABLE)
 
 
 @pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "DEFAULT")])
@@ -133,12 +138,21 @@ class RemainderFunction(torch.autograd.Function):
         ctx.self_is_tensor = isinstance(self, torch.Tensor)
         if ctx.other_is_tensor:
             ctx.save_for_backward(self, other)
+        else:
+            ctx.divisor = other
+            ctx.save_for_backward(self)
         return _remainder_impl(self, other)
 
     @staticmethod
     def backward(ctx, grad_output):
         if not ctx.other_is_tensor:
-            return grad_output, None
+            return _reverse(
+                rem_ts,
+                grad_output,
+                ctx.saved_tensors[0],
+                ctx.divisor,
+                ctx.needs_input_grad,
+            )
         return _reverse(rem_tt, grad_output, *ctx.saved_tensors, ctx.needs_input_grad)
 
 
