@@ -18,7 +18,7 @@ import logging
 import triton
 import triton.language as tl
 
-from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
@@ -30,10 +30,16 @@ def special_expit_forward(x):
     # triton 3.0.0 disallow calling non-jitted function inside jitted function, even if it is in
     # the rhs of an assignment to a constexpr, so we use numeric literal instead to work around this.
     log2e: tl.constexpr = 1.4426950408889634
-    return 1 / (1 + tl_extra_shim.exp2(-x.to(tl.float32) * log2e))
+    return 1 / (1 + tl.exp2(-x.to(tl.float32) * log2e))
 
 
 def special_expit(A):
     logger.debug("GEMS SPECIAL_EXPIT")
     output = special_expit_forward(A)
     return output
+
+
+def primal_vjp(grad, x, result):
+    from flag_gems.utils.vtc import saved_pointwise_vjp
+
+    return saved_pointwise_vjp(special_expit_forward, grad, x, result)

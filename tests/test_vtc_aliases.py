@@ -123,3 +123,11 @@ def test_vtc_selu_inplace():
     x[1, :2] = x.new_tensor([-102.0, 105.0])
     y = m.selu_(x.clone())
     check((x,), y, torch.nn.functional.selu, lambda g: m.primal_vjp(g, x))
+
+
+@pytest.mark.special_expit
+def test_vtc_special_expit():
+    m = import_module("flag_gems.ops.special_expit")
+    x = sample(23, 53)
+    y = m.special_expit(x)
+    check((x,), y, torch.special.expit, lambda g: m.primal_vjp(g, x, y))
