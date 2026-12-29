@@ -42,6 +42,7 @@ import triton
 import triton.language as tl
 
 import flag_gems
+from flag_gems.utils.vtc_linear import linear_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -58,10 +59,8 @@ _INT32_MAX = 2147483647
 # masked gather and the where-select lands on an already saturated L1TEX store
 # path.  So the fused form is gated on the output element count.
 #
-# Tiles are clamped to ``min(pid * extent, m - extent)`` so every store is
-# unmasked, affine and exactly ``extent`` wide (and therefore vectorises to
-# 128-bit).  Clamped tiles overlap their neighbours, which is safe because the
-# value at a cell is a pure function of the cell.
+# Tiles are clamped to ``min(pid * extent, m - extent)`` and overlap is
+# masked so exactly one program writes each cell.
 _FUSE_BR = 32
 _FUSE_BC = 128
 _FUSE_MAX_ELEMS = 1 << 21
@@ -182,9 +181,7 @@ def _diagflat_tile_kernel(
 
     Every program owns one clamped BR x BC tile.  The clamped origin
     ``tl.minimum(pid * BR, m - BR)`` makes the store address affine and exactly
-    tile-sized, so it compiles to wide vector stores with no masking; overlapping
-    neighbours are harmless because the stored value is a pure function of the
-    cell, so every writer of an overlapping cell stores the same value.
+    tile-sized, and an ownership mask removes overlap with the preceding tile.
     ``sstride`` is the flattened input's element stride (1 for the contiguous
     real dtypes this path accepts).
     """
@@ -201,7 +198,10 @@ def _diagflat_tile_kernel(
         other=tl.zeros([BR, BC], dtype=src_ptr.dtype.element_ty),
     )
     zeros = tl.zeros([BR, BC], dtype=dst_ptr.dtype.element_ty)
-    tl.store(dst_ptr + (rows * m + cols), tl.where(diag, val, zeros))
+    # Keep one writer per cell even when the final tile is clamped.
+    # Repeated identical stores would count a seed multiple times in AD.
+    owned = (rows >= pr * BR) & (cols >= pc * BC)
+    tl.store(dst_ptr + (rows * m + cols), tl.where(diag, val, zeros), mask=owned)
 
 
 @triton.jit
@@ -337,7 +337,7 @@ def _fused_tile(self, out, k, real_dtype):
     return True
 
 
-def _forward(self, k):
+def _forward(self, k, ctx=None):
     n = self.numel()
     m = n + (k if k >= 0 else -k)
     out = torch.empty((m, m), dtype=self.dtype, device=self.device)
@@ -347,14 +347,20 @@ def _forward(self, k):
     base, jmul, real_dtype = _diagonal_params(out, k)
 
     if _fused_tile(self, out, k, real_dtype):
+        if ctx is not None:
+            ctx.path = "tile"
         return out
 
     if real_dtype is None and n > 0:
         flat = self.reshape(-1)
         base, jmul, _ = _diagonal_params(out, k)
         if _fill_with_diagonal(out, flat, n, m, base, flat.stride(0)):
+            if ctx is not None:
+                ctx.path = "fill"
             return out
 
+    if ctx is not None:
+        ctx.path = "scatter"
     _zero_fill(out)
 
     if n > 0:
@@ -441,3 +447,36 @@ def run(self, offset=0):
     if self.requires_grad:
         return _DiagFlat.apply(self, k)
     return _forward(self, k)
+
+
+class _DiagFlatVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, k):
+        ctx.shape = x.shape
+        ctx.k = k
+        return _forward(x, k, ctx)
+
+    @staticmethod
+    def backward(ctx, grad):
+        point = grad.new_zeros(ctx.shape)
+        if not point.numel():
+            return point, None
+        k = ctx.k
+        m = grad.shape[0]
+        if ctx.path == "tile":
+            br = min(_FUSE_BR, 1 << (m.bit_length() - 1))
+            bc = min(_FUSE_BC, 1 << (m.bit_length() - 1))
+            grid = (triton.cdiv(m, br), triton.cdiv(m, bc))
+            dx = linear_vjp(
+                _diagflat_tile_kernel, grid, grad, point, m, k, 1, br, bc, num_warps=4
+            )
+            return dx, None
+
+        raise NotImplementedError("No generated derivative for this diagonal writer")
+
+
+def diagflat_vtc(input, offset=0):
+    """Generate the adjoint of the forward's selected diagonal writer."""
+    if not isinstance(offset, int):
+        raise TypeError("offset must be an integer")
+    return _DiagFlatVTC.apply(input, offset)

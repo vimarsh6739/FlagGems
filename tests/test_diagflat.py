@@ -283,3 +283,38 @@ def test_diagflat_rejects_non_int_offset():
 
     with pytest.raises(TypeError):
         flag_gems.diagflat(inp, 1.5)
+
+
+@pytest.mark.parametrize(
+    "shape,offset,complex_input", [((5, 19), 2, False), ((8, 32), 0, False)]
+)
+def test_vtc_diagflat(shape, offset, complex_input):
+    from flag_gems.ops.diagflat import diagflat_vtc
+
+    torch.manual_seed(916)
+    x = torch.randn(
+        shape,
+        device=flag_gems.device,
+        dtype=torch.complex64 if complex_input else torch.float32,
+    )
+    original = x.clone()
+    a = (
+        x.cpu()
+        .to(torch.complex128 if complex_input else torch.float64)
+        .requires_grad_()
+    )
+    ref = torch.diagflat(a, offset)
+    y = diagflat_vtc(x.requires_grad_(), offset)
+    torch.testing.assert_close(y.cpu(), ref.to(x.dtype), rtol=0, atol=0)
+    seed = torch.randn_like(y)
+    saved = seed.clone()
+    (want,) = torch.autograd.grad(ref, a, seed.cpu().to(ref.dtype))
+    for g in (seed, torch.zeros_like(seed), seed):
+        (dx,) = torch.autograd.grad(y, x, g, retain_graph=True)
+        torch.testing.assert_close(
+            dx.cpu(),
+            want.to(x.dtype) if g is seed else torch.zeros_like(want, dtype=x.dtype),
+            rtol=0,
+            atol=0,
+        )
+    assert torch.equal(seed, saved) and torch.equal(x, original)
