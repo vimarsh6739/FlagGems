@@ -336,3 +336,23 @@ def double_vjp(grad, x, exponent, needs=(True, True)):
             de = sum_to_size(de, exponent.shape)
         de = de.to(device=exponent.device, dtype=exponent.dtype)
     return dx, de
+
+
+def complex_vjp(grad, exponent):
+    """VJP for both components of the complex mantissa at fixed exponent.
+
+    This map is linear in the mantissa. No original or saved value
+    of the overwritten input is required.
+    """
+    from flag_gems.utils.vtc import complex_input_vjp
+
+    if (
+        grad.dtype != torch.complex64
+        or exponent.device != grad.device
+        or torch.broadcast_shapes(grad.shape, exponent.shape) != grad.shape
+    ):
+        raise ValueError("Expected a complex seed and matching exponent")
+    if not (exponent.is_floating_point() or exponent.is_complex()):
+        raise TypeError("Unexpected exponent type for this specialization")
+    yr, yi = _complex_parts(exponent, torch.float32)
+    return complex_input_vjp(ldexp_inplace_complex_func, grad, yr, yi)
