@@ -21,7 +21,7 @@ import triton.language as tl
 
 from flag_gems.ops.sum_to_size import sum_to_size
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc_outer import product_launch
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +34,12 @@ def fmin_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     mask = offsets < n_elements
     x = tl.load(x_ptr + offsets, mask=mask)
     y = tl.load(y_ptr + offsets, mask=mask)
-    out = tl.minimum(x, y)
+    # Prefer the first operand on ties, the numeric operand on
+    # a single NaN and the first operand when both are NaNs.
+    if x.dtype.is_floating():
+        out = tl.where((x <= y) | (y != y), x, y)
+    else:
+        out = tl.minimum(x, y)
     tl.store(out_ptr + offsets, out, mask=mask)
 
 
@@ -72,29 +77,30 @@ def _prepare_inputs(a, b, out=None):
     return a_c, b_c, out_dtype, compute_dtype
 
 
-@pointwise_dynamic(
-    promotion_methods=[(0, 1, 2, "DEFAULT"), (0, 1, 2, "DEFAULT")],
-    num_outputs=2,
-)
-@triton.jit
-def _fmin_backward_kernel(grad, a, b):
-    # Installed PyTorch assigns equal values (and two NaNs) entirely to self;
-    # some newer PyTorch versions split ties, so this matches the target version.
-    take_a = (a <= b) | (b != b)
-    return tl.where(take_a, grad, 0), tl.where(take_a, 0, grad)
+def _vjp(grad_output, a, b, needs):
+    x, y, _, dtype = _prepare_inputs(a, b, out=None)
+    n = x.numel()
+    with torch_device_fn.device(x.device):
+        grads = product_launch(
+            fmin_kernel,
+            (triton.cdiv(n, 1024),),
+            needs,
+            x,
+            y,
+            grad_output.to(dtype).contiguous(),
+            n,
+            BLOCK_SIZE=1024,
+        )
+    result = []
+    for point, g in zip((a, b), grads):
+        if g is not None and g.shape != point.shape:
+            g = sum_to_size(g, point.shape) if g.numel() else torch.zeros_like(point)
+        result.append(g.to(point.dtype) if g is not None else None)
+    return tuple(result)
 
 
 def fmin_backward(grad_output, a, b):
-    """Return gradients for both inputs, reducing any broadcast dimensions."""
-    # Empty broadcast outputs contribute zero to nonempty broadcast inputs.
-    if grad_output.numel() == 0:
-        return torch.zeros_like(a), torch.zeros_like(b)
-    grad_a, grad_b = _fmin_backward_kernel(grad_output, a, b)
-    if grad_a.shape != a.shape:
-        grad_a = sum_to_size(grad_a, a.shape)
-    if grad_b.shape != b.shape:
-        grad_b = sum_to_size(grad_b, b.shape)
-    return grad_a, grad_b
+    return _vjp(grad_output, a, b, (True, True))
 
 
 class _Fmin(torch.autograd.Function):
@@ -106,10 +112,7 @@ class _Fmin(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         a, b = ctx.saved_tensors
-        grad_a, grad_b = fmin_backward(grad_output, a, b)
-        return grad_a if ctx.needs_input_grad[0] else None, (
-            grad_b if ctx.needs_input_grad[1] else None
-        )
+        return _vjp(grad_output, a, b, ctx.needs_input_grad)
 
 
 def fmin(a, b):
