@@ -140,3 +140,44 @@ def test_batch_norm_stats_empty(shape, dtype):
     assert res_invstd.dtype == torch.float32
     utils.gems_assert_close(res_mean, ref_mean, torch.float32, equal_nan=True)
     utils.gems_assert_close(res_invstd, ref_invstd, torch.float32, equal_nan=True)
+
+
+@pytest.mark.parametrize("channels", [7])
+def test_vtc_batch_norm_stats(channels):
+    from flag_gems.ops.batch_norm_elemt import batch_norm_elemt_vtc
+    from flag_gems.ops.batch_norm_stats import batch_norm_stats_vtc
+
+    torch.manual_seed(898)
+    x = torch.randn(3, channels, 31, device=flag_gems.device)
+    w, b = (torch.randn(channels, device=x.device) for _ in range(2))
+    before = [a.clone() for a in (x, w, b)]
+    ref = [a.cpu().double().requires_grad_() for a in before]
+    args = [a.requires_grad_() for a in (x, w, b)]
+    eps = 1e-4
+    m, r = batch_norm_stats_vtc(x, eps)
+    y = batch_norm_elemt_vtc(x, w, b, m, r)
+    z = torch.nn.functional.batch_norm(ref[0], None, None, *ref[1:], True, 0.1, eps)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=1e-5, atol=2e-6)
+    seed = torch.randn_like(y)
+    saved = [t.clone() for t in (m, r, seed)]
+    want = torch.autograd.grad(z, ref, seed.cpu().double(), retain_graph=True)
+    for g in (seed, torch.zeros_like(seed), seed):
+        grads = torch.autograd.grad(y, args, g, retain_graph=True)
+        for v, t in zip(grads, want):
+            if g is seed:
+                d = v.cpu().double() - t
+                assert d.norm() <= 3e-6 * t.norm()
+                assert d.abs().max() <= 1e-5 * t.abs().max()
+            else:
+                assert not torch.count_nonzero(v)
+    # Each returned statistic can also be used independently.
+    target = (ref[0].mean((0, 2)), (ref[0].var((0, 2), correction=0) + eps).rsqrt())
+    for out, target_out in zip((m, r), target):
+        g = torch.randn_like(out)
+        old = g.clone()
+        (got,) = torch.autograd.grad(out, x, g, retain_graph=True)
+        (gold,) = torch.autograd.grad(target_out, ref[0], g.cpu().double())
+        torch.testing.assert_close(got.cpu(), gold.float(), atol=1e-6, rtol=1e-5)
+        assert torch.equal(g, old)
+    assert all(torch.equal(a, z0) for a, z0 in zip((m, r, seed), saved))
+    assert all(torch.equal(a, z0) for a, z0 in zip(args, before))

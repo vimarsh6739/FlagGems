@@ -18,6 +18,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -105,8 +106,8 @@ def batch_norm_stats_kernel(
     input_pointer,
     mean_pointer,
     invstd_pointer,
-    batch_dim,
-    spatial_dim,
+    batch_dim: tl.constexpr,
+    spatial_dim: tl.constexpr,
     input_batch_stride,
     input_feat_stride,
     input_spatial_stride,
@@ -149,7 +150,7 @@ def batch_norm_stats_kernel(
     total_sum = tl.sum(_sum)
     total_sum_sq = tl.sum(_sum_sq)
 
-    count = (batch_dim * spatial_dim).to(tl.float32)
+    count = tl.full((), batch_dim * spatial_dim, tl.float32)
     mean = total_sum / count
     var = total_sum_sq / count - mean * mean
     invstd = 1.0 / tl.sqrt(var + eps)
@@ -169,6 +170,10 @@ def batch_norm_stats(input, eps):
     Returns:
         Tuple of (mean, invstd), each of shape (C,)
     """
+    return _statistics(input, eps)
+
+
+def _statistics(input, eps, ctx=None):
     logger.debug("GEMS BATCH_NORM_STATS")
 
     assert input.ndim >= 2, "Input must have at least 2 dimensions (N, C, ...)"
@@ -238,7 +243,7 @@ def batch_norm_stats(input, eps):
             )
         else:
             # Standard path: one channel per program with autotune
-            batch_norm_stats_kernel[(C,)](
+            _, meta = batch_norm_stats_kernel[(C,)](
                 input_3d,
                 mean,
                 invstd,
@@ -250,4 +255,60 @@ def batch_norm_stats(input, eps):
                 eps,
             )
 
+            if ctx is not None:
+                ctx.launch = (
+                    batch_norm_stats_kernel.jit_function,
+                    (C,),
+                    (N, spatial, *input_3d.stride(), eps),
+                    meta,
+                )
     return mean, invstd
+
+
+class _StatsVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, eps):
+        m, r = _statistics(x, eps, ctx)
+        ctx.save_for_backward(x, m, r)
+        return m, r
+
+    @staticmethod
+    def backward(ctx, dm, dr):
+        x, m, r = ctx.saved_tensors
+        point = x.contiguous()
+        if x.dtype in (torch.float16, torch.bfloat16):
+            point = point.float()
+        dx = torch.zeros_like(point)
+        if point.numel():
+            fn, grid, args, meta = ctx.launch
+            reuse = x.dtype == point.dtype
+            saved = ("mean_pointer", "invstd_pointer") if reuse else ()
+            reverse = vtc.autodiff(
+                fn,
+                fast_math=True,
+                zeroed_grad_args=("input_pointer",),
+                saved_output_args=saved,
+            )
+
+            def output(a, seed):
+                if reuse:
+                    return vtc.Duplicated(a, seed.contiguous())
+                return vtc.DuplicatedNoNeed.from_seed(seed.contiguous())
+
+            with torch_device_fn.device(x.device):
+                reverse[grid](
+                    vtc.Duplicated(point, dx),
+                    output(m, dm),
+                    output(r, dr),
+                    *args,
+                    **meta,
+                )
+        return dx.to(x.dtype), None
+
+
+def batch_norm_stats_vtc(input, eps):
+    """Provide both statistics as differentiable results of the selected forward."""
+    n, c = input.shape[:2]
+    if c >= 256 and input.numel() <= 4096 * c and input.numel() >= 2 * n * c:
+        raise NotImplementedError("Expected one channel per program")
+    return _StatsVTC.apply(input, eps)
