@@ -720,6 +720,12 @@ def _polynomial(a, a2, a3, a6, s, coeff):
     )
 
 
+def _sum_terms(x, y):
+    return _MatrixStage.apply(
+        _matrix_exp_add_kernel, 2, x.shape, (x.shape[-1],), {}, x, y
+    )
+
+
 def linalg_matrix_exp_backward(A, grad):
     """First-order VJP at A, using the same matrix size as the primal."""
     orig_shape = A.shape

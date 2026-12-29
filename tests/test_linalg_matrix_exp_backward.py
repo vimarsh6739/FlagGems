@@ -174,7 +174,7 @@ def test_vtc_matrix_exp(batch, n, dtype):
 
 @pytest.mark.linalg_matrix_exp_backward
 @pytest.mark.parametrize("dtype", MATRIX_EXP_BACKWARD_DTYPES)
-@pytest.mark.parametrize("stage", ["bmm", "polynomial"])
+@pytest.mark.parametrize("stage", ["bmm", "polynomial", "add"])
 def test_vtc_matrix_stage(dtype, stage):
     import importlib
 
@@ -203,6 +203,10 @@ def test_vtc_matrix_stage(dtype, stage):
             ]
         )
         ref = torch.einsum("ij,jbmn->ibmn", coeff.cpu().double(), basis)
+
+    elif stage == "add":
+        y = m._sum_terms(*args)
+        ref = points[0] + points[1]
 
     tol = 3e-6 if dtype == torch.float32 else 1e-11
     g = torch.randn_like(y)
