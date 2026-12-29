@@ -107,12 +107,19 @@ def _train_partial(
     S: tl.constexpr,
     P: tl.constexpr,
     B: tl.constexpr,
+    Origin=None,
 ):
     # Center each tile before accumulating its second moment.
     c = tl.program_id(0)
     p = tl.program_id(1)
     r = p * B + tl.arange(0, B)
-    anchor = tl.load(X + c * S).to(tl.float32)
+    # The normalization is invariant to the chosen origin. The
+    # forward centers at the first sample. Reverse uses the saved
+    # channel mean as a fixed origin to avoid cancellation at X[0].
+    if Origin is None:
+        anchor = tl.load(X + c * S).to(tl.float32)
+    else:
+        anchor = tl.load(Origin + c).to(tl.float32)
     anchor = tl.where(tl.abs(anchor) < float("inf"), anchor, 0)
     x = tl.load(X + r // S * C * S + c * S + r % S, r < M, 0).to(tl.float32)
     x = tl.where(r < M, x - anchor, 0)
@@ -144,6 +151,7 @@ def _train_finish(
     PB: tl.constexpr,
     STAT_B: tl.constexpr,
     B: tl.constexpr,
+    Origin=None,
 ):
     c = tl.program_id(0)
     block = tl.program_id(1)
@@ -156,7 +164,13 @@ def _train_finish(
     diff = means - shift
     var = tl.sum(tl.where(p < P, m2 + counts * diff * diff, 0), 0) / M
     inv = tl.rsqrt(var + EPS)
-    anchor = tl.load(X + c * S).to(tl.float32)
+    # The normalization is invariant to the chosen origin. The
+    # forward centers at the first sample. Reverse uses the saved
+    # channel mean as a fixed origin to avoid cancellation at X[0].
+    if Origin is None:
+        anchor = tl.load(X + c * S).to(tl.float32)
+    else:
+        anchor = tl.load(Origin + c).to(tl.float32)
     anchor = tl.where(tl.abs(anchor) < float("inf"), anchor, 0)
     if block == 0:
         mean = anchor + shift
@@ -338,18 +352,49 @@ class _NvidiaNormVTC(_CudnnBatchNorm):
         prefix = (*active, None, None, seed)
         sizes = (m, c, s, False, 0.0, ctx.epsilon)
         with torch_device_fn.device(x.device):
-            reverse = vtc.autodiff(
-                _train_fused.jit_function, fast_math=True, zeroed_grad_args=names
-            )
-            reverse[(c,)](
-                *prefix,
-                bind(torch.empty_like(mean)),
-                bind(torch.empty_like(stat)),
-                *sizes,
-                min(triton.next_power_of_2(m), 8192),
-                bind(mean),
-                num_warps=8,
-            )
+            if m <= 32768:
+                reverse = vtc.autodiff(
+                    _train_fused.jit_function, fast_math=True, zeroed_grad_args=names
+                )
+                reverse[(c,)](
+                    *prefix,
+                    bind(torch.empty_like(mean)),
+                    bind(torch.empty_like(stat)),
+                    *sizes,
+                    min(triton.next_power_of_2(m), 8192),
+                    bind(mean),
+                    num_warps=8,
+                )
+            else:
+                block = 2048
+                parts = triton.cdiv(m, block)
+                grid = (c, parts)
+                partial = point.new_empty(c, 2, parts)
+                dp = torch.zeros_like(partial) if needs[0] else None
+                meta = (m, c, s, parts, block)
+                _train_partial[grid](point, partial, *meta, mean)
+                names = names + (("Partial",) if needs[0] else ())
+                finish = vtc.autodiff(
+                    _train_finish, fast_math=True, zeroed_grad_args=names
+                )
+                finish[grid](
+                    *prefix,
+                    bind(torch.empty_like(mean)),
+                    bind(torch.empty_like(stat)),
+                    bind(partial, dp),
+                    *sizes,
+                    parts,
+                    triton.next_power_of_2(parts),
+                    block,
+                    block,
+                    bind(mean),
+                )
+                if needs[0]:
+                    # Accumulate into the nonzero gradient from the direct use of x.
+                    reverse = vtc.autodiff(
+                        _train_partial, fast_math=True, saved_output_args=("Partial",)
+                    )
+                    reverse[grid](active[0], bind(partial, dp), *meta, bind(mean))
         return (
             dx.to(x.dtype) if dx is not None else None,
             dw,
@@ -392,7 +437,6 @@ def cudnn_batch_norm_vtc(
         and input.dtype != torch.float64
         and input.is_contiguous()
     ):
-        if count > 32768:
-            raise NotImplementedError("Expected a single training launch")
+
         return _NvidiaNormVTC.apply(*args, _forward, None)
     return _generic_vtc(*args)
