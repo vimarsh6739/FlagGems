@@ -72,16 +72,19 @@ def _rrelu_with_noise_eval(self, slope):
 
 
 @triton.jit
-def _rrelu_with_noise_train_group(x_ptr, noise_ptr, out_ptr, off, sampled, N):
+def _rrelu_with_noise_train_group(
+    x_ptr, noise_ptr, out_ptr, off, sampled, N, REUSE_NOISE: tl.constexpr = False
+):
     """Apply rrelu to one group of elements with its sampled slopes."""
     mask = off < N
     x = tl.load(x_ptr + off, mask=mask, other=0.0)
 
-    not_positive = x <= 0
-    effective_noise = tl.where(not_positive, sampled, 1.0)
-
-    tl.store(out_ptr + off, tl.where(not_positive, x * effective_noise, x), mask=mask)
-    tl.store(noise_ptr + off, effective_noise, mask=mask)
+    if REUSE_NOISE:
+        effective_noise = tl.load(noise_ptr + off, mask=mask, other=0.0)
+    else:
+        effective_noise = tl.where(x <= 0, sampled, 1.0)
+        tl.store(noise_ptr + off, effective_noise, mask=mask)
+    tl.store(out_ptr + off, x * effective_noise, mask=mask)
 
 
 @triton.heuristics(runtime.get_heuristic_config("uniform"))
@@ -96,6 +99,7 @@ def _rrelu_with_noise_train_kernel(
     philox_seed,
     philox_offset,
     BLOCK: tl.constexpr,
+    REUSE_NOISE: tl.constexpr = False,
 ):
     """Training over a contiguous tensor, drawing the slopes in this kernel.
 
@@ -109,29 +113,35 @@ def _rrelu_with_noise_train_kernel(
     value's counter follows from its element index, so the same generator state
     has to be consumed on the same tiling to draw the same values.
     """
-    philox_seed = philox_seed.to(tl.int64)
-    philox_offset = philox_offset.to(tl.int64)
-    c0 = (philox_offset & 0xFFFFFFFF).to(tl.uint32)
-    c1 = ((philox_offset >> 32) & 0xFFFFFFFF).to(tl.uint32)
-    i4 = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    c0 += i4
-    zero = c0 * 0
+    if REUSE_NOISE:
+        r0 = 0.0
+        r1 = 0.0
+        r2 = 0.0
+        r3 = 0.0
+    else:
+        philox_seed = philox_seed.to(tl.int64)
+        philox_offset = philox_offset.to(tl.int64)
+        c0 = (philox_offset & 0xFFFFFFFF).to(tl.uint32)
+        c1 = ((philox_offset >> 32) & 0xFFFFFFFF).to(tl.uint32)
+        i4 = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        c0 += i4
+        zero = c0 * 0
 
-    r0, r1, r2, r3 = tl.philox(philox_seed, c0, c1, zero, zero)
-    scale = upper - lower
-    r0 = uint_to_uniform_float(r0) * scale + lower
-    r1 = uint_to_uniform_float(r1) * scale + lower
-    r2 = uint_to_uniform_float(r2) * scale + lower
-    r3 = uint_to_uniform_float(r3) * scale + lower
+        r0, r1, r2, r3 = tl.philox(philox_seed, c0, c1, zero, zero)
+        scale = upper - lower
+        r0 = uint_to_uniform_float(r0) * scale + lower
+        r1 = uint_to_uniform_float(r1) * scale + lower
+        r2 = uint_to_uniform_float(r2) * scale + lower
+        r3 = uint_to_uniform_float(r3) * scale + lower
 
     off_0 = tl.program_id(0) * BLOCK * 4 + tl.arange(0, BLOCK)
     off_1 = off_0 + BLOCK
     off_2 = off_1 + BLOCK
     off_3 = off_2 + BLOCK
-    _rrelu_with_noise_train_group(x_ptr, noise_ptr, out_ptr, off_0, r0, N)
-    _rrelu_with_noise_train_group(x_ptr, noise_ptr, out_ptr, off_1, r1, N)
-    _rrelu_with_noise_train_group(x_ptr, noise_ptr, out_ptr, off_2, r2, N)
-    _rrelu_with_noise_train_group(x_ptr, noise_ptr, out_ptr, off_3, r3, N)
+    _rrelu_with_noise_train_group(x_ptr, noise_ptr, out_ptr, off_0, r0, N, REUSE_NOISE)
+    _rrelu_with_noise_train_group(x_ptr, noise_ptr, out_ptr, off_1, r1, N, REUSE_NOISE)
+    _rrelu_with_noise_train_group(x_ptr, noise_ptr, out_ptr, off_2, r2, N, REUSE_NOISE)
+    _rrelu_with_noise_train_group(x_ptr, noise_ptr, out_ptr, off_3, r3, N, REUSE_NOISE)
 
 
 def _check_rrelu_with_noise_args(self, noise, lower, upper):

@@ -16,12 +16,16 @@
 import logging
 
 import torch
+import triton
 import vtc
 
 from flag_gems.ops.rrelu_with_noise import (
+    _UNROLL,
     _rrelu_with_noise_eval,
     _rrelu_with_noise_train,
+    _rrelu_with_noise_train_kernel,
 )
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.vtc import _BoundEntry, pointwise_vjp
 
 logger = logging.getLogger(__name__)
@@ -39,6 +43,12 @@ def rrelu_with_noise_backward(
     logger.debug("GEMS RRELU_WITH_NOISE_BACKWARD")
     if not training:
         return _inference(grad_output, input, lower, upper)
+    if (
+        input.is_contiguous()
+        and noise.is_contiguous()
+        and input.numel() <= torch.iinfo(torch.int32).max
+    ):
+        return _fused(grad_output, input, noise, lower, upper)
     return _sampled(grad_output, noise)
 
 
@@ -78,3 +88,28 @@ def _sampled(seed, noise):
             _entry=_BoundEntry(reverse, bindings),
         )
     return dx.view(noise.shape)
+
+
+def _fused(seed, x, noise, lower, upper):
+    """Replay the same four groups using the saved slopes, without RNG."""
+    n = x.numel()
+    dx = torch.zeros_like(x)
+    if n:
+        entry = _rrelu_with_noise_train_kernel
+        meta = {k: f({"N": n}) for k, f in entry.values.items()}
+        grid = (triton.cdiv(n, meta["BLOCK"] * _UNROLL),)
+        reverse = vtc.autodiff(entry.fn, fast_math=True, zeroed_grad_args=("x_ptr",))
+        with torch_device_fn.device(x.device):
+            reverse[grid](
+                vtc.Duplicated(x.resolve_neg(), dx),
+                vtc.Const(noise.resolve_neg()),
+                vtc.DuplicatedNoNeed.from_seed(seed.resolve_neg().contiguous()),
+                n,
+                float(lower),
+                float(upper),
+                0,
+                0,
+                REUSE_NOISE=True,
+                **meta,
+            )
+    return dx
