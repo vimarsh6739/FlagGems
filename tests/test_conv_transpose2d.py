@@ -534,6 +534,10 @@ def test_conv_transpose2d_noncontiguous_tensors_match_pytorch(
             *(17, 19, (3, 3), (2, 2), (1, 1), (0, 0), 1, (1, 1), False, torch.float32),
             id="stride2",
         ),
+        pytest.param(
+            *(17, 19, (3, 2), (2, 2), (1, 1), (0, 0), 1, (1, 1), False, torch.float32),
+            id="direct",
+        ),
     ],
 )
 def test_vtc_transpose2d(ci, co, k, st, pad, extra, groups, dl, bias, dtype):

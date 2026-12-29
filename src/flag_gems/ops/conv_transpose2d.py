@@ -1758,11 +1758,10 @@ def _conv_transpose2d_direct(
         triton.cdiv(output_channels, block_co),
         n_subgrids,
     )
-    if plan is not None:
-        raise NotImplementedError(
-            "Missing VTC derivative for _conv_transpose2d_direct_kernel"
-        )
-    _conv_transpose2d_direct_kernel[grid](
+    deconv_launch(
+        plan,
+        _conv_transpose2d_direct_kernel,
+        grid,
         input,
         weight,
         output,
