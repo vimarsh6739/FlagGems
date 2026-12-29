@@ -420,3 +420,28 @@ def test_nanmean_backward_dim(keepdim):
     utils.gems_assert_close(result, reference, torch.float32, equal_nan=True)
     # A randomly all-NaN slice has undefined (NaN) gradients on both sides.
     utils.gems_assert_close(inp.grad, ref_inp.grad, torch.float32, equal_nan=True)
+
+
+@pytest.mark.nanmean
+@pytest.mark.parametrize("shape,dim", [((7, 23), -1), ((13, 7, 9), (0, 2))])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_nanmean_vtc(shape, dim, dtype):
+    from flag_gems.ops.nanmean import nanmean_vtc
+
+    base = torch.randn(*shape, device=flag_gems.device, dtype=dtype)
+    base.view(-1)[::11] = float("nan")
+    x = base.transpose(0, -1).requires_grad_()
+    ref = x.detach().cpu().double().requires_grad_()
+    value = nanmean_vtc(x, dim=dim, keepdim=True, dtype=torch.float32)
+    expected = torch.nanmean(ref, dim=dim, keepdim=True)
+    torch.testing.assert_close(value.cpu(), expected.float())
+    g = torch.randn((*value.shape, 2), device=x.device)[..., 0]
+    before = g.clone()
+    for grad in (g, torch.zeros_like(g), g):
+        (dx,) = torch.autograd.grad(value, x, grad, retain_graph=True)
+        (want,) = torch.autograd.grad(
+            expected, ref, grad.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(dx.cpu(), want.to(dtype))
+    torch.testing.assert_close(x.cpu().double(), ref, equal_nan=True)
+    assert torch.equal(before, g)

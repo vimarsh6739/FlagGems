@@ -10,6 +10,11 @@ from flag_gems.ops.sum import sum_dim
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, pointwise_dynamic
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.vtc_reduce import (
+    compressed_vjp,
+    compression_order,
+    launch_reduction,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +128,7 @@ def _compute_dtype(dtype):
     return torch.float64 if dtype == torch.float64 else torch.float32
 
 
-def _nanmean_global(inp, *, dtype=None):
+def _nanmean_global(inp, *, dtype=None, _ctx=None):
     if dtype is None:
         dtype = inp.dtype
 
@@ -231,7 +236,7 @@ def nanmean_dim_inner_kernel(
     inp,
     out,
     M,
-    N,
+    N: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -251,7 +256,10 @@ def nanmean_dim_inner_kernel(
     rows = ext.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     row_mask = rows < M
     sum_acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=acc_dtype)
-    count_acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.int32)
+    # Count selected constants, so no gradient passes through a bit
+    # conversion. Keep the integer count exact up to and beyond 2**24.
+    count_dtype: tl.constexpr = tl.float32 if N <= 16777216 else tl.float64
+    count_acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=count_dtype)
 
     for start_n in range(0, N, BLOCK_N):
         cols = start_n + tl.arange(0, BLOCK_N)[None, :]
@@ -259,9 +267,11 @@ def nanmean_dim_inner_kernel(
         val = tl.load(inp + rows * N + cols, mask=mask, other=0.0).to(value_dtype)
         valid = mask & (val == val)
         sum_acc += tl.where(valid, val, 0.0)
-        count_acc += valid.to(tl.int32)
+        count_acc += tl.where(valid, 1.0, 0.0).to(count_dtype)
 
-    result = tl.sum(sum_acc, axis=1, dtype=acc_dtype) / tl.sum(count_acc, axis=1)
+    result = tl.sum(sum_acc, axis=1, dtype=acc_dtype) / tl.sum(count_acc, axis=1).to(
+        acc_dtype
+    )
     tl.store(out + rows, result[:, None], mask=row_mask)
 
 
@@ -301,7 +311,7 @@ def _squeeze_dims(result, dims):
     return result
 
 
-def nanmean_dim(inp, dim=None, keepdim=False, *, dtype=None):
+def nanmean_dim(inp, dim=None, keepdim=False, *, dtype=None, _ctx=None):
     logger.debug("GEMS NANMEAN_DIM")
     if dtype is None:
         dtype = inp.dtype
@@ -309,18 +319,18 @@ def nanmean_dim(inp, dim=None, keepdim=False, *, dtype=None):
     dims = _normalize_dims(dim, inp.ndim)
 
     if inp.ndim == 0:
-        return _nanmean_global(inp, dtype=dtype)
+        return _nanmean_global(inp, dtype=dtype, _ctx=_ctx)
 
     # dim=[] -> reduce all
     if len(dims) == 0:
-        result = _nanmean_global(inp, dtype=dtype)
+        result = _nanmean_global(inp, dtype=dtype, _ctx=_ctx)
         if keepdim:
             result = result.reshape([1] * inp.ndim)
         return result
 
     # full-dimensional reduction -> delegate to global
     if len(dims) == inp.ndim:
-        result = _nanmean_global(inp, dtype=dtype)
+        result = _nanmean_global(inp, dtype=dtype, _ctx=_ctx)
         if keepdim:
             result = result.reshape([1] * inp.ndim)
         return result
@@ -346,6 +356,8 @@ def nanmean_dim(inp, dim=None, keepdim=False, *, dtype=None):
         M = math.prod(shape[:dim])
         K = inp.numel() // (M * N)
     else:
+        if _ctx is not None:
+            _ctx.order = compression_order(inp, dims)
         inp = dim_compress(inp, dims)
         M = inp.numel() // N
         K = 1
@@ -361,8 +373,16 @@ def nanmean_dim(inp, dim=None, keepdim=False, *, dtype=None):
             block_m = min(8, triton.next_power_of_2(M))
             block_n = max(1, min(1024, triton.next_power_of_2(N)))
             grid = (triton.cdiv(M, block_m),)
-            nanmean_dim_inner_kernel[grid](
-                inp, out, M, N, BLOCK_M=block_m, BLOCK_N=block_n
+            launch_reduction(
+                _ctx,
+                nanmean_dim_inner_kernel,
+                grid,
+                inp,
+                out,
+                M,
+                N,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
             )
 
     out = out.reshape(shape)
@@ -556,3 +576,38 @@ def nanmean_out(inp, dim=None, keepdim=False, *, dtype=None, out=None):
     else:
         copy_(out, result)
     return out
+
+
+class _NanmeanVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim, dtype):
+        ctx.save_for_backward(inp)
+        ctx.order = None
+        ctx.launch = None
+        ctx.stages = None
+        y = nanmean_dim(inp, dim, keepdim, dtype=dtype, _ctx=ctx)
+        if inp.numel() and ctx.launch is None and ctx.stages is None:
+            raise NotImplementedError("Nanmean launch has no VTC rule")
+        return y
+
+    @staticmethod
+    def backward(ctx, seed):
+        (x,) = ctx.saved_tensors
+        if not x.numel():
+            return torch.empty_like(x), None, None, None
+
+        return compressed_vjp(ctx.launch, seed, x, ctx.order), None, None, None
+
+
+def nanmean_vtc(inp, dim=None, keepdim=False, *, dtype=None):
+    """Differentiate real means with finite cotangents and nonempty valid sets.
+
+    Autodiff masks the cotangent of a selected constant. PyTorch also
+    specifies behavior for a zero count and for nonfinite cotangents,
+    which are outside the domain of this comparison.
+    """
+    if not inp.is_floating_point() or (
+        dtype is not None and not dtype.is_floating_point
+    ):
+        raise TypeError("Expected a real floating-point reduction")
+    return _NanmeanVTC.apply(inp, dim, keepdim, dtype)
