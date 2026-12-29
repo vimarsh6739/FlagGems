@@ -290,3 +290,27 @@ def test_upsample_linear1d_backward_bfloat16_cancellation():
     )
 
     gems_assert_close(res_out, ref_out, dtype, atol=2e-2)
+
+
+@pytest.mark.upsample_linear1d_backward
+@pytest.mark.parametrize("corners", [True, False])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_upsample_linear1d_tail_vtc(corners, dtype):
+
+    x = torch.randn((2, 3, 7), device=flag_gems.device, dtype=dtype)
+    size = (13,)
+    ref = x.cpu().double().requires_grad_()
+    y = flag_gems.upsample_linear1d(x, size, corners)
+    expected = torch.nn.functional.interpolate(
+        ref, size, mode="linear", align_corners=corners
+    )
+    torch.testing.assert_close(y.cpu(), expected.to(dtype))
+    seed = torch.randn_like(y)
+    before = seed.clone()
+    for g in (seed, torch.zeros_like(seed), seed):
+        dx = flag_gems.upsample_linear1d_backward(g, size, x.shape, corners)
+        (gold,) = torch.autograd.grad(
+            expected, ref, g.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(dx.cpu(), gold.to(dtype))
+        assert torch.equal(seed, before)
