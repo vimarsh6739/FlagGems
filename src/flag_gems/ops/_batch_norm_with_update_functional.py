@@ -154,13 +154,13 @@ def _bn_stats_kernel(
     pmean_ptr,
     pm2_ptr,
     pcnt_ptr,
-    N,
-    L,
+    N: tl.constexpr,
+    L: tl.constexpr,
     sN,
     sC,
     sL,
     S,
-    NPS,
+    NPS: tl.constexpr,
     EXACT: tl.constexpr,
     SL1: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -176,20 +176,23 @@ def _bn_stats_kernel(
     acc = tl.zeros((BLOCK,), dtype=tl.float32)
     acc2 = tl.zeros((BLOCK,), dtype=tl.float32)
 
-    for n in range(n0, n1):
-        rowbase = c * sC + n * sN
-        for lb in range(0, lnum):
-            cols = lb * BLOCK + tl.arange(0, BLOCK)
-            if SL1:
-                offs = rowbase + cols
-            else:
-                offs = rowbase + cols * sL
-            if EXACT:
-                x = tl.load(x_ptr + offs).to(tl.float32)
-            else:
-                x = tl.load(x_ptr + offs, mask=cols < L, other=0.0).to(tl.float32)
-            acc += x
-            acc2 += x * x
+    # Keep a static trip count even for the last, partial batch shard.
+    for offset in range(0, NPS):
+        n = n0 + offset
+        if n < n1:
+            rowbase = c * sC + n * sN
+            for lb in range(0, lnum):
+                cols = lb * BLOCK + tl.arange(0, BLOCK)
+                if SL1:
+                    offs = rowbase + cols
+                else:
+                    offs = rowbase + cols * sL
+                if EXACT:
+                    x = tl.load(x_ptr + offs).to(tl.float32)
+                else:
+                    x = tl.load(x_ptr + offs, mask=cols < L, other=0.0).to(tl.float32)
+                acc += x
+                acc2 += x * x
 
     ssum = tl.sum(acc)
     sss = tl.sum(acc2)
@@ -219,15 +222,15 @@ def _bn_apply_kernel(
     rvar_out_ptr,
     w_ptr,
     b_ptr,
-    N,
-    L,
+    N: tl.constexpr,
+    L: tl.constexpr,
     sN,
     sC,
     sL,
     oN,
     oC,
     S,
-    NPS,
+    NPS: tl.constexpr,
     momentum,
     eps,
     HAS_RM: tl.constexpr,
@@ -287,25 +290,28 @@ def _bn_apply_kernel(
     n1 = tl.minimum(n0 + NPS, N)
     lnum = tl.cdiv(L, BLOCK)
 
-    for n in range(n0, n1):
-        ibase = c * sC + n * sN
-        obase = c * oC + n * oN
-        for lb in range(0, lnum):
-            cols = lb * BLOCK + tl.arange(0, BLOCK)
-            if SL1:
-                ioffs = ibase + cols
-            else:
-                ioffs = ibase + cols * sL
-            ooffs = obase + cols
-            if EXACT:
-                x = tl.load(x_ptr + ioffs).to(tl.float32)
-                y = (x - mu) * invstd * w + bb
-                tl.store(out_ptr + ooffs, y)
-            else:
-                m = cols < L
-                x = tl.load(x_ptr + ioffs, mask=m, other=0.0).to(tl.float32)
-                y = (x - mu) * invstd * w + bb
-                tl.store(out_ptr + ooffs, y, mask=m)
+    # Keep a static trip count even for the last, partial batch shard.
+    for offset in range(0, NPS):
+        n = n0 + offset
+        if n < n1:
+            ibase = c * sC + n * sN
+            obase = c * oC + n * oN
+            for lb in range(0, lnum):
+                cols = lb * BLOCK + tl.arange(0, BLOCK)
+                if SL1:
+                    ioffs = ibase + cols
+                else:
+                    ioffs = ibase + cols * sL
+                ooffs = obase + cols
+                if EXACT:
+                    x = tl.load(x_ptr + ioffs).to(tl.float32)
+                    y = (x - mu) * invstd * w + bb
+                    tl.store(out_ptr + ooffs, y)
+                else:
+                    m = cols < L
+                    x = tl.load(x_ptr + ioffs, mask=m, other=0.0).to(tl.float32)
+                    y = (x - mu) * invstd * w + bb
+                    tl.store(out_ptr + ooffs, y, mask=m)
 
 
 def _next_pow2(v):
@@ -574,17 +580,70 @@ class _FunctionalVTC(torch.autograd.Function):
         )
         inputs = (bind(point, dx), vtc.DuplicatedNoNeed.from_seed(seed))
         with torch_device_fn.device(x.device):
-            reverse = vtc.autodiff(
-                _bn_fused_kernel, fast_math=True, zeroed_grad_args=names
-            )
-            reverse[(c,)](
-                *inputs,
-                *tail,
-                *ctx.params,
-                **flags,
-                BLOCK=block,
-                EXACT=spatial % block == 0,
-            )
+            if c >= 16 or n * spatial <= 16384:
+                reverse = vtc.autodiff(
+                    _bn_fused_kernel, fast_math=True, zeroed_grad_args=names
+                )
+                reverse[(c,)](
+                    *inputs,
+                    *tail,
+                    *ctx.params,
+                    **flags,
+                    BLOCK=block,
+                    EXACT=spatial % block == 0,
+                )
+            else:
+                # Recompute only the original partials, locally in the
+                # backward. No intermediate tensor survives the forward.
+                shards = min(n, max(1, 64 // c))
+                batch = triton.cdiv(n, shards)
+                shards = triton.cdiv(n, batch)
+                grid = (c * shards,)
+                parts = [
+                    torch.empty(grid, dtype=torch.float32, device=x.device)
+                    for _ in range(3)
+                ]
+                p, q, count = parts
+                meta = dict(
+                    BLOCK=block, EXACT=spatial % block == 0, SL1=True, num_warps=1
+                )
+                extents = (n, spatial, *point.stride(), shards, batch)
+                _bn_stats_kernel[grid](point, *parts, *extents, **meta)
+                dp, dq = (torch.zeros_like(t) if need[0] else None for t in (p, q))
+                zeros = names + (("pmean_ptr", "pm2_ptr") if need[0] else ())
+                apply = vtc.autodiff(
+                    _bn_apply_kernel, fast_math=True, zeroed_grad_args=zeros
+                )
+                tile = min(2048, block)
+                apply[grid](
+                    *inputs,
+                    bind(p, dp),
+                    bind(q, dq),
+                    bind(count),
+                    *tail,
+                    shards,
+                    batch,
+                    *ctx.params,
+                    **flags,
+                    BLOCK=tile,
+                    EXACT=spatial % tile == 0,
+                    BS=_next_pow2(shards),
+                )
+                if need[0]:
+                    # dx already includes the direct use of x by apply.
+                    stats = vtc.autodiff(
+                        _bn_stats_kernel,
+                        fast_math=True,
+                        saved_output_args=("pmean_ptr", "pm2_ptr", "pcnt_ptr"),
+                    )
+                    stats[grid](
+                        bind(point, dx),
+                        bind(p, dp),
+                        bind(q, dq),
+                        bind(count),
+                        *extents,
+                        **meta,
+                    )
         result = tuple(
             g.to(t.dtype) if g is not None else None for t, g in zip(values, grads)
         )
@@ -601,8 +660,7 @@ def _batch_norm_with_update_functional_vtc(
     eps=1e-5,
 ):
     """Return the original state outputs and preserve both input estimates."""
-    if input.shape[1] < 16 and input.numel() > 16384 * input.shape[1]:
-        raise NotImplementedError("Expected the fused normalization kernel")
+
     return _FunctionalVTC.apply(
         input, weight, bias, running_mean, running_var, momentum, eps
     )

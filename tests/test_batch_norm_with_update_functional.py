@@ -259,7 +259,7 @@ def test_batch_norm_with_update_functional_no_running_stats(shape, dtype, affine
     utils.gems_assert_close(res_running_var_out, ref_running_var_out, dtype)
 
 
-@pytest.mark.parametrize("shape", [(3, 5, 73)])
+@pytest.mark.parametrize("shape", [(3, 5, 73), (17, 5, 1027)])
 @pytest.mark.parametrize("affine", [True, False])
 def test_vtc_functional_update(shape, affine):
     from flag_gems.ops._batch_norm_with_update_functional import (
