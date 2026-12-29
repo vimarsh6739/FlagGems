@@ -103,6 +103,20 @@ def roll_backward(grad: torch.Tensor, shifts, dims=None) -> torch.Tensor:
                 seed.stride(d),
                 BLOCK=block,
             )
+        sizes = [seed.shape[d] for d in active]
+        strides = [seed.stride(d) for d in active]
+        distances = [shifts_by_axis[d] for d in active]
+        return linear_vjp(
+            _roll_multi_dim_kernel.jit_function,
+            (triton.cdiv(n, 1024),),
+            seed,
+            seed.new_zeros(seed.shape),
+            n,
+            *_multi_args(sizes, strides, distances),
+            DIMS=len(sizes),
+            BLOCK=1024,
+        )
+    # The original CPU, high-rank and complex operators do not use Triton.
     inverse_shifts = tuple(-shift for shift in reversed(_as_tuple(shifts)))
     inverse_dims = None
     if dims is not None and not _is_empty_sequence(dims):
@@ -436,6 +450,15 @@ def _launch_roll_single_dim_kernel(
     )
 
 
+def _multi_args(sizes, strides, shifts):
+    columns = zip(
+        _pad_right(sizes, MAX_DIMS, 1),
+        _pad_right(strides, MAX_DIMS, 0),
+        _pad_right(shifts, MAX_DIMS, 0),
+    )
+    return tuple(item for row in columns for item in row)
+
+
 def _launch_roll_multi_dim_kernel(
     inp: torch.Tensor,
     out: torch.Tensor,
@@ -447,30 +470,13 @@ def _launch_roll_multi_dim_kernel(
         return
 
     numel = out.numel()
-    size_values = _pad_right(sizes, MAX_DIMS, 1)
-    stride_values = _pad_right(strides, MAX_DIMS, 0)
-    shift_values = _pad_right(shifts, MAX_DIMS, 0)
     block = 1024
     grid = lambda meta: (triton.cdiv(numel, meta["BLOCK"]),)
     _roll_multi_dim_kernel[grid](
         inp,
         out,
         numel,
-        size_values[0],
-        stride_values[0],
-        shift_values[0],
-        size_values[1],
-        stride_values[1],
-        shift_values[1],
-        size_values[2],
-        stride_values[2],
-        shift_values[2],
-        size_values[3],
-        stride_values[3],
-        shift_values[3],
-        size_values[4],
-        stride_values[4],
-        shift_values[4],
+        *_multi_args(sizes, strides, shifts),
         DIMS=len(sizes),
         BLOCK=block,
     )

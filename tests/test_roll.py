@@ -309,6 +309,7 @@ def test_roll_backward_single_kernel():
         assert name and "_roll_dense" in name.lower(), tasks
         launches = [(name, 1)]
     else:
+        torch.autograd.grad(out, inp, grad, retain_graph=True)
         with profile(activities=[ProfilerActivity.CUDA]) as prof:
             torch.autograd.grad(out, inp, grad)
             flag_gems.runtime.torch_device_fn.synchronize()
@@ -320,7 +321,16 @@ def test_roll_backward_single_kernel():
         ]
     kernels = [item for item in launches if "roll" in item[0].lower()]
     assert len(kernels) == 1 and kernels[0][1] == 1, launches
-    assert sum(count for _, count in launches) == 1, launches
+    if flag_gems.vendor_name == "nvidia":
+        # Count every launch. The zero evaluation point and fresh shadow
+        # are separate from the one generated arithmetic kernel.
+        assert "revdiffe_roll_multi_dim_kernel" in kernels[0][0]
+        assert (
+            sum(count for name, count in launches if "FillFunctor" in name) == 2
+        ), launches
+        assert sum(count for _, count in launches) == 3, launches
+    else:
+        assert sum(count for _, count in launches) == 1, launches
 
 
 @pytest.mark.roll
@@ -471,7 +481,12 @@ def test_roll_ascend_tile_boundaries(shape, step, shifts, dims):
 @pytest.mark.roll_backward
 @pytest.mark.parametrize(
     "shape,shifts,dims",
-    [((37, 113), 7, None), ((1024, 1025), 37, -1), ((13, 19, 7), -43, 1)],
+    [
+        ((37, 113), 7, None),
+        ((1024, 1025), 37, -1),
+        ((13, 19, 7), -43, 1),
+        ((3, 17, 29), (3, -2, 7), (2, 0, 2)),
+    ],
 )
 def test_roll_vtc_repeated_seed(shape, shifts, dims):
     x = torch.randn(shape, device=flag_gems.device, requires_grad=True)
