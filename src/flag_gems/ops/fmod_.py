@@ -79,13 +79,19 @@ def fmod_ts(x, y):
     return tl.where(tl_extra_shim.isinf(yf), xf, result).to(dtype)
 
 
-@pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "DEFAULT")])
+@pointwise_dynamic(
+    is_tensor=[False, True, False],
+    dtypes=[None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "DEFAULT")],
+)
 @triton.jit
-def fmod_st(x, y):
+def fmod_st(x, y, PORTABLE: tl.constexpr):
     """fmod for scalar-tensor"""
     if y.dtype.is_int():
         return x % y
     dtype = x.dtype
+    if PORTABLE:
+        return _fmod_reduction(x.to(tl.float32), y.to(tl.float32)).to(dtype)
     result = _fmod(x.to(tl.float32), y.to(tl.float32))
     return result.to(dtype)
 
@@ -106,7 +112,7 @@ def fmod(A, B):
     elif isinstance(A, torch.Tensor):
         return fmod_ts(A, B)
     elif isinstance(B, torch.Tensor):
-        return fmod_st(A, B)
+        return fmod_st(A, B, False)
     else:
         # Both scalar
         return torch.tensor(A % B)
@@ -145,3 +151,10 @@ def tensor_vjp(grad, x, y, needs=(True, True)):
         for i, g in zip(active, parts):
             results[i] = sum_to_size(g, y.shape) if i and y.shape != g.shape else g
     return tuple(results)
+
+
+def divisor_vjp(grad, scalar, y):
+    """Differentiate the scalar-dividend form only with respect to the tensor."""
+    from flag_gems.utils.vtc import pointwise_vjp
+
+    return pointwise_vjp(fmod_st, grad, scalar, y, True, active=(1,))[0]

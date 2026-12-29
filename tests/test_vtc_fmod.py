@@ -99,3 +99,9 @@ def test_vtc_fmod_ts(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_fmod_inplace(dtype):
     _check("fmod_inplace", dtype)
+
+
+@pytest.mark.fmod
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_fmod_st(dtype):
+    _check("fmod_st", dtype)
