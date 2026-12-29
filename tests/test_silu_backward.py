@@ -517,3 +517,57 @@ def test_double_precision_gradcheck_and_gradgradcheck():
     ).requires_grad_()
     assert torch.autograd.gradcheck(flag_gems.silu, (x,))
     assert torch.autograd.gradgradcheck(flag_gems.silu, (x,))
+
+
+@pytest.mark.silu_backward
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+def test_silu_vtc_signed_seeds(dtype):
+    from flag_gems.ops.silu import silu, silu_primal_vjp
+
+    x = torch.linspace(-3.0, 3.0, 517, device=flag_gems.device, dtype=dtype)
+    x[0:4] = torch.tensor([0.0, 1e-4, -1e-4, 0.25], device=x.device, dtype=dtype)
+
+    a = x.detach().cpu().double().requires_grad_()
+    ref = torch.nn.functional.silu(a)
+    y = silu(x)
+    torch.testing.assert_close(y.cpu(), ref.to(dtype))
+    before = x.clone()
+    dy = torch.randn_like(y)
+    old = dy.clone()
+    for g in (dy, torch.zeros_like(dy), dy):
+        actual = silu_primal_vjp(g, x)
+        (gold,) = torch.autograd.grad(ref, a, g.double().cpu(), retain_graph=True)
+        torch.testing.assert_close(actual.cpu(), gold.to(dtype))
+    assert torch.equal(x, before) and torch.equal(dy, old)
+
+
+@pytest.mark.silu_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_silu_vtc_near_zero_and_extremes(dtype):
+    x = torch.tensor(
+        [
+            0.0,
+            1e-6,
+            -1e-6,
+            1e-4,
+            -1e-4,
+            0.001,
+            -0.001,
+            0.01,
+            -0.01,
+            1.0,
+            2.0,
+            -100.0,
+            100.0,
+        ],
+        device=flag_gems.device,
+        dtype=dtype,
+        requires_grad=True,
+    )
+    g = torch.linspace(-1.5, 1.75, x.numel(), device=x.device, dtype=dtype)
+    ref = x.detach().cpu().double().requires_grad_()
+    (actual,) = torch.autograd.grad(flag_gems.silu(x), x, g)
+    (gold,) = torch.autograd.grad(torch.nn.functional.silu(ref), ref, g.cpu().double())
+    torch.testing.assert_close(actual.cpu(), gold.to(dtype))

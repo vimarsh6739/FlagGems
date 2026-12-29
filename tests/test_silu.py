@@ -452,6 +452,7 @@ def _forbid_silu_launch(monkeypatch):
 
     monkeypatch.setattr(module, "silu_forward", forbid_launch)
     monkeypatch.setattr(module, "_silu_pointwise_silu_backward", forbid_launch)
+    monkeypatch.setattr(module, "silu_primal_vjp", forbid_launch)
 
 
 @pytest.mark.silu
@@ -566,7 +567,7 @@ def _track_silu_triton(monkeypatch):
     module = importlib.import_module("flag_gems.ops.silu")
     calls = {"forward": 0, "backward": 0}
     orig_forward = module.silu_forward
-    orig_backward = module._silu_pointwise_silu_backward
+    orig_backward = module.silu_primal_vjp
 
     def tracked_forward(*args, **kwargs):
         calls["forward"] += 1
@@ -576,8 +577,9 @@ def _track_silu_triton(monkeypatch):
         calls["backward"] += 1
         return orig_backward(*args, **kwargs)
 
+    tracked_forward.materialize = orig_forward.materialize
     monkeypatch.setattr(module, "silu_forward", tracked_forward)
-    monkeypatch.setattr(module, "_silu_pointwise_silu_backward", tracked_backward)
+    monkeypatch.setattr(module, "silu_primal_vjp", tracked_backward)
     return calls
 
 

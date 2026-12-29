@@ -22,6 +22,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.triton_lang_extension import div_rn
+from flag_gems.utils.vtc import pack_operand, pointwise_vjp
 
 exp = tl_extra_shim.exp
 
@@ -182,6 +183,13 @@ def silu_backward_out(grad_output, self, *, grad_input):
     return _out(grad_output, self, grad_input)
 
 
+def silu_primal_vjp(seed, x):
+    """Real out-of-place autograd path. The independent ATen operator
+    also accepts integral arguments, mixed dtypes and explicit destinations.
+    """
+    return pointwise_vjp(silu_forward, pack_operand(seed), pack_operand(x))[0]
+
+
 class PointwiseBackwardFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x):
@@ -193,7 +201,7 @@ class PointwiseBackwardFunction(torch.autograd.Function):
         (x,) = ctx.saved_tensors
         if torch.is_grad_enabled():
             return _SiluGradient.apply(grad, x)
-        return _silu_pointwise_silu_backward(grad, x)
+        return silu_primal_vjp(grad, x)
 
 
 class _SiluGradient(torch.autograd.Function):
@@ -202,7 +210,7 @@ class _SiluGradient(torch.autograd.Function):
     @staticmethod
     def forward(ctx, grad, x):
         ctx.save_for_backward(grad, x)
-        return _silu_pointwise_silu_backward(grad, x)
+        return silu_primal_vjp(grad, x)
 
     @staticmethod
     @torch.autograd.function.once_differentiable
@@ -308,12 +316,13 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def silu_forward(x):
-    if x.dtype == tl.float64:
-        return x * div_rn(tl.full(x.shape, 1.0, x.dtype), 1.0 + exp(-x))
-    else:
-        x_fp32 = x.to(tl.float32)
-        y = tl.fdiv(x_fp32, (1.0 + tl.exp(-x_fp32)))
-        return y
+    # Use equivalent sigmoid forms on the two half-lines. The argument
+    # of exp is non-positive, avoiding overflow in reverse for x=-100.
+    dtype: tl.constexpr = tl.float64 if x.dtype == tl.float64 else tl.float32
+    z = x.to(dtype)
+    negative = z < 0.0
+    e = tl.exp(tl.where(negative, z, -z))
+    return z * (tl.where(negative, e, 1.0) / (1.0 + e))
 
 
 try:
@@ -346,17 +355,14 @@ def _silu_graph_fake(inp):
 
 @torch.library.custom_op("flag_gems::_silu_backward_graph_v1", mutates_args=())
 def _silu_backward_graph(grad_output: torch.Tensor, self: torch.Tensor) -> torch.Tensor:
-    return _silu_pointwise_silu_backward(grad_output, self)
+    return silu_primal_vjp(grad_output, self)
 
 
 @_silu_backward_graph.register_fake
 def _silu_backward_graph_fake(grad_output, self):
     dtype = torch.promote_types(grad_output.dtype, self.dtype)
     task_shape = torch.broadcast_shapes(grad_output.shape, self.shape)
-    if grad_output.shape == task_shape:
-        return torch.empty_like(grad_output, dtype=dtype)
-    if self.shape == task_shape:
-        return torch.empty_like(self, dtype=dtype)
+    # The rank-one pullback always returns packed gradients.
     return torch.empty(task_shape, dtype=dtype, device=grad_output.device)
 
 
