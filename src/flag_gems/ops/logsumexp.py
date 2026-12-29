@@ -131,6 +131,7 @@ def logsumexp_kernel_inner(
     N: tl.constexpr,
     TILE_N: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
+    stabilizer_ptr=None,
 ):
     """Kernel for logsumexp when reduction dimension is the innermost."""
     pid_m = ext.program_id(0)
@@ -140,7 +141,15 @@ def logsumexp_kernel_inner(
         input_ptrs = input_ptr + offset
         mask = n_offsets < N
         inp = tl.load(input_ptrs, mask=mask, other=-float("inf")).to(tl.float32)
-        m = tl.max(inp, axis=0)
+        # The log-sum-exp value is independent of the finite shift.
+        # Reusing the same input as a passive stabilizer in reverse avoids
+        # subtracting almost equal adjoints at a winning lane.
+        shift_values = inp
+        if stabilizer_ptr is not None:
+            shift_values = tl.load(
+                stabilizer_ptr + offset, mask, other=-float("inf")
+            ).to(tl.float32)
+        m = tl.max(shift_values, axis=0)
         # Handle case where all inputs are -inf
         safe_m = tl.where(m == float("-inf"), 0.0, m)
         e = tl.exp(inp - safe_m)
@@ -161,7 +170,12 @@ def logsumexp_kernel_inner(
             inp = tl.load(input_ptr + n_offsets, mask=mask, other=-float("inf")).to(
                 tl.float32
             )
-            m_new = tl.maximum(m, inp)
+            shift_values = inp
+            if stabilizer_ptr is not None:
+                shift_values = tl.load(
+                    stabilizer_ptr + pid_m * N + n_offsets, mask, other=-float("inf")
+                ).to(tl.float32)
+            m_new = tl.maximum(m, shift_values)
             all_neg_inf = m_new == float("-inf")
             z = tl.where(all_neg_inf, z, z * tl.exp(m - m_new) + tl.exp(inp - m_new))
             m = m_new
@@ -644,6 +658,8 @@ def _logsumexp_axis_vjp(
         for key, rule in primal.fn.values.items():
             params[key] = meta[key] = rule(params)
         grid = (m, triton.cdiv(k, meta.get("TILE_K", 1)), 1)
+        if primal is logsumexp_kernel_inner:
+            meta["stabilizer_ptr"] = vtc.Const(x)
         reverse = vtc.autodiff(
             fn,
             fast_math=True,

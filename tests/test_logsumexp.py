@@ -359,3 +359,22 @@ def test_logsumexp_vtc_rounded_result(dtype):
     assert actual[0].isnan().all() and want[0].isnan().all()
     torch.testing.assert_close(y.cpu(), ref.to(dtype))
     torch.testing.assert_close(actual.cpu(), want.to(dtype), equal_nan=True)
+
+
+@pytest.mark.logsumexp
+def test_logsumexp_vtc_wide_cancellation():
+    from flag_gems.ops.logsumexp import logsumexp_vtc
+
+    generator = torch.Generator().manual_seed(42)
+    x = torch.randn((32, 4096), generator=generator)
+    g = torch.randn((32,), generator=torch.Generator().manual_seed(43))
+    ref = x.double().requires_grad_()
+    target = torch.logsumexp(ref, 1)
+    (want,) = torch.autograd.grad(target, ref, g.double())
+    inp = x.to(flag_gems.device).requires_grad_()
+    actual = logsumexp_vtc(inp, 1)
+    (dx,) = torch.autograd.grad(actual, inp, g.to(inp.device))
+    torch.testing.assert_close(actual.cpu().double(), target, rtol=3e-6, atol=0)
+    error = (dx.cpu().double() - want).abs()
+    assert error.max() <= want.abs().max() * 1e-5
+    assert error.norm() <= want.norm() * 3e-6
