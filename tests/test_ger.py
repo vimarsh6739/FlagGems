@@ -487,3 +487,37 @@ def test_ger_non_tensor_operand():
         flag_gems.ger(inp, 3.0)
     with pytest.raises(TypeError):
         flag_gems.ger(3.0, inp)
+
+
+@pytest.mark.ger
+@pytest.mark.parametrize("dtype", [torch.float32])
+@pytest.mark.parametrize("needs", [(True, True), (True, False), (False, True)])
+def test_ger_vtc_strided(dtype, needs):
+    a, b = (
+        torch.randn((n, 2), device=flag_gems.device, dtype=dtype)[:, 1].requires_grad_(
+            need
+        )
+        for n, need in zip((67, 73), needs)
+    )
+    y = flag_gems.ger(a, b)
+    wide = torch.complex128 if dtype.is_complex else torch.float64
+    refs = [x.detach().cpu().to(wide).requires_grad_(x.requires_grad) for x in (a, b)]
+    target = torch.outer(*refs)
+    torch.testing.assert_close(y.cpu(), target.to(dtype))
+    g = torch.randn_like(y).conj()
+    before = g.clone()
+    for seed in (g, torch.zeros_like(g), g):
+        got = torch.autograd.grad(
+            y, [x for x in (a, b) if x.requires_grad], seed, retain_graph=True
+        )
+        expected = torch.autograd.grad(
+            target,
+            [x for x in refs if x.requires_grad],
+            seed.cpu().to(wide),
+            retain_graph=True,
+        )
+        for actual, want in zip(got, expected):
+            torch.testing.assert_close(
+                actual.cpu(), want.to(dtype), atol=1e-5, rtol=1e-5
+            )
+    assert torch.equal(g, before)

@@ -37,6 +37,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_outer import product_launch
+
 logger = logging.getLogger(__name__)
 
 _FP8_DTYPES = (
@@ -144,76 +146,6 @@ def _ger_complex64_kernel(
 
 
 @triton.jit
-def _ger_bwd_a(
-    g_ptr,
-    b_ptr,
-    o_ptr,
-    M,
-    N,
-    sgm,
-    sgn,
-    sb,
-    so,
-    HIGH: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-):
-    """dself[i] = sum_j g[i, j] * vec2[j]  (real dtypes)."""
-    pid = tl.program_id(0)
-    offs_m = pid * BLOCK_M + tl.arange(0, BLOCK_M)
-    mask_m = offs_m < M
-    adt = tl.float64 if HIGH else tl.float32
-    acc = tl.zeros((BLOCK_M,), dtype=adt)
-    for r0 in range(0, N, BLOCK_R):
-        offs_r = r0 + tl.arange(0, BLOCK_R)
-        mask_r = offs_r < N
-        g = tl.load(
-            g_ptr + offs_m[:, None] * sgm + offs_r[None, :] * sgn,
-            mask=mask_m[:, None] & mask_r[None, :],
-            other=0.0,
-        )
-        bv = tl.load(b_ptr + offs_r * sb, mask=mask_r, other=0.0)
-        prod = g * bv[None, :]
-        acc += tl.sum(prod.to(adt), axis=1)
-    tl.store(o_ptr + offs_m * so, acc.to(o_ptr.dtype.element_ty), mask=mask_m)
-
-
-@triton.jit
-def _ger_bwd_b(
-    g_ptr,
-    a_ptr,
-    o_ptr,
-    M,
-    N,
-    sgm,
-    sgn,
-    sa,
-    so,
-    HIGH: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-):
-    """dvec2[j] = sum_i g[i, j] * self[i]  (real dtypes)."""
-    pid = tl.program_id(0)
-    offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
-    mask_n = offs_n < N
-    adt = tl.float64 if HIGH else tl.float32
-    acc = tl.zeros((BLOCK_N,), dtype=adt)
-    for r0 in range(0, M, BLOCK_R):
-        offs_r = r0 + tl.arange(0, BLOCK_R)
-        mask_r = offs_r < M
-        g = tl.load(
-            g_ptr + offs_r[:, None] * sgm + offs_n[None, :] * sgn,
-            mask=mask_r[:, None] & mask_n[None, :],
-            other=0.0,
-        )
-        av = tl.load(a_ptr + offs_r * sa, mask=mask_r, other=0.0)
-        prod = g * av[:, None]
-        acc += tl.sum(prod.to(adt), axis=0)
-    tl.store(o_ptr + offs_n * so, acc.to(o_ptr.dtype.element_ty), mask=mask_n)
-
-
-@triton.jit
 def _ger_bwd_a_c64(
     g_ptr,
     b_ptr,
@@ -296,7 +228,7 @@ def _forward_config(itemsize, M, N):
     return _BLOCK_M, _BLOCK_N, 4
 
 
-def _launch(a, b, out):
+def _launch(a, b, out, *, needs=None):
     M = a.shape[0]
     N = b.shape[0]
     if out.is_complex():
@@ -325,7 +257,10 @@ def _launch(a, b, out):
             grid = (triton.cdiv(N, bn), triton.cdiv(M, bm))
         else:
             grid = (triton.cdiv(M, bm), triton.cdiv(N, bn))
-        _ger_kernel[grid](
+        result = product_launch(
+            _ger_kernel,
+            grid,
+            needs,
             a,
             b,
             out,
@@ -341,13 +276,14 @@ def _launch(a, b, out):
             SWIZZLE=swizzle,
             num_warps=nw,
         )
+        if needs is not None:
+            return result
     return out
 
 
 def _backward(a, b, grad_out, da, db):
     M = a.shape[0]
     N = b.shape[0]
-    high = a.dtype == torch.float64
     if a.is_complex():
         gv = torch.view_as_real(grad_out)
         av = torch.view_as_real(a)
@@ -378,35 +314,6 @@ def _backward(a, b, grad_out, da, db):
             BLOCK_N=_BLOCK_M,
             BLOCK_R=_BLOCK_R,
         )
-    else:
-        _ger_bwd_a[(triton.cdiv(M, _BLOCK_M),)](
-            grad_out,
-            b,
-            da,
-            M,
-            N,
-            grad_out.stride(0),
-            grad_out.stride(1),
-            b.stride(0),
-            da.stride(0),
-            HIGH=high,
-            BLOCK_M=_BLOCK_M,
-            BLOCK_R=_BLOCK_R,
-        )
-        _ger_bwd_b[(triton.cdiv(N, _BLOCK_M),)](
-            grad_out,
-            a,
-            db,
-            M,
-            N,
-            grad_out.stride(0),
-            grad_out.stride(1),
-            a.stride(0),
-            db.stride(0),
-            HIGH=high,
-            BLOCK_N=_BLOCK_M,
-            BLOCK_R=_BLOCK_R,
-        )
     return da, db
 
 
@@ -423,6 +330,15 @@ class _Ger(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         a, b = ctx.saved_tensors
+        if not a.is_complex():
+            dtype = torch.float64 if a.dtype == torch.float64 else torch.float32
+            grads = _launch(
+                a.contiguous().to(dtype),
+                b.contiguous().to(dtype),
+                grad_out.resolve_neg().contiguous().to(dtype),
+                needs=ctx.needs_input_grad,
+            )
+            return tuple(g.to(a.dtype) if g is not None else None for g in grads)
         da = torch.empty(a.shape, dtype=a.dtype, device=a.device)
         db = torch.empty(b.shape, dtype=b.dtype, device=b.device)
         g = grad_out.contiguous()
