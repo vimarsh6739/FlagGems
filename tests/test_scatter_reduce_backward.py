@@ -834,3 +834,40 @@ def test_vtc_scalar_scatter_reduce(include, reduce, values):
         want = torch.autograd.grad(ref, (x, s), g.cpu().double(), retain_graph=True)
         assert all(torch.equal(d.cpu(), w.float()) for d, w in zip(dx, want))
         assert g.item() == v
+
+
+@pytest.mark.scatter_reduce_backward
+@pytest.mark.parametrize("include", [True, False])
+@pytest.mark.parametrize("nx,ns", [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("reduce,n,k", [("prod", 37, 29)])
+def test_vtc_scatter_reduce_rows(include, nx, ns, reduce, n, k):
+    from flag_gems.ops.scatter_reduce import scatter_reduce_vtc
+
+    a = torch.rand((5, n), device=flag_gems.device) * 0.5 + 0.75
+    b = torch.rand((5, k), device=a.device) * 0.5 + 0.75
+    idx = torch.arange(k, device=a.device).remainder(k // 3).repeat(5, 1)
+    # Unselected output columns, single and multiple zero factors.
+    a[:, 0] = 0
+    b[:, 1:3] = 0
+    b[:, 2 + k // 3] = 0
+    a.requires_grad_(nx)
+    b.requires_grad_(ns)
+    y = scatter_reduce_vtc(a, 1, idx, b, reduce, include_self=include)
+    x, s = (t.detach().cpu().double().requires_grad_(t.requires_grad) for t in (a, b))
+    ref = x.scatter_reduce(1, idx.cpu(), s, reduce, include_self=include)
+    torch.testing.assert_close(y.cpu(), ref.float(), rtol=3e-6, atol=1e-7)
+    original = torch.randn_like(a)
+    for v in (original, torch.zeros_like(a), -original, original):
+        saved = v.clone()
+        got = torch.autograd.grad(
+            y, [t for t in (a, b) if t.requires_grad], v, retain_graph=True
+        )
+        want = torch.autograd.grad(
+            ref,
+            [t for t in (x, s) if t.requires_grad],
+            v.cpu().double(),
+            retain_graph=True,
+        )
+        for d, w in zip(got, want):
+            torch.testing.assert_close(d.cpu(), w.float(), rtol=3e-6, atol=1e-7)
+        assert torch.equal(v, saved)

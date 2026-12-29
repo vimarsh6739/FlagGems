@@ -3236,7 +3236,8 @@ class _ScatterReduceVTC(torch.autograd.Function):
                 include_self=include,
             )
             return restore_scalar_layout(y, x)
-
+        if route in ("gather",):
+            return _scatter_reduce_rowwise(x, index, src, reduce, include, route)
         raise NotImplementedError(route)
 
     @staticmethod
@@ -3269,7 +3270,30 @@ class _ScatterReduceVTC(torch.autograd.Function):
                 names = ("X", "S")
                 args = (1, point, positions, source, seed, reduce, include)
                 grid = (1,)
-
+            elif route == "gather":
+                entry = scatter_reduce_row_gather_kernel
+                names = ("inp_ptr", "src_ptr")
+                rows, n = x.shape
+                nr, k = index.shape
+                out_block = 16
+                tiles = triton.cdiv(n, out_block)
+                grid = _rowwise_grid(rows * tiles)
+                args = (
+                    point,
+                    positions,
+                    source,
+                    seed,
+                    rows,
+                    nr,
+                    n,
+                    k,
+                    src.shape[1],
+                    tiles,
+                    _ROWWISE_REDUCE_IDS[reduce],
+                    include,
+                    out_block,
+                    triton.next_power_of_2(k),
+                )
             else:
                 raise NotImplementedError(route)
             zeroed = tuple(n for n, needed in zip(names, (nx, ns)) if needed)
@@ -3289,7 +3313,13 @@ def scatter_reduce_vtc(inp, dim, index, src, reduce, *, include_self=True):
             raise NotImplementedError("ATen tie convention with an excluded base")
         route = "scalar"
     else:
-        raise NotImplementedError("Expected scalar scatter reduce")
+        route = _select_rowwise_strategy(
+            inp, dim, index, src, reduce, include_self, None
+        )
+        if not (route == "gather" and reduce == "prod"):
+            raise NotImplementedError(
+                f"Unsupported scatter_reduce specialization {route} {reduce}"
+            )
     return _ScatterReduceVTC.apply(inp, index, src, dim, reduce, include_self, route)
 
 
