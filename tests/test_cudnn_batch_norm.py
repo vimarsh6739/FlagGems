@@ -476,7 +476,8 @@ def test_cudnn_batch_norm_out_fast_path(shape, dtype):
 
 
 @pytest.mark.parametrize(
-    "shape,training,dtype", [((3, 5, 2, 17), False, torch.float32)]
+    "shape,training,dtype",
+    [((3, 5, 2, 17), False, torch.float32), ((3, 5, 2, 17), False, torch.float64)],
 )
 @pytest.mark.parametrize("layout", ["contiguous", "channels_last"])
 def test_vtc_cudnn_batch_norm(shape, training, dtype, layout):
