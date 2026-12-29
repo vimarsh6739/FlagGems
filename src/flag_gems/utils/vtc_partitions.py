@@ -54,3 +54,83 @@ def block_vjp(
                 num_warps=8 if tile > 2048 else 4,
             )
     return dx
+
+
+def rows_vjp(grad, x, y, reduce, scan, final, sms, tile, *, product):
+    """Differentiate the reduction, prefix and row scan with a shared input."""
+    n = x.shape[-1]
+    if (
+        n <= 16384
+        or x.shape != grad.shape
+        or x.shape != y.shape
+        or x.dtype != torch.float32
+    ):
+        raise ValueError("Expected matching wide FP32 rows")
+    if (
+        x.device != y.device
+        or x.device != grad.device
+        or x.dtype != grad.dtype
+        or y.dtype != x.dtype
+    ):
+        raise ValueError(
+            "Expected product and seed on the input device with matching dtype"
+        )
+    rows = x.numel() // n
+    ntiles = triton.cdiv(n, tile)
+    programs = min(ntiles, 4 * sms)
+    steps = triton.cdiv(ntiles, programs)
+    warps = 8 if tile > 2048 else 4
+    p = x.contiguous().view(rows, n)
+    dx = torch.zeros_like(p)
+    if not rows:
+        return dx.view(x.shape)
+    grid = (rows, programs, 1)
+    roots = (rows, 1, 1)
+    width = triton.next_power_of_2(programs)
+    totals = x.new_zeros((rows, programs))
+    prefix = torch.zeros_like(totals)
+    dp = torch.zeros_like(prefix)
+    db = torch.zeros_like(totals)
+    with torch_device_fn.device(x.device):
+        # The additive chain is linear and needs no replay.
+        if product:
+            reduce[grid](p, totals, n, steps, tile, num_warps=warps)
+            scan[roots](totals, prefix, programs, width, num_warps=warps)
+        tail = vtc.autodiff(
+            final,
+            fast_math=True,
+            zeroed_grad_args=("in_ptr", final.arg_names[1]),
+            saved_output_args=("out_ptr",) if product else (),
+        )
+        seed = grad.resolve_neg().contiguous()
+        out = (
+            vtc.Duplicated(y.contiguous(), seed)
+            if product
+            else vtc.DuplicatedNoNeed.from_seed(seed)
+        )
+        tail[grid](
+            vtc.Duplicated(p, dx),
+            vtc.Duplicated(prefix, dp),
+            out,
+            n,
+            programs,
+            steps,
+            tile,
+            num_warps=warps,
+        )
+        root = vtc.autodiff(
+            scan,
+            fast_math=True,
+            zeroed_grad_args=("in_ptr",),
+            saved_output_args=("out_ptr",) if product else (),
+        )
+        result = (
+            vtc.Duplicated(prefix, dp)
+            if product
+            else vtc.DuplicatedNoNeed.from_seed(dp)
+        )
+        root[roots](
+            vtc.Duplicated(totals, db), result, programs, width, num_warps=warps
+        )
+        block_vjp(reduce, db, p, tile, steps, accumulate=dx, programs=programs)
+    return dx.view(x.shape)

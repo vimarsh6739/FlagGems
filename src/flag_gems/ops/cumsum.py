@@ -1279,3 +1279,20 @@ def block_totals_vjp(grad, x, tile, tiles_per_cta=1):
     return block_vjp(
         reduce_then_scan_block_sum_kernel_row, grad, x, tile, tiles_per_cta
     )
+
+
+def long_rows_vjp(grad, x, y):
+    """Reverse the three launches of the wide row scan."""
+    from flag_gems.utils.vtc_partitions import rows_vjp
+
+    return rows_vjp(
+        grad,
+        x,
+        y,
+        reduce_then_scan_block_sum_kernel_row,
+        reduce_then_scan_root_scan_kernel_row,
+        reduce_then_scan_block_scan_kernel_row,
+        get_num_sms(x.device.index),
+        4096,
+        product=False,
+    )

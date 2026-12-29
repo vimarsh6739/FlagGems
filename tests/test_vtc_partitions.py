@@ -83,3 +83,17 @@ def test_vtc_cumprod_blocks(steps):
         return torch.stack([b.prod(1) for b in a.split(chunk, 1)], dim=1)
 
     _check(x, y, oracle, lambda g: m.block_totals_vjp(g, x, tile, steps))
+
+
+@pytest.mark.cumsum
+@pytest.mark.parametrize("narrow_grid", [False, True])
+def test_vtc_cumsum_rows_long(monkeypatch, narrow_grid):
+    torch.manual_seed(8)
+    m = import_module("flag_gems.ops.cumsum")
+    x = torch.randn((2, 16517), device=flag_gems.device)
+    y = torch.empty_like(x)
+    if narrow_grid:
+        # Exercise multiple tiles per program without a huge input.
+        monkeypatch.setattr(m, "get_num_sms", lambda index: 1)
+    m.reduce_then_scan_row(x, y, *x.shape, x.dtype)
+    _check(x, y, lambda a: a.cumsum(1), lambda g: m.long_rows_vjp(g, x, y))
