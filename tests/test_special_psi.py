@@ -462,3 +462,36 @@ def test_special_psi_out_rejects_incompatible_dtype():
 
     with pytest.raises((RuntimeError, TypeError)):
         flag_gems.special_psi(inp, out=out)
+
+
+@pytest.mark.special_psi
+@pytest.mark.parametrize("dtype,strided", [(32, False)])
+def test_vtc_psi(dtype, strided):
+    x = torch.tensor(
+        [-0.25, -1.5, -3.625, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 8.0, 10.0, 12.0],
+        dtype=torch.float64 if dtype == 64 else torch.float32,
+        device=flag_gems.device,
+    ).reshape(4, 3)
+    if strided:
+        x = x.t()
+    x.requires_grad_()
+    original = x.detach().clone()
+    y = flag_gems.special_psi(x)
+    r = x.detach().cpu().double().requires_grad_()
+    # Shifting away from zero also improves the precision of
+    # native trigamma, which truncates the series at order seven.
+    shifted = torch.digamma(r + 20.0)
+    for i in range(20):
+        shifted = shifted - 1.0 / (r + i)
+    tol = 1e-11 if dtype == 64 else 3e-6
+    torch.testing.assert_close(y.cpu(), shifted.to(x.dtype), rtol=tol, atol=tol)
+    g = torch.cos(x.detach()) + 0.3
+    for seed in (g, torch.zeros_like(g), -g, g):
+        saved = seed.clone()
+        (got,) = torch.autograd.grad(y, x, seed, retain_graph=True)
+        (want,) = torch.autograd.grad(
+            shifted, r, seed.double().cpu(), retain_graph=True
+        )
+        torch.testing.assert_close(got.cpu(), want.to(x.dtype), rtol=tol, atol=tol)
+        assert torch.equal(seed, saved)
+        assert torch.equal(x, original)

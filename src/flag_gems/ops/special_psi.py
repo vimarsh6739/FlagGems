@@ -36,8 +36,8 @@ the result away from the reference.  Integral and bool inputs are promoted to
 float32 for compute and output.
 
 The default overload returns a tensor that carries autograd history: the
-backward pass multiplies the upstream gradient by trigamma(x) computed with the
-cephes series.  The ``out=`` overload writes in place and returns the buffer.
+backward pass differentiates the recurrence and reflection formula with VTC.
+  The ``out=`` overload writes in place and returns the buffer.
 
 The host wrapper only allocates outputs, reads metadata, computes the launch
 grid and launches device kernels.
@@ -48,9 +48,11 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 from triton.language.extra import libdevice
 
 from flag_gems.runtime import device as runtime_device
+from flag_gems.utils.vtc import pack_operand
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +102,7 @@ _IEEE_DIV = tl.constexpr(runtime_device.vendor_name != "enflame")
 # digamma body
 # --------------------------------------------------------------------------- #
 @triton.jit
-def _body32(x):
+def _body32(x, PORTABLE: tl.constexpr = False):
     """ATen calc_digamma for a float32 accumulator."""
     neg = x < 0.0
     isint = neg & (x == tl.floor(x))
@@ -116,17 +118,24 @@ def _body32(x):
     w = tl.where(r > 0.5, r - 1.0, tl.where(r < -0.5, r + 1.0, r))
     ph = _PI_HI * w
     q = tl.math.fma(_PI_HI, w, -ph) + _PI_LO * w
-    t0 = libdevice.tan(ph)
-    t = t0 + q * (1.0 + t0 * t0)
-    a = _PI_HI / t
-    corr = a * ((q * (1.0 + t0 * t0)) / t) - _PI_LO / t
-    val = -a - corr
-    # At overflow/subnormal scales the compensated quotient can become NaN or
-    # Inf on its own (a = pi/t overflowing while the correction cancels it, or
-    # tan of a subnormal pi*w underflowing to signed zero).  Fall back to the
-    # plain fp32 quotient when the compensated one is not finite; that also
-    # covers t0 == 0, whose plain quotient is the correct signed infinity.
-    refl = tl.where(val - val == 0.0, val, -_PI_HI / t0)
+    if PORTABLE:
+        # Fold the same angle with the same compensated low part.
+        # A sine and cosine quotient avoids the libdevice tangent.
+        sn = tl.sin(ph)
+        cs = tl.cos(ph)
+        refl = -_PI_HI * (cs - q * sn) / (sn + q * cs)
+    else:
+        t0 = libdevice.tan(ph)
+        t = t0 + q * (1.0 + t0 * t0)
+        a = _PI_HI / t
+        corr = a * ((q * (1.0 + t0 * t0)) / t) - _PI_LO / t
+        val = -a - corr
+        # At overflow/subnormal scales the compensated quotient can become NaN or
+        # Inf on its own (a = pi/t overflowing while the correction cancels it, or
+        # tan of a subnormal pi*w underflowing to signed zero).  Fall back to the
+        # plain fp32 quotient when the compensated one is not finite; that also
+        # covers t0 == 0, whose plain quotient is the correct signed infinity.
+        refl = tl.where(val - val == 0.0, val, -_PI_HI / t0)
 
     base = tl.where(neg, 1.0 - x, x)
 
@@ -141,7 +150,7 @@ def _body32(x):
     y = base
     for _ in range(10):
         m = y < 6.0
-        if _IEEE_DIV:
+        if _IEEE_DIV and not PORTABLE:
             # libdevice.div_rn is IEEE even for subnormal divisors.
             inv_y = libdevice.div_rn(1.0, y)
         else:
@@ -165,14 +174,20 @@ def _body32(x):
     asym = tl.where(y < 1.0e17, asym, logy - (0.5 / y) + result)
     # y == 10 (only reachable when the input itself is 10) keeps ATen's exact
     # PSI_10 return; every other argument uses the series above.
-    asym = tl.where(y == 10.0, result + 2.25175258906672110764, asym)
+    # Retain the slope at the exact constant shortcut.
+    if not PORTABLE:
+        asym = tl.where(y == 10.0, result + 2.25175258906672110764, asym)
 
     out = tl.where(neg, asym + refl, asym)
     nanv = tl.zeros_like(x) * float("nan")
+    if PORTABLE:
+        # At a negative integer keep the pole in the primal, with
+        # its original NaN value and the limiting singular slope.
+        nanv = nanv - 1.0 / r
     out = tl.where(isint, nanv, out)
     # x == 0 (either sign) -> copysign(inf, -x); div_rn keeps the signed
     # infinity independent of the backend's approximate reciprocal.
-    if _IEEE_DIV:
+    if _IEEE_DIV and not PORTABLE:
         recip_x = libdevice.div_rn(1.0, x)
     else:
         recip_x = 1.0 / x
@@ -282,12 +297,12 @@ def _trig_body64(x):
 # kernels: flat (shared logical index space)
 # --------------------------------------------------------------------------- #
 @triton.jit
-def _psi_flat32(x_ptr, o_ptr, n, BLOCK: tl.constexpr):
+def _psi_flat32(x_ptr, o_ptr, n, BLOCK: tl.constexpr, PORTABLE: tl.constexpr = False):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
     x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    r = _body32(x)
+    r = _body32(x, PORTABLE)
     tl.store(o_ptr + offs, r.to(o_ptr.dtype.element_ty), mask=mask)
 
 
@@ -459,8 +474,41 @@ def _out_dtype(dt):
     return torch.float32
 
 
+def _reverse_psi(kernel, x, g, strided):
+    count = x.numel()
+    dx = torch.zeros_like(x)
+    if not count:
+        return dx
+    params = ()
+    if strided:
+        # Keep the exact layout on dense transposes. For an expanded
+        # or sliced operand bind one independent element per lane.
+        if x.stride() != dx.stride():
+            x = pack_operand(x)
+        shp, xs, os_, ndim = _strided_args(x, g)
+        params = (vtc.Const(shp), vtc.Const(xs), vtc.Const(os_))
+        # The forward uses grid.y only as a way to carry the rank.
+        # Give every reverse tile a unique owner.
+        opts = dict(BLOCK=_BLOCK, num_warps=_NUM_WARPS, NDIM=ndim)
+    else:
+        block, nw = _flat_cfg(count)
+        opts = dict(BLOCK=block, num_warps=nw)
+    rev = vtc.autodiff(
+        kernel, fast_math=True, strong_zero=True, zeroed_grad_args=("x_ptr",)
+    )
+    rev[(triton.cdiv(count, opts["BLOCK"]),)](
+        vtc.Duplicated(x, dx),
+        vtc.DuplicatedNoNeed.from_seed(g),
+        count,
+        *params,
+        PORTABLE=True,
+        **opts,
+    )
+    return dx
+
+
 class _PsiFunction(torch.autograd.Function):
-    """Digamma with an explicit trigamma backward."""
+    """Differentiate the digamma primal."""
 
     @staticmethod
     def forward(ctx, x):
@@ -472,9 +520,9 @@ class _PsiFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         (x,) = ctx.saved_tensors
-        g = grad_out
-        if not g.is_contiguous():
-            g = g.contiguous()
+        g = pack_operand(grad_out)
+        if x.is_contiguous() and x.dtype != torch.float64:
+            return _reverse_psi(_psi_flat32, x, g, False)
         out = torch.empty(g.shape, dtype=g.dtype, device=g.device)
         if out.numel():
             _trig_launch(x, g, out)
