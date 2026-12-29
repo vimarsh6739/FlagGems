@@ -4,12 +4,14 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops.copy import copy_
 from flag_gems.ops.sum import sum_dim
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, pointwise_dynamic
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.vtc import pack_operand
 from flag_gems.utils.vtc_reduce import (
     compressed_vjp,
     compression_order,
@@ -53,7 +55,7 @@ def nanmean_kernel_1(
     x = tl.where(valid, x, 0.0)
 
     sum_val = tl.sum(x, axis=0, dtype=acc_dtype)
-    cnt_val = tl.sum(valid.to(acc_dtype), axis=0)
+    cnt_val = tl.sum(tl.where(valid, 1.0, 0.0).to(acc_dtype), axis=0)
     tl.store(mid_sum + pid, sum_val)
     tl.store(mid_cnt + pid, cnt_val)
 
@@ -158,6 +160,8 @@ def _nanmean_global(inp, *, dtype=None, _ctx=None):
     with torch_device_fn.device(inp.device):
         nanmean_kernel_1[(mid_size, 1, 1)](inp, mid_sum, mid_cnt, out, M, block_size)
         block_mid = triton.next_power_of_2(mid_size)
+        if _ctx is not None:
+            _ctx.stages = (mid_size, block_size, block_mid, compute_dtype)
         nanmean_kernel_2[(1,)](mid_sum, mid_cnt, out, mid_size, BLOCK_SIZE=block_mid)
 
     return out
@@ -595,6 +599,40 @@ def nanmean_out(inp, dim=None, keepdim=False, *, dtype=None, out=None):
     return out
 
 
+def _staged_vjp(stages, x, seed):
+    size, block, width, acc = stages
+    x = pack_operand(x)
+    seed = pack_operand(seed)
+    dx = torch.zeros_like(x)
+    mid = x.new_empty(size, dtype=acc)
+    count = torch.empty_like(mid)
+    dmid = torch.zeros_like(mid)
+    first = nanmean_kernel_1.jit_function
+    last = nanmean_kernel_2.jit_function
+    grid = (size, 1, 1)
+    # Both stages inspect the result pointer's dtype. Counts have no
+    # cotangent, but the last kernel needs their actual primal values.
+    result = torch.empty_like(seed)
+    with torch_device_fn.device(x.device):
+        first[grid](x, mid, count, result, x.numel(), block)
+        vtc.autodiff(last, fast_math=True, zeroed_grad_args=("mid_sum",))[(1,)](
+            vtc.Duplicated(mid, dmid),
+            vtc.Const(count),
+            vtc.DuplicatedNoNeed.from_seed(seed),
+            size,
+            width,
+        )
+        vtc.autodiff(first, fast_math=True, zeroed_grad_args=("inp",))[grid](
+            vtc.Duplicated(x, dx),
+            vtc.DuplicatedNoNeed.from_seed(dmid),
+            vtc.Const(count),
+            vtc.Const(result),
+            x.numel(),
+            block,
+        )
+    return dx
+
+
 class _NanmeanVTC(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, dim, keepdim, dtype):
@@ -612,6 +650,9 @@ class _NanmeanVTC(torch.autograd.Function):
         (x,) = ctx.saved_tensors
         if not x.numel():
             return torch.empty_like(x), None, None, None
+
+        if ctx.stages is not None:
+            return _staged_vjp(ctx.stages, x, seed), None, None, None
 
         return compressed_vjp(ctx.launch, seed, x, ctx.order), None, None, None
 
