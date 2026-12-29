@@ -92,7 +92,7 @@ def nanmean_kernel_2(
 def nanmean_global_single_kernel(
     inp,
     out,
-    M,
+    M: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     if tl.constexpr(out.dtype.element_ty == tl.float64):
@@ -119,7 +119,7 @@ def nanmean_global_single_kernel(
         valid = mask & (~is_nan)
         x = tl.where(valid, x, 0.0)
         _sum += tl.sum(x, axis=0, dtype=acc_dtype)
-        _cnt += tl.sum(valid.to(acc_dtype), axis=0)
+        _cnt += tl.sum(tl.where(valid, 1.0, 0.0).to(acc_dtype), axis=0)
 
     tl.store(out, _sum / _cnt)
 
@@ -144,7 +144,9 @@ def _nanmean_global(inp, *, dtype=None, _ctx=None):
 
     if M <= 32768:
         with torch_device_fn.device(inp.device):
-            nanmean_global_single_kernel[(1,)](inp, out, M, BLOCK_SIZE=4096)
+            launch_reduction(
+                _ctx, nanmean_global_single_kernel, (1,), inp, out, M, BLOCK_SIZE=4096
+            )
         return out
 
     compute_dtype = _compute_dtype(dtype)
