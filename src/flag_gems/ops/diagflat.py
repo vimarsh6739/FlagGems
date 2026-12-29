@@ -471,7 +471,28 @@ class _DiagFlatVTC(torch.autograd.Function):
                 _diagflat_tile_kernel, grid, grad, point, m, k, 1, br, bc, num_warps=4
             )
             return dx, None
-
+        if ctx.path == "scatter":
+            base, jmul, real = _diagonal_params(grad, k)
+            seed = grad.resolve_conj().resolve_neg().contiguous()
+            if real is not None:
+                seed = torch.view_as_real(seed)
+                point = torch.view_as_real(point)
+            count = point.numel()
+            grid = (triton.cdiv(count, _BLOCK_SCATTER),)
+            dx = linear_vjp(
+                _diagflat_scatter_kernel,
+                grid,
+                seed,
+                point,
+                count,
+                1,
+                m + 1,
+                base,
+                jmul,
+                _BLOCK_SCATTER,
+                num_warps=4,
+            )
+            return torch.view_as_complex(dx) if real is not None else dx, None
         raise NotImplementedError("No generated derivative for this diagonal writer")
 
 
