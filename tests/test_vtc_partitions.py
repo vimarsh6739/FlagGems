@@ -97,3 +97,20 @@ def test_vtc_cumsum_rows_long(monkeypatch, narrow_grid):
         monkeypatch.setattr(m, "get_num_sms", lambda index: 1)
     m.reduce_then_scan_row(x, y, *x.shape, x.dtype)
     _check(x, y, lambda a: a.cumsum(1), lambda g: m.long_rows_vjp(g, x, y))
+
+
+@pytest.mark.cumprod
+@pytest.mark.parametrize("narrow_grid", [False, True])
+def test_vtc_cumprod_rows_long(monkeypatch, narrow_grid):
+    torch.manual_seed(8)
+    m = import_module("flag_gems.ops.cumprod")
+    x = torch.randn((2, 16517), device=flag_gems.device)
+    x = x.sign()
+    x.movedim(1, -1)[..., ::254] *= 0.5
+    x.movedim(1, -1)[..., 127::254] *= 2
+    y = torch.empty_like(x)
+    if narrow_grid:
+        # Exercise multiple tiles per program without a huge input.
+        monkeypatch.setattr(m, "get_num_sms", lambda index: 1)
+    m.reduce_then_scan_row(x, y, *x.shape, x.dtype)
+    _check(x, y, lambda a: a.cumprod(1), lambda g: m.long_rows_vjp(g, x, y))

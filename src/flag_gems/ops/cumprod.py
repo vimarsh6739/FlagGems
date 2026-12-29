@@ -398,13 +398,12 @@ def reduce_then_scan_block_scan_kernel_row(
     out_ptr,
     N,
     num_tiles_n,
-    tiles_per_cta,
+    tiles_per_cta: tl.constexpr,
     TILE_SIZE: tl.constexpr,
 ):
     pid_m = tl.program_id(0).to(tl.int64)
     pid_n = tl.program_id(1).to(tl.int64)
     block_offset = pid_n * (tiles_per_cta * TILE_SIZE)
-    block_end = min(block_offset + tiles_per_cta * TILE_SIZE, N)
     acc_dtype: tl.constexpr = get_prod_accum_type(out_ptr.type.element_ty)
 
     prefix = tl.load(
@@ -412,7 +411,10 @@ def reduce_then_scan_block_scan_kernel_row(
         mask=pid_n > 0,
         other=1,
     ).to(acc_dtype)
-    for start in range(block_offset, block_end, TILE_SIZE):
+    # The grid already partitions the row. A constexpr bound
+    # also covers a final partial group with the original mask.
+    for tile in range(tiles_per_cta):
+        start = block_offset + tile * TILE_SIZE
         offsets = start + tl.arange(0, TILE_SIZE)
         mask = offsets < N
         x = tl.load(in_ptr + pid_m * N + offsets, mask=mask, other=1).to(acc_dtype)
@@ -911,4 +913,21 @@ def block_totals_vjp(grad, x, tile, tiles_per_cta=1):
 
     return block_vjp(
         reduce_then_scan_block_product_kernel_row, grad, x, tile, tiles_per_cta
+    )
+
+
+def long_rows_vjp(grad, x, y):
+    """Reverse the three launches of the wide row scan."""
+    from flag_gems.utils.vtc_partitions import rows_vjp
+
+    return rows_vjp(
+        grad,
+        x,
+        y,
+        reduce_then_scan_block_product_kernel_row,
+        reduce_then_scan_root_scan_kernel_row,
+        reduce_then_scan_block_scan_kernel_row,
+        get_num_sms(x.device.index),
+        DEFAULT_BLOCK_SIZE,
+        product=True,
     )
