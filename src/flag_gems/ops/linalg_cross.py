@@ -953,11 +953,11 @@ def _launch_lastdim_broadcast_kernel(input, other, output, *, needs=None):
                 num_warps=4,
             )
         else:
-            if needs is not None:
-                raise NotImplementedError(
-                    "Unintegrated real_lastdim_broadcast specialization"
-                )
-            _linalg_cross_real_lastdim_broadcast_kernel[grid](
+            return _cross_launch(
+                _linalg_cross_real_lastdim_broadcast_kernel,
+                grid,
+                needs,
+                False,
                 input,
                 other,
                 output,
