@@ -300,3 +300,29 @@ def test_vtc_cumsum_axis():
         got = mod.cumsum_axis_vjp(g, x, 1)
         torch.testing.assert_close(got.cpu(), want, rtol=6e-6, atol=3e-6)
         assert torch.equal(seed, old) and torch.equal(before, x)
+
+
+def test_vtc_cumsum_strided():
+    import importlib
+
+    mod = importlib.import_module("flag_gems.ops.cumsum")
+    torch.manual_seed(639)
+    x = torch.randn((37, 7), device=flag_gems.device).t()
+
+    before = x.clone()
+    y = torch.empty(x.shape, device=x.device, dtype=x.dtype)
+    y = mod.cumsum_wrapper(x, 1)
+    a = x.detach().cpu().double().requires_grad_()
+    ref = a.cumsum(1)
+    torch.testing.assert_close(y.cpu(), ref.float(), rtol=5e-6, atol=3e-6)
+    seed = torch.randn_like(y)
+    old = seed.clone()
+    expected = torch.autograd.grad(ref, a, seed.cpu().double())[0].float()
+    for g, want in (
+        (seed, expected),
+        (torch.zeros_like(seed), torch.zeros_like(expected)),
+        (seed, expected),
+    ):
+        got = mod.cumsum_strided_vjp(g, x, 1)
+        torch.testing.assert_close(got.cpu(), want, rtol=6e-6, atol=3e-6)
+        assert torch.equal(seed, old) and torch.equal(before, x)

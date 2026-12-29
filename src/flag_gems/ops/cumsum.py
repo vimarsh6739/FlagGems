@@ -1214,3 +1214,38 @@ def cumsum_axis_vjp(grad, x, dim):
         1,
         triton.next_power_of_2(max(1, b)),
     )
+
+
+def cumsum_strided_vjp(grad, x, dim):
+    """NVIDIA direct strided path with the wide accumulator."""
+    import vtc
+
+    if x.ndim != 2 or grad.shape != x.shape or dim not in (-2, -1, 0, 1):
+        raise ValueError("Expected a 2D cumsum seed and axis")
+    d = dim % 2
+    n, rows = x.shape[d], x.shape[1 - d]
+    if n > 4096 or x.dtype != torch.float32:
+        raise NotImplementedError("Expected a single wide FP32 scan tile")
+    # Use matching compact input and adjoint strides even for a sliced view.
+    dx = torch.zeros_like(x)
+    if not x.numel():
+        return dx
+    point = x if x.stride() == dx.stride() else x.contiguous()
+    seed = grad.resolve_neg().contiguous()
+    tile = triton.next_power_of_2(n)
+    fn = _scan_strided_2d.jit_function
+    reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("inp",))
+    with torch_device_fn.device(x.device):
+        reverse[(rows,)](
+            vtc.Duplicated(point, dx),
+            vtc.DuplicatedNoNeed.from_seed(seed),
+            n,
+            point.stride(d),
+            point.stride(1 - d),
+            seed.stride(d),
+            seed.stride(1 - d),
+            tile,
+            True,
+            num_warps=8 if tile > 2048 else 4,
+        )
+    return dx
