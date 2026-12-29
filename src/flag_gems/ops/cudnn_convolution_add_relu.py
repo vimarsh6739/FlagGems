@@ -20,6 +20,8 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.cudnn_convolution import cudnn_convolution
+from flag_gems.ops.sum_to_size import sum_to_size
+from flag_gems.utils.vtc_conv import conv_launch, conv_operand, conv_results
 
 logger = logging.getLogger(__name__)
 
@@ -74,8 +76,110 @@ def _conv_add_relu_epilogue(
         )
     # ReLU as aten's is `max(x, 0)`, which propagates a NaN rather than dropping
     # it to 0; Triton's tl.maximum defaults to the non-propagating variant.
-    acc = tl.maximum(acc, 0.0, propagate_nan=tl.PropagateNan.ALL)
+    # The non-positive branch must also own both signed zeros.
+    # A NaN compares false and passes through unchanged.
+    acc = tl.where(acc <= 0.0, 0.0, acc)
     tl.store(out_ptr + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def _convolve(input, weight, stride, padding, dilation, groups):
+    return cudnn_convolution(
+        input,
+        weight,
+        padding=padding,
+        stride=stride,
+        dilation=dilation,
+        groups=groups,
+        benchmark=False,
+        deterministic=False,
+        allow_tf32=False,
+    )
+
+
+def _epilogue_operands(conv, z, bias):
+    dtype = conv.dtype
+    out_channels = conv.shape[1]
+    if bias is not None:
+        if bias.numel() != out_channels:
+            raise ValueError(
+                f"cudnn_convolution_add_relu expects a bias with {out_channels} "
+                f"elements, got {bias.numel()}"
+            )
+        # The epilogue indexes the bias by output channel, so it has to be a
+        # flat vector; ATen's fused path reaches the same layout by viewing the
+        # bias as (1, C_out, 1, ..., 1).
+        bias = bias.contiguous().view(-1).to(dtype)
+    # z is read through the same flat offsets as the convolution output, so both
+    # have to be dense in the same shape. Broadcasting is accepted (ATen's cuDNN
+    # path silently misreads a smaller z instead), but materializes a copy.
+    if z.shape != conv.shape:
+        z = z.expand(conv.shape).contiguous()
+    elif not z.is_contiguous():
+        z = z.contiguous()
+    if z.dtype != dtype:
+        z = z.to(dtype)
+
+    return z, bias
+
+
+def _epilogue_vjp(conv, z, bias, alpha, g, needs):
+    total = conv.numel()
+    channels = conv.shape[1]
+    spatial = total // (conv.shape[0] * channels) if total else 0
+    dtype = conv.dtype
+    values = conv_launch(
+        _conv_add_relu_epilogue,
+        (triton.cdiv(total, _EPILOGUE_BLOCK),),
+        needs,
+        *(conv_operand(t, dtype) for t in (conv, z, bias, g)),
+        1.0 if alpha is None else float(alpha),
+        total,
+        spatial,
+        channels,
+        HAS_BIAS=bias is not None,
+        BLOCK=_EPILOGUE_BLOCK,
+    )
+    return conv_results(values, dtype)
+
+
+class _Residual(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w, z, alpha, bias, st, pad, dl, groups):
+        ctx.save_for_backward(x, w, z, bias)
+        ctx.params = alpha, st, pad, dl, groups
+        return _conv_add_relu(x, w, z, alpha, bias, st, pad, dl, groups, None)
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, w, z, b = ctx.saved_tensors
+        alpha, st, pad, dl, groups = ctx.params
+        nx, nw, nz, _, nb = ctx.needs_input_grad[:5]
+        # The primal overwrites conv in place. Replay that one original
+        # launch from its inputs without retaining a preactivation tape.
+        x, w = x.detach().requires_grad_(nx), w.detach().requires_grad_(nw)
+        with torch.enable_grad():
+            conv = _convolve(x, w, st, pad, dl, groups)
+        if conv.numel() == 0:
+            grads = [
+                torch.zeros_like(t) if enabled else None
+                for t, enabled in zip((x, w, z, b), (nx, nw, nz, nb))
+            ]
+            return *grads[:3], None, grads[3], None, None, None, None
+        residual, bias = _epilogue_operands(conv, z, b)
+        dc, dz, db = _epilogue_vjp(conv, residual, bias, alpha, dy, (nx or nw, nz, nb))
+        dx = dw = None
+        if dc is not None:
+            points = [t for t in (x, w) if t.requires_grad]
+            grad = iter(torch.autograd.grad(conv, points, dc))
+            dx = next(grad) if nx else None
+            dw = next(grad) if nw else None
+        if dz is not None:
+            if dz.shape != z.shape:
+                dz = sum_to_size(dz, z.shape)
+            dz = dz.to(z.dtype)
+        if db is not None:
+            db = db.reshape(b.shape).to(b.dtype)
+        return dx, dw, dz, None, db, None, None, None, None
 
 
 def _conv_add_relu(
@@ -94,17 +198,7 @@ def _conv_add_relu(
             f"inputs, got {input.dtype}"
         )
 
-    conv = cudnn_convolution(
-        input,
-        weight,
-        padding=padding,
-        stride=stride,
-        dilation=dilation,
-        groups=groups,
-        benchmark=False,
-        deterministic=False,
-        allow_tf32=False,
-    )
+    conv = _convolve(input, weight, stride, padding, dilation, groups)
     dtype = conv.dtype
     out_channels = conv.shape[1]
 
@@ -125,25 +219,7 @@ def _conv_add_relu(
     if conv.numel() == 0:
         return conv if out is None else out
 
-    if bias is not None:
-        if bias.numel() != out_channels:
-            raise ValueError(
-                f"cudnn_convolution_add_relu expects a bias with {out_channels} "
-                f"elements, got {bias.numel()}"
-            )
-        # The epilogue indexes the bias by output channel, so it has to be a
-        # flat vector; ATen's fused path reaches the same layout by viewing the
-        # bias as (1, C_out, 1, ..., 1).
-        bias = bias.contiguous().view(-1).to(dtype)
-    # z is read through the same flat offsets as the convolution output, so both
-    # have to be dense in the same shape. Broadcasting is accepted (ATen's cuDNN
-    # path silently misreads a smaller z instead), but materializes a copy.
-    if z.shape != conv.shape:
-        z = z.expand(conv.shape).contiguous()
-    elif not z.is_contiguous():
-        z = z.contiguous()
-    if z.dtype != dtype:
-        z = z.to(dtype)
+    z, bias = _epilogue_operands(conv, z, bias)
 
     # The convolution buffer is freshly allocated by cudnn_convolution and never
     # aliases a caller's tensor, so without an explicit out it is reused as the
@@ -202,6 +278,12 @@ def cudnn_convolution_add_relu(
         Output tensor of shape (N, C_out, *out_spatial_dims).
     """
     logger.debug("GEMS CUDNN_CONVOLUTION_ADD_RELU")
+    if torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad for t in (input, weight, z, bias)
+    ):
+        return _Residual.apply(
+            input, weight, z, alpha, bias, stride, padding, dilation, groups
+        )
     return _conv_add_relu(
         input, weight, z, alpha, bias, stride, padding, dilation, groups, None
     )

@@ -439,3 +439,83 @@ def test_cudnn_convolution_add_relu_out(case, dtype):
 
 # A zero-sized output must not launch the epilogue kernel, and must come back
 # with the convolution's (empty) extent.
+
+
+@pytest.mark.cudnn_convolution_add_relu
+@pytest.mark.parametrize(
+    "dim,active,bias,broadcast",
+    [
+        (1, (0, 1), False, False),
+        (2, (0,), True, True),
+        (2, (2,), False, True),
+        (2, (3,), True, False),
+        (2, (0, 1, 2, 3), True, True),
+        (3, (0, 1, 2, 3), True, False),
+    ],
+)
+def test_vtc_residual(dim, active, bias, broadcast):
+    torch.manual_seed(42)
+    k = (3, 2, 2)[:dim]
+    st, pad, dl = (2, 1, 1)[:dim], (1,) * dim, (1, 2, 1)[:dim]
+    x = torch.randn(2, 6, *(7, 9, 5)[:dim], device=flag_gems.device)
+    w = torch.randn(10, 3, *k, device=x.device)
+    b = torch.randn(20, device=x.device)[::2] if bias else None
+    conv = (
+        torch.nn.functional.conv1d,
+        torch.nn.functional.conv2d,
+        torch.nn.functional.conv3d,
+    )[dim - 1]
+    shape = conv(x.cpu(), w.cpu(), None, st, pad, dl, 2).shape
+    z = torch.randn((1, 10, *((1,) * dim)) if broadcast else shape, device=x.device)
+    w[0].zero_()
+    z[:, 0].zero_()
+    if bias:
+        b[0].zero_()
+    args = (x, w, z, b)
+    points = [
+        t.detach().cpu().double().requires_grad_() if t is not None else None
+        for t in args
+    ]
+    a, f, r, c = points
+    leaves = [args[i].requires_grad_() for i in active]
+    alpha = -0.75
+    y = flag_gems.cudnn_convolution_add_relu(x, w, z, alpha, b, st, pad, dl, 2)
+    expected = torch.relu(conv(a, f, c, st, pad, dl, 2) + alpha * r)
+    torch.testing.assert_close(y.cpu().double(), expected, rtol=3e-5, atol=3e-5)
+    g = torch.randn_like(y)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        actual = torch.autograd.grad(y, leaves, seed, retain_graph=True)
+        want = torch.autograd.grad(
+            expected,
+            [points[i] for i in active],
+            seed.cpu().double(),
+            retain_graph=True,
+        )
+        for actual_value, reference in zip(actual, want):
+            torch.testing.assert_close(
+                actual_value.cpu().double(), reference, rtol=3e-5, atol=3e-5
+            )
+        assert torch.equal(seed, old)
+        for t, p in zip(args, points):
+            if t is not None:
+                assert torch.equal(t.cpu().double(), p)
+
+
+@pytest.mark.cudnn_convolution_add_relu
+def test_vtc_residual_nan_and_zero():
+    x = torch.zeros(1, 1, 1, 4, device=flag_gems.device)
+    w = torch.ones(1, 1, 1, 1, device=x.device)
+    z = (
+        torch.tensor([float("nan"), -0.0, 0.0, 2.0], device=x.device)
+        .reshape_as(x)
+        .requires_grad_()
+    )
+    y = flag_gems.cudnn_convolution_add_relu(x, w, z)
+    p = z.detach().cpu().double().requires_grad_()
+    ref = torch.relu(p)
+    seed = torch.randn_like(y)
+    dz = torch.autograd.grad(y, z, seed)[0]
+    expect = torch.autograd.grad(ref, p, seed.cpu().double())[0]
+    torch.testing.assert_close(y.cpu().double(), ref, equal_nan=True)
+    torch.testing.assert_close(dz.cpu().double(), expect)
