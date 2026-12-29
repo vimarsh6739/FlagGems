@@ -100,3 +100,10 @@ def expm1_(A):
 def expm1_out(A, out):
     logger.debug("GEMS EXPM1_OUT")
     return expm1_func(A, out0=out)
+
+
+def expm1_primal_vjp(grad_output, x, result):
+    """Use the real input and saved result without changing the output-only node."""
+    from flag_gems.utils.vtc import saved_pointwise_vjp
+
+    return saved_pointwise_vjp(expm1_func, grad_output, x, result)

@@ -91,3 +91,23 @@ def test_expm1_out(shape, dtype):
     flag_gems.expm1_out(inp, out=res_out)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.expm1_backward
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_expm1_primal_vjp(dtype):
+    from flag_gems.ops.expm1 import expm1_primal_vjp
+
+    x = torch.randn(13, 71, dtype=dtype, device=flag_gems.device)
+    x = x
+    ref = x.cpu().double().requires_grad_()
+    y = flag_gems.expm1(x)
+    expected = torch.expm1(ref)
+    torch.testing.assert_close(y.cpu(), expected.to(dtype))
+    dy = torch.randn_like(x)
+    for seed in (dy, torch.zeros_like(dy), dy):
+        gold = torch.autograd.grad(
+            expected, ref, seed.cpu().double(), retain_graph=True
+        )[0]
+        dx = expm1_primal_vjp(seed, x, y)
+        torch.testing.assert_close(dx.cpu(), gold.to(dtype))
