@@ -277,6 +277,7 @@ def _topk_stage1_kernel_runtime(
     N,
     CHUNK_SIZE: tl.constexpr,
     DESCENDING: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     _topk_stage1_kernel_impl(
         y_ptr,
@@ -286,6 +287,7 @@ def _topk_stage1_kernel_runtime(
         N,
         CHUNK_SIZE,
         DESCENDING,
+        REUSE_INDEX,
     )
 
 
