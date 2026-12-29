@@ -997,9 +997,11 @@ def _launch_dim1_3d_kernel(input, other, output, *, needs=None):
                 num_warps=num_warps,
             )
         else:
-            if needs is not None:
-                raise NotImplementedError("Unintegrated real_dim1_3d specialization")
-            _linalg_cross_real_dim1_3d_kernel[grid](
+            return _cross_launch(
+                _linalg_cross_real_dim1_3d_kernel,
+                grid,
+                needs,
+                False,
                 input,
                 other,
                 output,
