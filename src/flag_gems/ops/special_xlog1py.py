@@ -19,7 +19,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.log1p import log1p_func
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.vtc import pointwise_vjp
 
@@ -73,10 +72,15 @@ def xlog1py_tensor_scalar_func(x, y, raw: tl.constexpr):
     return _xlog1py_compute(x, y, raw)
 
 
-@pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
+@_public
+@pointwise_dynamic(
+    is_tensor=[False, True, False],
+    dtypes=[None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "INT_TO_FLOAT")],
+)
 @triton.jit
-def xlog1py_scalar_tensor_func(x, y):
-    return _xlog1py_compute(x, y)
+def xlog1py_scalar_tensor_func(x, y, raw: tl.constexpr):
+    return _xlog1py_compute(x, y, raw)
 
 
 def _xlog1py_forward(A, B):
@@ -107,30 +111,18 @@ class _SpecialXlog1Py(torch.autograd.Function):
         A = next(saved) if ctx.A_is_tensor else ctx.A_scalar
         B = next(saved) if ctx.B_is_tensor else ctx.B_scalar
 
-        fn = None
         if ctx.A_is_tensor and ctx.B_is_tensor:
             fn = xlog1py_func
 
         elif ctx.A_is_tensor:
             fn = xlog1py_tensor_scalar_func
-        if fn is not None:
-            active = tuple(i for i, use in enumerate(ctx.needs_input_grad) if use)
-            partials = pointwise_vjp(fn, grad_output, A, B, True, active=active)
-            result = dict(zip(active, partials))
-            return result.get(0), result.get(1)
-        grad_A = grad_B = None
-        if ctx.needs_input_grad[0]:
-            if ctx.B_is_tensor:
-                log1p_B = log1p_func(B)
-            else:
-                B_tensor = torch.tensor(
-                    B, dtype=grad_output.dtype, device=grad_output.device
-                )
-                log1p_B = log1p_func(B_tensor)
-            grad_A = (grad_output * log1p_B).to(dtype=A.dtype, device=A.device)
-        if ctx.needs_input_grad[1]:
-            grad_B = (grad_output * A / (1.0 + B)).to(dtype=B.dtype, device=B.device)
-        return grad_A, grad_B
+
+        else:
+            fn = xlog1py_scalar_tensor_func
+        active = tuple(i for i, use in enumerate(ctx.needs_input_grad) if use)
+        partials = pointwise_vjp(fn, grad_output, A, B, True, active=active)
+        result = dict(zip(active, partials))
+        return result.get(0), result.get(1)
 
 
 def special_xlog1py(A, B):
