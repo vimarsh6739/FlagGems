@@ -254,3 +254,13 @@ def test_vtc_special_gammainc():
         lambda t: torch.special.gammainc(a.cpu().double(), t),
         lambda g: m.primal_vjp(g, a, x),
     )
+
+
+@pytest.mark.special_gammaln
+def test_vtc_special_gammaln():
+    m = import_module("flag_gems.ops.special_gammaln")
+    x = sample(17, 31).abs().tanh() * 6 + 0.375
+    x[::3] = -x[::3].floor() - 0.375
+    x[1, :3] = x.new_tensor([1.0, 2.0, 3.0])
+    y = m.special_gammaln(x)
+    check((x,), y, torch.special.gammaln, lambda g: m.primal_vjp(g, x))

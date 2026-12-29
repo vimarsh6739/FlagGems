@@ -100,3 +100,9 @@ def special_gammaln_out(A, *, out=None):
         return special_gammaln_func(A)
     special_gammaln_func(A, out0=out)
     return out
+
+
+def primal_vjp(grad, x):
+    from flag_gems.utils.vtc import pointwise_vjp
+
+    return pointwise_vjp(special_gammaln_func, grad, x, strong_zero=True)[0]
