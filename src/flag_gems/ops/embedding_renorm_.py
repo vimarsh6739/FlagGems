@@ -57,19 +57,28 @@ def embedding_renorm_kernel(
         abs_x = tl.abs(x)
         # p-norm: (sum |x|^p) ** (1/p). p == 2 (nn.Embedding's default) gets a
         # sqrt fast path; other orders use exp(p * log|x|) to stay in-kernel.
+        # Use a base-two decomposition for general powers. A single
+        # value of 2 at the clipping threshold must stay exactly 2
+        # for p=3.5, including when replayed by the reverse.
         is_l2 = norm_type == 2.0
         powed = tl.where(
-            is_l2, x * x, tl.where(abs_x > 0.0, tl.exp(norm_type * tl.log(abs_x)), 0.0)
+            is_l2,
+            x * x,
+            tl.where(abs_x > 0.0, tl.exp2(norm_type * tl.log2(abs_x)), 0.0),
         )
         sum_pow = tl.sum(powed, axis=0)
         norm = tl.where(
-            is_l2, tl.sqrt(sum_pow), tl.exp((1.0 / norm_type) * tl.log(sum_pow))
+            is_l2, tl.sqrt(sum_pow), tl.exp2((1.0 / norm_type) * tl.log2(sum_pow))
         )
 
         # Only rows whose norm exceeds max_norm are rescaled; eps matches ATen (1e-7).
         if norm > max_norm:
             scale = max_norm / (norm + 1e-7)
             tl.store(row_start + offset, x * scale, mask=mask)
+
+
+def _sorted_indices(indices):
+    return torch.sort(indices.flatten())[0]
 
 
 def _embedding_renorm_impl(weight, indices, max_norm, norm_type):
@@ -89,7 +98,7 @@ def _embedding_renorm_impl(weight, indices, max_norm, norm_type):
     if num_idx == 0 or N == 0:
         return weight
 
-    sorted_indices, _ = torch.sort(flat_indices)
+    sorted_indices = _sorted_indices(flat_indices)
 
     # One program per index loads the whole embedding row, so the block must
     # span N. Cap at 64K to stay within Triton's per-program element budget.
