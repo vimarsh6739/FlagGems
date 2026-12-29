@@ -80,3 +80,33 @@ def test_index_select_backward_1d(dtype):
     res_out = flag_gems.index_select_backward(grad, self_sizes, dim, index)
 
     utils.gems_assert_close(res_out, ref_out.to(dtype), dtype)
+
+
+@pytest.mark.index_select_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("dim", [0, 1, -1])
+@pytest.mark.parametrize("compressed", [False])
+def test_index_select_vtc_layout(dtype, dim, compressed):
+    from flag_gems.ops.index_select_backward import index_select_backward
+
+    backward = index_select_backward
+    x = torch.randn((7, 8, 11), device=flag_gems.device, dtype=dtype)
+
+    idx = (
+        torch.tensor([[1, 2, 0, 1, 3, 6, 6], [2, 0, 3, 1, 2, 2, 1]], device=x.device)
+        .t()
+        .contiguous()[:, 0]
+    )
+    a = x.cpu().double().requires_grad_()
+    y = flag_gems.index_select(x, dim, idx)
+    gold = torch.index_select(a, dim, idx.cpu())
+    torch.testing.assert_close(y.cpu(), gold.to(dtype))
+    g = torch.randn((*y.shape, 2), device=x.device, dtype=dtype)[..., 1]
+    before = g.clone()
+    for seed in (g, torch.zeros_like(g), g):
+        got = backward(seed, x.shape, dim, idx)
+        (expected,) = torch.autograd.grad(
+            gold, a, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(got.cpu(), expected.to(dtype))
+    assert torch.equal(before, g)
