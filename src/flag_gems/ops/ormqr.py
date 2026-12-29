@@ -123,6 +123,14 @@ def _reflector_vjp(a, tau, other, grad, left, transpose, needs, selected=False):
                     BLOCK_M=triton.next_power_of_2(m), BLOCK_N=triton.next_power_of_2(n)
                 ),
             )
+        elif m <= 128 and n <= 128 and not left:
+            fn, grid, opts = (
+                _householder_right_fused_kernel,
+                (batch,),
+                dict(
+                    BLOCK_M=triton.next_power_of_2(m), BLOCK_N=triton.next_power_of_2(n)
+                ),
+            )
         if fn is not None:
             return _inplace_vjp(
                 fn.jit_function, grid, opts, x, a, tau, bound, g, da, dt, need_c, order
