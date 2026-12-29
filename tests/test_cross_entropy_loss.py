@@ -127,3 +127,39 @@ def test_cross_entropy_loss_probabilities(shape, dtype, reduction, label_smoothi
     (res_in_grad,) = torch.autograd.grad(res_out, inp, out_grad)
 
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=shape[dim])
+
+
+@pytest.mark.cross_entropy_loss
+@pytest.mark.parametrize("kind,reduction", [("probability", "none")])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_cross_entropy_vtc(kind, reduction, weighted):
+    x = torch.randn((3, 37, 11), device=flag_gems.device, requires_grad=True)
+    weight = torch.rand(37, device=x.device) + 0.25 if weighted else None
+    if kind == "probability":
+        target = torch.randn_like(x).softmax(1)
+    else:
+        target = torch.randint(37, (3, 11), device=x.device)
+        target[0, 0] = -100
+    opts = dict(
+        reduction=reduction,
+        ignore_index=-100,
+        label_smoothing=0.0 if kind == "indices" else 0.25,
+    )
+    value = flag_gems.cross_entropy_loss(x, target, weight, **opts)
+    ref = x.detach().cpu().double().requires_grad_()
+    tgt = target.detach().cpu()
+    if tgt.is_floating_point():
+        tgt = tgt.double()
+    expected = torch.nn.functional.cross_entropy(
+        ref, tgt, None if weight is None else weight.cpu().double(), **opts
+    )
+    torch.testing.assert_close(value.cpu(), expected.float())
+    grad = torch.randn_like(value)
+    before = grad.clone()
+    for g in (grad, torch.zeros_like(grad), grad):
+        (got,) = torch.autograd.grad(value, x, g, retain_graph=True)
+        (want,) = torch.autograd.grad(
+            expected, ref, g.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(got.cpu(), want.float())
+    assert torch.equal(grad, before) and torch.equal(x.cpu().double(), ref)

@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 from torch.nn import _reduction as _Reduction
 
 from flag_gems import runtime
@@ -100,7 +101,7 @@ def celoss_probability_kernel(
     w_ptr,
     out_ptr,
     label_smoothing,
-    C,
+    C: tl.constexpr,
     D,
     BLOCK_C: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -115,7 +116,7 @@ def celoss_probability_kernel(
     for off in range(0, C, BLOCK_C):
         offset_c = off + tl.arange(0, BLOCK_C)
         inp_ptrs = inp_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
-        inp_mask = offset_c[:, None] < C and offset_d[None, :] < D
+        inp_mask = (offset_c[:, None] < C) & (offset_d[None, :] < D)
         inp = tl.load(inp_ptrs, inp_mask, other=-float("inf")).to(tl.float32)
         cur_max = tl.maximum(tmp_max, inp)
         cur_exp = tl.exp(inp - cur_max)
@@ -130,7 +131,7 @@ def celoss_probability_kernel(
         offset_c = off + tl.arange(0, BLOCK_C)
         inp_ptrs = inp_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
         tgt_ptrs = tgt_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
-        mask = offset_c[:, None] < C and offset_d[None, :] < D
+        mask = (offset_c[:, None] < C) & (offset_d[None, :] < D)
         inp = tl.load(inp_ptrs, mask, other=0).to(tl.float32)
         tgt = tl.load(tgt_ptrs, mask, other=0).to(tl.float32)
         tgt = tgt * (1.0 - label_smoothing) + label_smoothing / C
@@ -527,6 +528,103 @@ def sum_and_scale(
     tl.store(out_ptr, out_val)
 
 
+class _LossReverse:
+    """Expose the original class and spatial tile search to reverse mode."""
+
+    def __init__(self, primal):
+        self.fn = primal.jit_function
+        self.arg_names = [
+            "seed",
+            "inp",
+            "tgt",
+            "weight",
+            "dx",
+            "aux",
+            "ignore",
+            "smoothing",
+            "C",
+            "D",
+        ]
+        self.reverse = vtc.autodiff(
+            self.fn, fast_math=True, strong_zero=True, zeroed_grad_args=("inp_ptr",)
+        )
+
+    def run(
+        self,
+        seed,
+        inp,
+        tgt,
+        weight,
+        dx,
+        aux,
+        ignore,
+        smoothing,
+        C,
+        D,
+        *,
+        grid,
+        warmup,
+        **opts,
+    ):
+        tail = []
+        if "w_tgt_ptr" in self.fn.arg_names:
+            # Only the logit derivative is part of this interface.
+            # Target weights depend on passive arguments alone.
+            tail.extend([vtc.Const(aux), ignore])
+        if "label_smoothing" in self.fn.arg_names:
+            tail.append(smoothing)
+        return self.reverse.run(
+            vtc.Duplicated(inp, dx),
+            vtc.Const(tgt),
+            vtc.Const(weight),
+            vtc.DuplicatedNoNeed.from_seed(seed),
+            *tail,
+            C,
+            D,
+            grid=grid,
+            warmup=warmup,
+            **opts,
+        )
+
+
+def _tuned_reverse(primal):
+    return triton.autotune(
+        configs=runtime.get_tuned_config("cross_entropy_loss"),
+        key=["C", "D"],
+        reset_to_zero=["dx"],
+    )(_LossReverse(primal))
+
+
+_probability_reverse = _tuned_reverse(celoss_probability_kernel)
+
+
+def _loss_vjp(ctx, seed, inp, tgt, weight):
+    dx = torch.zeros_like(inp)
+    if not inp.numel():
+        return dx
+    probability = inp.ndim == tgt.ndim
+    auxiliary = None if probability else torch.empty_like(seed)
+    grid = lambda meta: (triton.cdiv(ctx.D, meta["BLOCK_D"]), ctx.N)
+    if probability:
+        pullback = _probability_reverse
+    else:
+        raise NotImplementedError("Unsupported loss")
+    with torch_device_fn.device(inp.device):
+        pullback[grid](
+            seed,
+            inp,
+            tgt,
+            weight,
+            dx,
+            auxiliary,
+            ctx.ignore_index,
+            ctx.label_smoothing,
+            ctx.C,
+            ctx.D,
+        )
+    return dx
+
+
 class CrossEntropyLoss(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, target, weight, reduction, ignore_index, label_smoothing):
@@ -604,6 +702,7 @@ class CrossEntropyLoss(torch.autograd.Function):
 
         if inp.requires_grad:
             ctx.save_for_backward(inp, tgt, weight)
+            ctx.reduction = reduction
             ctx.N = N
             ctx.C = C
             ctx.D = D
@@ -621,6 +720,9 @@ class CrossEntropyLoss(torch.autograd.Function):
         logger.debug("GEMS CrossEntropyLoss VJP")
 
         inp, tgt, weight = ctx.saved_tensors
+        if ctx.reduction == 0 and tgt.ndim == inp.ndim:
+            dx = _loss_vjp(ctx, out_grad.contiguous().float(), inp, tgt, weight)
+            return dx, None, None, None, None, None
         N = ctx.N
         C = ctx.C
         D = ctx.D
