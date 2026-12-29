@@ -24,6 +24,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.type_utils import get_accumulator_dtype
+from flag_gems.utils.vtc_affine import affine_vjp
 
 logger = logging.getLogger(__name__)
 Tensor = torch.Tensor
@@ -510,7 +511,7 @@ class InstanceNorm(torch.autograd.Function):
                     TILE_N = triton.next_power_of_2(N)
                     TILE_M = triton.cdiv(1024, TILE_N)
                     grid = (triton.cdiv(M, TILE_M), 1, 1)
-                    instance_norm_persistent_kernel_multiline[grid](
+                    launch = instance_norm_persistent_kernel_multiline[grid](
                         x,
                         y,
                         weight,
@@ -525,6 +526,13 @@ class InstanceNorm(torch.autograd.Function):
                         TILE_N,
                         HAS_WEIGHT_BIAS=has_weight_bias,
                     )
+                    if getattr(ctx, "capture_vtc", False):
+                        ctx.launch = (
+                            instance_norm_persistent_kernel_multiline.jit_function,
+                            grid,
+                            (M, N, C, eps, TILE_M, TILE_N),
+                            dict(launch[1], HAS_WEIGHT_BIAS=has_weight_bias),
+                        )
                 elif N <= 4096:
                     TILE_N = triton.next_power_of_2(N)
                     grid = (M, 1, 1)
@@ -594,7 +602,11 @@ class InstanceNorm(torch.autograd.Function):
                     HAS_WEIGHT_BIAS=has_weight_bias,
                 )
 
-        ctx.save_for_backward(x, weight, mean, rstd)
+        if getattr(ctx, "capture_vtc", False):
+            ctx.bias_dtype = bias.dtype if has_weight_bias else None
+            ctx.save_for_backward(x, weight, mean, rstd)
+        else:
+            ctx.save_for_backward(x, weight, mean, rstd)
         ctx.M = M
         ctx.N = N
         ctx.C = C
@@ -669,4 +681,53 @@ def instance_norm(
 
     return InstanceNorm.apply(
         input, weight, bias, running_mean, running_var, use_input_stats, momentum, eps
+    )
+
+
+class _InstanceNormVTC(InstanceNorm):
+    @staticmethod
+    def forward(ctx, *args):
+        ctx.capture_vtc = True
+        return InstanceNorm.forward(ctx, *args)
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, w, mean, rstd = ctx.saved_tensors
+        # The bias is additive. Its primal value is absent from the
+        # original saved tensors and is not needed for the derivative.
+        bias = None if w is None else torch.zeros_like(w, dtype=ctx.bias_dtype)
+        grads = affine_vjp(
+            *ctx.launch, grad, x, w, bias, mean, rstd, ctx.needs_input_grad[:3]
+        )
+        return *grads, None, None, None, None, None, None
+
+
+def instance_norm_vtc(
+    input,
+    weight=None,
+    bias=None,
+    running_mean=None,
+    running_var=None,
+    use_input_stats=True,
+    momentum=0.1,
+    eps=1e-5,
+    cudnn_enable=False,
+):
+    """Use the original forward and apply AD only to normalization."""
+    if not use_input_stats or math.prod(input.shape[2:]) > 128:
+        raise NotImplementedError(
+            "No generated kernel for the selected instance normalization"
+        )
+    if (weight is None) != (bias is None):
+        raise NotImplementedError("Expected weight and bias together")
+    return _InstanceNormVTC.apply(
+        input,
+        weight,
+        bias,
+        running_mean,
+        running_var,
+        use_input_stats,
+        momentum,
+        eps,
+        cudnn_enable,
     )

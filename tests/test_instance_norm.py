@@ -217,3 +217,50 @@ def test_instance_norm_running_var_non_negative(shape):
         eps=1e-5,
     )
     assert bool(torch.all(running_var >= 0)), "running_var must stay non-negative"
+
+
+@pytest.mark.parametrize("width,training", [(73, True)])
+@pytest.mark.parametrize("affine", [False, True])
+def test_vtc_instance_norm(width, training, affine):
+    from flag_gems.fused.instance_norm import instance_norm_vtc
+
+    torch.manual_seed(815)
+    x = torch.randn(2, 3, width, device=flag_gems.device)
+    w, b = (torch.randn(3, device=x.device) if affine else None for _ in range(2))
+    data = (x, w, b)
+    before = [a.clone() for a in data if a is not None]
+    ref = [a.cpu().double().requires_grad_() for a in before]
+    rm = torch.randn(3, device=x.device)
+    rv = torch.rand(3, device=x.device) + 0.5
+    ref_mean, ref_var = rm.cpu().double(), rv.cpu().double()
+    want = torch.nn.functional.instance_norm(
+        ref[0],
+        ref_mean,
+        ref_var,
+        ref[1] if affine else None,
+        ref[2] if affine else None,
+        training,
+        0.1,
+        1e-4,
+    )
+    active = [a.requires_grad_() for a in data if a is not None]
+    y = instance_norm_vtc(x, w, b, rm, rv, training, 0.1, 1e-4)
+    torch.testing.assert_close(y.cpu(), want.float(), rtol=1e-5, atol=2e-6)
+    torch.testing.assert_close(rm.cpu(), ref_mean.float())
+    torch.testing.assert_close(rv.cpu(), ref_var.float())
+    saved = tuple(a.clone() for a in (rm, rv))
+    seed = torch.randn_like(y)
+    old = seed.clone()
+    gold = torch.autograd.grad(want, ref, seed.cpu().double())
+    for g in (seed, torch.zeros_like(seed), seed):
+        grads = torch.autograd.grad(y, active, g, retain_graph=True)
+        for a, z in zip(grads, gold):
+            if g is seed:
+                delta = a.cpu().double() - z
+                assert delta.norm() <= 3e-6 * z.norm()
+                assert delta.abs().max() <= 1e-5 * z.abs().max()
+            else:
+                assert not torch.count_nonzero(a)
+    assert torch.equal(seed, old)
+    assert all(torch.equal(a, z) for a, z in zip(active, before))
+    assert torch.equal(rm, saved[0]) and torch.equal(rv, saved[1])
