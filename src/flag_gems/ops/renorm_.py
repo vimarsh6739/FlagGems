@@ -194,8 +194,8 @@ def _renorm_last_kernel(
 def _renorm_tile_kernel(
     x_ptr,
     M,
-    Q,
-    P,
+    Q: tl.constexpr,
+    P: tl.constexpr,
     sM,
     sQ,
     sP,
@@ -205,6 +205,7 @@ def _renorm_tile_kernel(
     P_MODE: tl.constexpr,
     BQ: tl.constexpr,
     BM: tl.constexpr,
+    AD: tl.constexpr = False,
 ):
     """Q > 1: each program owns BM slices and walks the whole reduction."""
     pid = tl.program_id(0)
@@ -224,8 +225,8 @@ def _renorm_tile_kernel(
                 part = tl.max(tl.abs(x), axis=0)
                 acc = tl.maximum(acc, part)
             else:
-                acc += tl.sum(_renorm_term(x, P_MODE, p), axis=0)
-    norm = _renorm_norm(acc, P_MODE, inv_p)
+                acc += tl.sum(_renorm_term(x, P_MODE, p, AD), axis=0)
+    norm = _renorm_norm(acc, P_MODE, inv_p, AD)
     scale = tl.where(norm > maxnorm, maxnorm / norm, 1.0)
     for pp in range(0, P):
         poff = pp.to(tl.int64) * sP
@@ -414,5 +415,25 @@ def inplace_vjp(grad, x, p, dim, maxnorm):
             )
 
         else:
-            raise NotImplementedError("Expected the last-axis update")
+            bq = max(4, min(triton.next_power_of_2(q), 64))
+            bm = max(16, min(triton.next_power_of_2(m), 64))
+            reverse = vtc.autodiff(
+                _renorm_tile_kernel, fast_math=True, strong_zero=True
+            )
+            reverse[(triton.cdiv(m, bm),)](
+                arg,
+                m,
+                q,
+                planes,
+                q,
+                1,
+                q * m,
+                *args,
+                P_MODE=mode,
+                AD=True,
+                BQ=bq,
+                BM=bm,
+                num_warps=max(1, min(4, (bq * bm) // 256)),
+                num_stages=1,
+            )
     return dx.to(x.dtype)
