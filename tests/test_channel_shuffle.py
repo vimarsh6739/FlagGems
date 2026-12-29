@@ -35,3 +35,24 @@ def test_channel_shuffle(shape_groups, dtype):
     act_out = flag_gems.channel_shuffle(input_tensor, groups)
 
     utils.gems_assert_close(act_out, ref_out, dtype=dtype)
+
+
+@pytest.mark.channel_shuffle
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_channel_shuffle_linear_vjp(dtype):
+    x = torch.randn(
+        (5, 12, 7, 9), device=flag_gems.device, dtype=dtype
+    ).requires_grad_()
+    ref = x.detach().cpu().double().requires_grad_()
+    result = flag_gems.channel_shuffle(x, 3)
+    expected = torch.channel_shuffle(ref, 3)
+    torch.testing.assert_close(result.cpu(), expected.to(dtype), atol=0, rtol=0)
+    seed = torch.randn((*result.shape, 2), device=x.device, dtype=dtype)[..., 1]
+    saved = seed.clone()
+    for dy in (seed, torch.zeros_like(seed), seed):
+        (grad,) = torch.autograd.grad(result, x, dy, retain_graph=True)
+        (gold,) = torch.autograd.grad(
+            expected, ref, dy.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(grad.cpu(), gold.to(dtype), atol=0, rtol=0)
+        assert torch.equal(seed, saved)

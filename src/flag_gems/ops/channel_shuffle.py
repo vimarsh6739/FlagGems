@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.vtc_linear import linear_vjp
 
 
 @triton.jit
@@ -86,10 +87,7 @@ class ChannelShuffleFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, groups):
-        ctx.groups = x.shape[1] // groups if groups > 0 else 0
-        ctx.gradient_factory = _make_channel_gradient(
-            x.shape, x.dtype, x.device, x.numel(), ctx.groups
-        )
+        ctx.groups = groups
         return _channel_shuffle_forward(x, groups)
 
     @staticmethod
@@ -98,7 +96,24 @@ class ChannelShuffleFunction(torch.autograd.Function):
             return ChannelShuffleFunction._backward_once(ctx, grad)
         if grad.numel() == 0:
             return (torch.empty_like(grad), None)
-        return (ctx.gradient_factory(grad), None)
+        n, channels = grad.numel(), grad.shape[1]
+        spatial = n // (grad.shape[0] * channels)
+        point = grad.new_zeros(grad.shape)
+        dx = linear_vjp(
+            channel_shuffle_kernel.jit_function,
+            (triton.cdiv(n, 512),),
+            grad,
+            point,
+            n,
+            channels,
+            spatial,
+            ctx.groups,
+            tuple(point.shape),
+            tuple(point.stride()),
+            True,
+            512,
+        )
+        return dx, None
 
     @staticmethod
     @torch.autograd.function.once_differentiable
@@ -111,43 +126,3 @@ def channel_shuffle(input, groups):
     if torch.is_grad_enabled() and input.requires_grad:
         return ChannelShuffleFunction.apply(input, groups)
     return _channel_shuffle_forward(input, groups)
-
-
-# The inverse permutation depends on metadata only. Never cache tensor values
-# or streams: each invocation supplies the current gradient and a fresh output.
-_CHANNEL_GRAD_LAUNCHERS = {}
-
-
-def _make_channel_gradient(shape, dtype, device, n, groups):
-    channels = shape[1]
-    spatial = n // (shape[0] * channels) if n else 0
-    grid = (triton.cdiv(n, 512), 1, 1)
-    prefix = (device, dtype, n, channels, spatial, groups)
-    common = _CHANNEL_GRAD_LAUNCHERS.get((*prefix, True))
-
-    def gradient(grad):
-        nonlocal common
-        if (
-            n and torch_device_fn.current_device() != device.index
-        ) or not grad.is_contiguous():
-            return _channel_shuffle_forward(grad, groups)
-        out = torch.empty(shape, dtype=dtype, device=device)
-        if n:
-            aligned = grad.data_ptr() % 16 == 0
-            launch = (
-                common if aligned else _CHANNEL_GRAD_LAUNCHERS.get((*prefix, False))
-            )
-            args = (grad, out, n, channels, spatial, groups, (), (), True, 512)
-            if launch is None:
-                kernel = channel_shuffle_kernel.fn[grid](*args)
-                launch = kernel[grid]
-                if len(_CHANNEL_GRAD_LAUNCHERS) >= 256:
-                    _CHANNEL_GRAD_LAUNCHERS.pop(next(iter(_CHANNEL_GRAD_LAUNCHERS)))
-                _CHANNEL_GRAD_LAUNCHERS[(*prefix, aligned)] = launch
-            else:
-                launch(*args)
-            if aligned:
-                common = launch
-        return out
-
-    return gradient
