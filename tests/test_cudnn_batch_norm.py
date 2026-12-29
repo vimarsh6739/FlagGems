@@ -473,3 +473,56 @@ def test_cudnn_batch_norm_out_fast_path(shape, dtype):
         out3=torch.empty(0, device=flag_gems.device, dtype=torch.uint8),
     )
     _check(args, result, ref, True)
+
+
+@pytest.mark.parametrize(
+    "shape,training,dtype", [((3, 5, 2, 17), False, torch.float32)]
+)
+@pytest.mark.parametrize("layout", ["contiguous", "channels_last"])
+def test_vtc_cudnn_batch_norm(shape, training, dtype, layout):
+    from flag_gems.ops.cudnn_batch_norm import cudnn_batch_norm_vtc
+
+    torch.manual_seed(869)
+    x = torch.randn(*shape, dtype=dtype, device=flag_gems.device)
+    if layout == "channels_last":
+        x = x.contiguous(memory_format=torch.channels_last)
+    w, b, rm, rv = (
+        torch.randn(shape[1], dtype=dtype, device=x.device) for _ in range(4)
+    )
+    rv = rv.abs() + 0.5
+    args = (x, w, b)
+    original = [t.clone() for t in args]
+    pts = [v.requires_grad_() for v in args]
+    ref = [a.cpu().double().requires_grad_() for a in original]
+    mu, var = rm.cpu().double(), rv.cpu().double()
+    eps = 1e-4
+    z, m, r = torch.native_batch_norm(ref[0], *ref[1:], mu, var, training, 0.13, eps)
+    out = cudnn_batch_norm_vtc(x, w, b, rm, rv, training, 0.13, eps)
+    y, mean, inv, reserve = out
+    assert not reserve.numel()
+    for a, v in zip((y, mean, inv, rm, rv), (z, m, r, mu, var)):
+        torch.testing.assert_close(
+            a.cpu(),
+            v.to(dtype),
+            rtol=1e-5 if dtype == torch.float32 else 1e-11,
+            atol=2e-6 if dtype == torch.float32 else 1e-12,
+        )
+    seed = torch.randn(shape, dtype=dtype, device=x.device)
+    saved = tuple(v.clone() for v in (seed, rm, rv, *out))
+    want = torch.autograd.grad(z, ref, seed.cpu().double())
+    for g in (seed, torch.zeros_like(seed), seed):
+        grads = torch.autograd.grad(y, pts, g, retain_graph=True)
+        for a, v in zip(grads, want):
+            if g is seed:
+                d = a.cpu().double() - v
+                assert (
+                    d.norm() <= (3e-6 if dtype == torch.float32 else 1e-11) * v.norm()
+                )
+                assert (
+                    d.abs().max()
+                    <= (1e-5 if dtype == torch.float32 else 1e-10) * v.abs().max()
+                )
+            else:
+                assert not torch.count_nonzero(a)
+    assert all(torch.equal(a, v) for a, v in zip((seed, rm, rv, *out), saved))
+    assert all(torch.equal(a, v) for a, v in zip(pts, original))

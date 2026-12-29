@@ -18,6 +18,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
@@ -753,4 +754,82 @@ def cudnn_batch_norm_out(
         out1=out1,
         out2=out2,
         out3=out3,
+    )
+
+
+class _CudnnBatchNormVTC(_CudnnBatchNorm):
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_output, *_):
+        x, w, mean, stat, _ = ctx.saved_tensors
+        needs = ctx.needs_input_grad[:3]
+        c = x.shape[1]
+        s = math.prod(x.shape[2:])
+        eps = ctx.epsilon
+        double = x.dtype == torch.float64
+        # Normalize the replay layout. Match the forward's accumulation
+        # precision when the activation is narrower than the parameters.
+        point = x.contiguous().to(w.dtype)
+        bias = torch.zeros(ctx.bias_shape, dtype=w.dtype, device=w.device)
+        args = point, w, bias
+        dx, dw, db = grads = tuple(
+            torch.zeros_like(v) if need else None for v, need in zip(args, needs)
+        )
+        names = tuple(k for k, need in zip(("X", "W", "Bias"), needs) if need)
+
+        def bind(a, g=None):
+            return vtc.Duplicated(a, g) if g is not None else vtc.Const(a)
+
+        active = tuple(bind(a, g) for a, g in zip(args, grads))
+        seed = vtc.DuplicatedNoNeed.from_seed(grad_output.contiguous().to(w.dtype))
+        with torch_device_fn.device(x.device):
+            size = point.numel()
+            reverse = vtc.autodiff(
+                _bn_apply.jit_function, fast_math=True, zeroed_grad_args=names
+            )
+            reverse[(triton.cdiv(size, _ELEMENT_BLOCK),)](
+                *active,
+                bind(mean),
+                bind(stat),
+                seed,
+                size,
+                c,
+                s,
+                False,
+                False,
+                eps,
+                _ELEMENT_BLOCK,
+                double,
+            )
+        if dx is not None:
+            dx = dx.to(x.dtype)
+        return dx, dw, db, None, None, None, None, None, None, None
+
+
+def cudnn_batch_norm_vtc(
+    input,
+    weight,
+    bias,
+    running_mean,
+    running_var,
+    training,
+    exponential_average_factor,
+    epsilon,
+):
+    """Generate derivatives of the generic cuDNN-compatible Triton kernels."""
+    if training or (input.dtype == torch.float64 and input.is_contiguous()):
+        raise NotImplementedError(
+            "No generated derivative for this cuDNN batch normalization specialization"
+        )
+    return _CudnnBatchNormVTC.apply(
+        input,
+        weight,
+        bias,
+        running_mean,
+        running_var,
+        training,
+        exponential_average_factor,
+        epsilon,
+        _forward,
+        None,
     )
