@@ -309,8 +309,23 @@ def test_log1p_backward_fused_kernel_count(dtype):
         for event in prof.key_averages()
         if event.device_time_total > 0
     ]
-    backward = [(name, count) for name, count in launches if "log1p_backward" in name]
+    backward = [
+        (name, count) for name, count in launches if "revdiffelog1p_func" in name
+    ]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     # ATen's composite backward shows up as a separate add and div kernel.
     composite = [name for name, _ in launches if "_add" in name or "_div" in name]
     assert not composite, launches
+
+
+@pytest.mark.log1p_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_log1p_backward_fp64(dtype):
+    # Keep the independent ATen bit-pattern test above. Its lowered-precision
+    # intermediate rounding and the exact derivative are different objectives.
+    x = torch.linspace(-0.99, 8.0, 131071, device=flag_gems.device).to(dtype)
+    seed = torch.linspace(-3.0, 1.0, x.numel(), device=x.device).to(dtype)
+    ref = x.cpu().double().requires_grad_()
+    (dx,) = torch.autograd.grad(torch.log1p(ref), ref, seed.cpu().double())
+    actual = flag_gems.log1p_backward(seed, x)
+    torch.testing.assert_close(actual.cpu(), dx.to(dtype), rtol=1e-6, atol=1e-7)
