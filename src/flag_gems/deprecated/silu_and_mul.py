@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -31,20 +32,6 @@ def silu_and_mul_kernel(x, y):
     return x_silu * y
 
 
-@pointwise_dynamic(
-    promotion_methods=[(0, 1, 2, "DEFAULT"), (0, 1, 2, "DEFAULT")], num_outputs=2
-)
-@triton.jit
-def silu_and_mul_grad_kernel(x, y, dgrad):
-    x_fp32 = x.to(tl.float32)
-    sig = 1 / (1 + tl.exp(-x_fp32))
-    x_silu = x_fp32 * sig
-    d_x_silu = sig * (1 + x_fp32 * (1 - sig))
-    dx = d_x_silu * dgrad * y
-    dy = dgrad * x_silu
-    return dx, dy
-
-
 class SiluAndMul(torch.autograd.Function):
     @staticmethod
     def forward(ctx, A, B):
@@ -55,7 +42,9 @@ class SiluAndMul(torch.autograd.Function):
     def backward(ctx, grad_output):
         A, B = ctx.saved_tensors
         logger.debug("GEMS SILU_AND_MUL_BACKWARD")
-        grad_A, grad_B = silu_and_mul_grad_kernel(A, B, grad_output)
+        grad_A, grad_B = pointwise_vjp(
+            silu_and_mul_kernel, grad_output, A, B, active=(0, 1)
+        )
         return grad_A, grad_B
 
 
