@@ -162,7 +162,7 @@ def celoss_indices_smooth_kernel(
     w_tgt_ptr,
     ignore_index,
     label_smoothing,
-    C,
+    C: tl.constexpr,
     D,
     BLOCK_C: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -175,7 +175,7 @@ def celoss_indices_smooth_kernel(
     tgt_mask = offset_d < D
     tgt = tl.load(tgt_ptrs, mask=tgt_mask, other=0)
 
-    ignore_mask = not (tgt == ignore_index) and tgt_mask
+    ignore_mask = (tgt != ignore_index) & tgt_mask
 
     if w_ptr is None:
         w_tgt = ignore_mask
@@ -190,7 +190,7 @@ def celoss_indices_smooth_kernel(
     for off in range(0, C, BLOCK_C):
         offset_c = off + tl.arange(0, BLOCK_C)
         inp_ptrs = inp_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
-        mask = offset_c[:, None] < C and offset_d[None, :] < D
+        mask = (offset_c[:, None] < C) & (offset_d[None, :] < D)
         inp = tl.load(inp_ptrs, mask, other=-float("inf")).to(tl.float32)
         cur_max = tl.maximum(tmp_max, inp)
         cur_exp = tl.exp(inp - cur_max)
@@ -205,7 +205,7 @@ def celoss_indices_smooth_kernel(
     for off in range(0, C, BLOCK_C):
         offset_c = off + tl.arange(0, BLOCK_C)
         inp_ptrs = inp_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
-        mask = offset_c[:, None] < C and offset_d[None, :] < D
+        mask = (offset_c[:, None] < C) & (offset_d[None, :] < D)
         inp = tl.load(inp_ptrs, mask, other=0).to(tl.float32)
 
         w_mask = offset_c < C
@@ -597,6 +597,7 @@ def _tuned_reverse(primal):
 
 _probability_reverse = _tuned_reverse(celoss_probability_kernel)
 _indices_reverse = _tuned_reverse(celoss_indices_kernel)
+_indices_smooth_reverse = _tuned_reverse(celoss_indices_smooth_kernel)
 
 
 def _loss_vjp(ctx, seed, inp, tgt, weight):
@@ -611,7 +612,8 @@ def _loss_vjp(ctx, seed, inp, tgt, weight):
     elif ctx.label_smoothing == 0:
         pullback = _indices_reverse
     else:
-        raise NotImplementedError("Unsupported loss")
+        pullback = _indices_smooth_reverse
+
     with torch_device_fn.device(inp.device):
         pullback[grid](
             seed,
@@ -723,7 +725,7 @@ class CrossEntropyLoss(torch.autograd.Function):
         logger.debug("GEMS CrossEntropyLoss VJP")
 
         inp, tgt, weight = ctx.saved_tensors
-        if ctx.reduction == 0 and (tgt.ndim == inp.ndim or ctx.label_smoothing == 0):
+        if ctx.reduction == 0:
             dx = _loss_vjp(ctx, out_grad.contiguous().float(), inp, tgt, weight)
             return dx, None, None, None, None, None
         N = ctx.N
