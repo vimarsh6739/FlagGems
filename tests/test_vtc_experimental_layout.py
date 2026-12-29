@@ -110,3 +110,18 @@ def test_vtc_upsample_nearest3d(dtype):
         lambda g, t: (primal_vjp(g, t, size),),
         x,
     )
+
+
+@pytest.mark.copy_
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_copy(dtype):
+    from flag_gems.experimental_ops.copy_ import copy__Tensor, source_vjp
+
+    x = _rand(dtype, 47, 93)
+    target = torch.float64 if dtype == torch.float32 else torch.float32
+    _check(
+        lambda t: copy__Tensor(torch.empty_like(t, dtype=target), t),
+        lambda t: t.clone(),
+        lambda g, t: (source_vjp(g, t),),
+        x,
+    )

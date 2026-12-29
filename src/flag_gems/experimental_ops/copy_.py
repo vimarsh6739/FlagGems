@@ -128,3 +128,27 @@ def copy__int(self: torch.Tensor, src: int, non_blocking: bool = False):
 
 def copy__float(self: torch.Tensor, src: float, non_blocking: bool = False):
     return _launch_fill_scalar(self, float(src))
+
+
+def source_vjp(grad, src):
+    """Reverse the source of a full floating-point tensor overwrite."""
+    from flag_gems.utils.vtc_linear import linear_vjp
+
+    if (
+        not src.is_cuda
+        or src.device != grad.device
+        or src.numel() != grad.numel()
+        or not src.is_floating_point()
+        or not grad.is_floating_point()
+    ):
+        raise ValueError("Expected compatible real CUDA tensors")
+    return linear_vjp(
+        _copy_kernel,
+        (triton.cdiv(src.numel(), 1024),),
+        grad,
+        src.resolve_neg().contiguous(),
+        src.numel(),
+        output_first=True,
+        BLOCK_SIZE=1024,
+        DST_DTYPE=_tl_dtype_from_torch(grad.dtype),
+    )
