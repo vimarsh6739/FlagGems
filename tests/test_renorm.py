@@ -208,7 +208,7 @@ def test_renorm_backward_noncontiguous(dtype):
     ),
 )
 @utils._SKIP_CUDA_PROFILER_ON_NPU
-def test_renorm_backward_single_kernel():
+def test_renorm_backward_two_stages():
     from torch.profiler import ProfilerActivity, profile
 
     inp = torch.randn(
@@ -226,6 +226,14 @@ def test_renorm_backward_single_kernel():
         for event in prof.key_averages()
         if event.device_time_total > 0
     ]
-    backward = [item for item in launches if "renorm_backward" in item[0].lower()]
-    assert len(backward) == 1 and backward[0][1] == 1, launches
-    assert sum(count for _, count in launches) == 1, launches
+
+    # Replay the norms, then reverse the scale and norm launches.
+    # Copies and initialization of the input shadows are separate.
+    def count(name):
+        return sum(n for k, n in launches if name in k.lower())
+
+    assert count("revdifferenorm_kernel_norms") == 1, launches
+    assert count("revdifferenorm_kernel_scale") == 1, launches
+    assert count("renorm_kernel_norms") == 2, launches
+    assert count("renorm_kernel_scale") == 1, launches
+    assert count("renorm_backward_kernel") == 0, launches
