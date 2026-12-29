@@ -348,6 +348,8 @@ def scan_part_min_abc_kernel(
     part_base,
     BLOCK_SIZE: tl.constexpr,
     USE_OUT_INDICES: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
+    INDEX_STRIDE: tl.constexpr = 1,
 ):
     pid_a = ext.program_id(0)
     pid_b = part_base + ext.program_id(1)
@@ -360,34 +362,43 @@ def scan_part_min_abc_kernel(
     offset = a_idx * B * C + b_idx * C + c_idx
 
     mask = b_idx < B
-    max_value = get_dtype_max(inp.type.element_ty)
-    # Clamped load + select instead of a masked strided load: the masked form
-    # is miscompiled by some backends, which then read other blocks' data
-    # (visible as a wrong partial max for the last, partially-filled block).
-    safe_off = a_idx * B * C + tl.minimum(b_idx, B - 1) * C + c_idx
-    inp_vals = tl.load(inp + safe_off)
-    inp_vals = tl.where(mask, inp_vals, max_value)
-    if (
-        tl.constexpr(inp_vals.dtype.is_int64())
-        or tl.constexpr(inp_vals.dtype.is_uint64())
-    ) or tl.constexpr(inp_vals.dtype.is_fp64()):
-        inp_vals = inp_vals
-    elif tl.constexpr(inp_vals.dtype.is_int()):
-        inp_vals = inp_vals.to(tl.int32)
+    if REUSE_INDEX:
+        loc = tl.load(out_indices + offset, mask, other=0) // INDEX_STRIDE
     else:
-        inp_vals = inp_vals.to(tl.float32)
-    if tl.constexpr(USE_OUT_INDICES):
-        in_indices_vals = tl.load(out_indices + safe_off)
-        in_indices_vals = tl.where(mask, in_indices_vals, -1)
+        max_value = get_dtype_max(inp.type.element_ty)
+        # Clamped load + select instead of a masked strided load: the masked form
+        # is miscompiled by some backends, which then read other blocks' data
+        # (visible as a wrong partial max for the last, partially-filled block).
+        safe_off = a_idx * B * C + tl.minimum(b_idx, B - 1) * C + c_idx
+        inp_vals = tl.load(inp + safe_off)
+        inp_vals = tl.where(mask, inp_vals, max_value)
+        if (
+            tl.constexpr(inp_vals.dtype.is_int64())
+            or tl.constexpr(inp_vals.dtype.is_uint64())
+        ) or tl.constexpr(inp_vals.dtype.is_fp64()):
+            inp_vals = inp_vals
+        elif tl.constexpr(inp_vals.dtype.is_int()):
+            inp_vals = inp_vals.to(tl.int32)
+        else:
+            inp_vals = inp_vals.to(tl.float32)
+        if tl.constexpr(USE_OUT_INDICES):
+            in_indices_vals = tl.load(out_indices + safe_off)
+            in_indices_vals = tl.where(mask, in_indices_vals, -1)
+        else:
+            in_indices_vals = b_idx
+        result, cummin_indices = tl_cummin(inp_vals, in_indices_vals, axis=0)
+
+        loc = cummin_indices
+        tl.store(out_indices + offset, loc, mask)
+    if REUSE_INDEX or not USE_OUT_INDICES:
+        # The local scan chooses the rightmost winner. Its global
+        # location is the only input needed to replay the value load.
+        value = tl.load(inp + (a_idx * B * C + loc * C + c_idx), mask, other=0.0)
+        tl.store(out + offset, value, mask)
     else:
-        in_indices_vals = b_idx
-    result, cummin_indices = tl_cummin(inp_vals, in_indices_vals, axis=0)
-
-    out_ptrs = out + offset
-    tl.store(out_ptrs, result, mask=mask)
-
-    out_indices_ptrs = out_indices + offset
-    tl.store(out_indices_ptrs, cummin_indices, mask=mask)
+        # The recursive scan stores absolute positions, not offsets
+        # into this shorter array of between-tile extrema.
+        tl.store(out + offset, result, mask)
 
 
 @libentry()
@@ -590,4 +601,6 @@ def cummin(
 
 
 def cummin_backward_vtc(grad_output, input, indices, dim):
-    return selected_scan_vjp(grad_output, indices, dim, scan_part_min_kernel)
+    return selected_scan_vjp(
+        grad_output, indices, dim, scan_part_min_kernel, scan_part_min_abc_kernel
+    )

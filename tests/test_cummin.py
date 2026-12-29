@@ -97,7 +97,9 @@ def test_cummin_with_nan(shape, dtype, nan_ratio):
 
 
 @pytest.mark.cummin
-@pytest.mark.parametrize("shape,dim", [((313,), 0), ((1027,), 0)])
+@pytest.mark.parametrize(
+    "shape,dim", [((313,), 0), ((1027,), 0), ((3, 137, 7), 1), ((5, 515), -1)]
+)
 def test_vtc_cummin(shape, dim):
     from flag_gems.ops.cummin import cummin_backward_vtc
 
