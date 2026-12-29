@@ -23,7 +23,8 @@ import vtc
 from flag_gems.ops.resolve_neg import resolve_neg
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils.reduction_helpers import contiguous_cast, copy_to
+from flag_gems.utils.reduction_helpers import _copy_value, contiguous_cast, copy_to
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 _HOST_SOURCE_CHECK = device.vendor_name == "kunlunxin"
@@ -356,8 +357,7 @@ def masked_scatter_vjp(grad, inp, mask, source, needs=(True, True)):
             inp.new_zeros(shape) if nx else None,
             torch.zeros_like(source) if ns else None,
         )
-    if not dense and nx:
-        raise NotImplementedError("Expected only source activity for sparse updates")
+
     x = inp.new_zeros(shape)
     src = source.new_zeros(source.shape)
     ds = torch.zeros_like(src) if ns else None
@@ -403,7 +403,9 @@ def masked_scatter_vjp(grad, inp, mask, source, needs=(True, True)):
                 False,
             )
             return dx, ds
-
+        if nx:
+            shadow = grad.resolve_neg().clone(memory_format=torch.contiguous_format)
+            output = vtc.Duplicated(x, shadow)
         if tiles == 1:
             reverse = vtc.autodiff(
                 _small_masked_scatter.jit_function,
@@ -426,4 +428,6 @@ def masked_scatter_vjp(grad, inp, mask, source, needs=(True, True)):
                 block,
                 src.numel() < n,
             )
-        return None, ds
+        # The private destination shadow now belongs to the original copy.
+        dx = pointwise_vjp(_copy_value, shadow, x)[0] if nx else None
+        return dx, ds

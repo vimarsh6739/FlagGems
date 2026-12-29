@@ -132,9 +132,7 @@ def test_vtc_masked_scatter(n, full):
     seed = torch.randn(n, 2, device=x.device)[:, 1]
     old = seed.clone()
     want = torch.autograd.grad(z, (a, b), seed.cpu().double())
-    for needs in (
-        [(False, True), (True, False), (True, True)] if full else [(False, True)]
-    ):
+    for needs in [(False, True), (True, False), (True, True)]:
         for g in (seed, torch.zeros_like(seed), seed):
             got = masked_scatter_vjp(g, x, mask, src, needs)
             for on, value, target in zip(needs, got, want):
