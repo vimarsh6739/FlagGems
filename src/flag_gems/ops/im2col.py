@@ -20,9 +20,9 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.ops.col2im import col2im
 from flag_gems.runtime import device
 from flag_gems.utils import libentry
+from flag_gems.utils.vtc_linear import tuned_linear_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -70,13 +70,13 @@ def im2col_kernel(
     outW,
     rows_total,  # C * kH * kW
     L,  # outH * outW
-    num_row_tiles,  # ceil_div(rows_total, BLOCK_M)
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
     pid0 = tl.program_id(0)
     pid1 = tl.program_id(1)
 
+    num_row_tiles = tl.cdiv(rows_total, BLOCK_M)
     n = pid0 // num_row_tiles
     row_tile = pid0 % num_row_tiles
 
@@ -132,7 +132,7 @@ def im2col_kernel(
     tl.store(ptrs_out, vals, mask=(mask_rows[:, None] & mask_cols[None, :]))
 
 
-def _launch_im2col_kernel(x, out, kH, kW, dH, dW, pH, pW, sH, sW):
+def _launch_im2col_kernel(x, out, kH, kW, dH, dW, pH, pW, sH, sW, *, reverse=False):
     assert (
         x.device.type == device.name and out.device.type == device.name
     ), f"Inputs must be on the {device.name} device"
@@ -145,15 +145,14 @@ def _launch_im2col_kernel(x, out, kH, kW, dH, dW, pH, pW, sH, sW):
     L = outH * outW
 
     if rows_total == 0 or L == 0 or N == 0:
-        return  # Nothing to do
+        return x.new_zeros(x.shape) if reverse else None
 
-    num_row_tiles = triton.cdiv(rows_total, 64)  # BLOCK_M default
-    num_col_tiles = triton.cdiv(L, 128)  # BLOCK_N default
-    grid = (N * num_row_tiles, num_col_tiles)
-
-    im2col_kernel[grid](
-        x,
-        out,
+    # A fixed 64 x 128 grid misses elements for narrower trials.
+    grid = lambda meta: (
+        N * triton.cdiv(rows_total, meta["BLOCK_M"]),
+        triton.cdiv(L, meta["BLOCK_N"]),
+    )
+    args = (
         N,
         C,
         H,
@@ -170,8 +169,10 @@ def _launch_im2col_kernel(x, out, kH, kW, dH, dW, pH, pW, sH, sW):
         outW,
         rows_total,
         L,
-        num_row_tiles,
     )
+    if reverse:
+        return tuned_linear_vjp(im2col_kernel, grid, x, out, *args)
+    im2col_kernel[grid](x, out, *args)
 
 
 def im2col_backward(
@@ -199,14 +200,17 @@ def im2col_backward(
         raise ValueError("im2col_backward expects a 2D or 3D grad_output")
 
     H, W = input_size
-    out = col2im(
-        grad,
-        [int(H), int(W)],
-        [kH, kW],
-        [dH, dW],
-        [pH, pW],
-        [sH, sW],
-    )
+    batch, rows, length = grad.shape
+    if min(kH, kW, dH, dW, sH, sW) <= 0 or min(pH, pW) < 0:
+        raise ValueError("Invalid kernel, dilation, padding or stride")
+    oh, ow = _compute_output_dims(H, W, kH, kW, dH, dW, pH, pW, sH, sW)
+    if rows % (kH * kW) or length != oh * ow:
+        raise ValueError("Gradient shape does not match the column geometry")
+    dtype = torch.float64 if grad.dtype == torch.float64 else torch.float32
+    x = grad.new_zeros((batch, rows // (kH * kW), H, W), dtype=dtype)
+    out = _launch_im2col_kernel(
+        x, grad.to(dtype), kH, kW, dH, dW, pH, pW, sH, sW, reverse=True
+    ).to(grad.dtype)
     return out.squeeze(0) if squeeze else out
 
 

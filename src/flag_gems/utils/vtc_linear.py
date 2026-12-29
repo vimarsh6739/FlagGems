@@ -17,6 +17,7 @@
 
 from functools import lru_cache
 
+import triton
 import vtc
 
 from flag_gems.runtime import torch_device_fn
@@ -41,4 +42,38 @@ def linear_vjp(fn, grid, seed, point, *sizes, output_first=False, **opts):
         args = (out, active) if output_first else (active, out)
         with torch_device_fn.device(seed.device):
             _linear_reverse(fn, int(output_first))[grid](*args, *sizes, **opts)
+    return dx
+
+
+class _TunedLinearVJP:
+    def __init__(self, kernel):
+        self.fn = kernel.jit_function
+        self.arg_names = ["point", "seed", "dx", *self.fn.arg_names[2:]]
+        self.reverse = _linear_reverse(self.fn, 0)
+
+    def run(self, point, seed, dx, *args, grid, warmup, **meta):
+        return self.reverse.run(
+            vtc.Duplicated(point, dx),
+            vtc.DuplicatedNoNeed.from_seed(seed),
+            *args,
+            grid=grid,
+            warmup=warmup,
+            **meta,
+        )
+
+
+@lru_cache(None)
+def _tuned_linear(kernel):
+    # Both directions use the forward table and its shape keys.
+    tuner = kernel.fn
+    return triton.autotune(configs=tuner.configs, key=tuner.keys, reset_to_zero=["dx"])(
+        _TunedLinearVJP(kernel)
+    )
+
+
+def tuned_linear_vjp(kernel, grid, point, seed, *args):
+    dx = point.new_zeros(point.shape)
+    if dx.numel() and seed.numel():
+        with torch_device_fn.device(seed.device):
+            _tuned_linear(kernel)[grid](point, seed, dx, *args)
     return dx
