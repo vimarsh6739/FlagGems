@@ -79,6 +79,7 @@ def _masked_softmax_kernel_mt1_lastdim(
     batch_idx = pid // outer_div_B
     m = tl.load(mask_ptr + batch_idx * K + k_offsets, mask=valid, other=True)
 
+    m = m != 0
     x_f32 = x.to(tl.float32)
     neg_inf = float("-inf")
     x_masked = tl.where(m, neg_inf, x_f32)
@@ -244,6 +245,17 @@ def masked_softmax_primal_vjp(seed, x, mask, result, dim=-1, mask_type=2):
     if mask_type == 2:
         if mask.shape != x.shape:
             raise ValueError("A type-two mask must have the logits shape")
+
+    elif mask_type == 1 and mask.ndim == 2:
+        if mask.shape != (point.shape[0], k):
+            raise ValueError("Expected one key mask per batch")
+        if dim == x.ndim - 1:
+            selected = _masked_softmax_kernel_mt1_lastdim
+            layout = m // mask.shape[0]
+        else:
+            shape = [1] * x.ndim
+            shape[0], shape[dim] = mask.shape
+            mask = mask.view(shape).expand_as(x)
 
     else:
         raise ValueError("Unsupported mask type or layout")
