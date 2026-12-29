@@ -193,3 +193,11 @@ def test_vtc_clip():
         lambda a: torch.clamp(a, -0.5, 0.5),
         lambda g: m.clip_vjp(g, x, -0.5, 0.5),
     )
+
+
+@pytest.mark.clip
+def test_vtc_clip_min():
+    m = import_module("flag_gems.ops.clip")
+    x = sample(23, 53)
+    y = m.clip(x, -0.5)
+    check((x,), y, lambda a: torch.clamp(a, -0.5), lambda g: m.clip_min_vjp(g, x, -0.5))
