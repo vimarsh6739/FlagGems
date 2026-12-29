@@ -24,20 +24,9 @@ from flag_gems.ops.mean import mean as gems_mean
 from flag_gems.ops.mean import mean_kernel_1, mean_kernel_2
 from flag_gems.ops.sum import sum as gems_sum
 from flag_gems.ops.sum import sum_kernel_1, sum_kernel_2
-from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.vtc import pointwise_vjp
 from flag_gems.utils.vtc_reduce import full_reduction_vjp
-
-
-@triton.jit
-def strided_offset(index, shape: tl.constexpr, strides: tl.constexpr):
-    offset = tl.full(index.shape, 0, tl.int64)
-    for axis in tl.static_range(len(shape) - 1, -1, -1):
-        offset += index % shape[axis] * strides[axis]
-        index //= shape[axis]
-    return offset
-
 
 logger = logging.getLogger(__name__)
 
@@ -157,83 +146,6 @@ def binary_cross_entropy_with_logits_(
         return out
 
 
-@triton.jit
-def _bce_backward_kernel(
-    X,
-    T,
-    W,
-    P,
-    G,
-    DX,
-    DT,
-    N,
-    SHAPE: tl.constexpr,
-    XS: tl.constexpr,
-    TS: tl.constexpr,
-    WS: tl.constexpr,
-    PS: tl.constexpr,
-    GS: tl.constexpr,
-    HAS_W: tl.constexpr,
-    HAS_P: tl.constexpr,
-    REDUCTION: tl.constexpr,
-    NEED_X: tl.constexpr,
-    NEED_T: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    x0 = tl.load(X + strided_offset(i, SHAPE, XS), i < N, other=0)
-    t0 = tl.load(T + strided_offset(i, SHAPE, TS), i < N, other=0)
-    dtype: tl.constexpr = x0.dtype
-    x, target = x0.to(tl.float32), t0.to(tl.float32)
-    if REDUCTION == 0:
-        grad = tl.load(G + strided_offset(i, SHAPE, GS), i < N, other=0).to(tl.float32)
-    else:
-        grad = tl.load(G).to(tl.float32)
-    if HAS_W:
-        weight = tl.load(W + strided_offset(i, SHAPE, WS), i < N, other=0).to(
-            tl.float32
-        )
-    if HAS_P:
-        positive = tl.load(P + strided_offset(i, SHAPE, PS), i < N, other=0).to(
-            tl.float32
-        )
-    if NEED_X:
-        sigmoid = (
-            tl_extra_shim.div_rn(1.0, 1.0 + tl_extra_shim.exp(-x))
-            .to(dtype)
-            .to(tl.float32)
-        )
-        if HAS_P:
-            t = (positive * target).to(dtype).to(tl.float32)
-            a = (t + 1.0).to(dtype).to(tl.float32)
-            a = (a - target).to(dtype).to(tl.float32)
-            a = (a * sigmoid).to(dtype).to(tl.float32)
-            dx = (a - t).to(dtype).to(tl.float32)
-        else:
-            dx = (sigmoid - target).to(dtype).to(tl.float32)
-        dx = (dx * grad).to(dtype).to(tl.float32)
-        if HAS_W:
-            dx = (dx * weight).to(dtype).to(tl.float32)
-        if REDUCTION == 1:
-            dx = dx / N
-        tl.store(DX + i, dx, i < N)
-    if NEED_T:
-        if HAS_P:
-            log_term = tl_extra_shim.log1p(tl_extra_shim.exp(-tl.abs(x)))
-            log_s = (-tl.maximum(-x, 0.0) - log_term).to(dtype).to(tl.float32)
-            log_not_s = (-tl.maximum(x, 0.0) - log_term).to(dtype).to(tl.float32)
-            weighted = (positive * log_s).to(dtype).to(tl.float32)
-            dt = (log_not_s - weighted).to(dtype).to(tl.float32)
-            dt = (dt * grad).to(dtype).to(tl.float32)
-        else:
-            dt = (-x * grad).to(dtype).to(tl.float32)
-        if HAS_W:
-            dt = (dt * weight).to(dtype).to(tl.float32)
-        if REDUCTION == 1:
-            dt = dt / N
-        tl.store(DT + i, dt, i < N)
-
-
 class BCEWithLogitsFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, target, weight, pos_weight, reduction):
@@ -255,70 +167,23 @@ class BCEWithLogitsFunction(torch.autograd.Function):
             fn = binary_cross_entropy_with_logits_pos_weight_kernel
             params = (pos_weight,)
         else:
-            fn = None
-        if fn is not None:
-            if ctx.reduction == 1:
-                grad = full_reduction_vjp(
-                    grad,
-                    x.shape,
-                    grad.dtype,
-                    mean_kernel_1,
-                    mean_kernel_2,
-                    average=True,
-                )
-            elif ctx.reduction == 2:
-                grad = full_reduction_vjp(
-                    grad, x.shape, grad.dtype, sum_kernel_1, sum_kernel_2
-                )
-            active = tuple(i for i in (0, 1) if ctx.needs_input_grad[i])
-            derivatives = pointwise_vjp(fn, grad, x, target, *params, active=active)
-            grads = dict(zip(active, derivatives))
-            return grads.get(0), grads.get(1), None, None, None
-
-        dx = (
-            torch.empty(x.shape, dtype=x.dtype, device=x.device)
-            if ctx.needs_input_grad[0]
-            else None
-        )
-        dt = (
-            torch.empty(target.shape, dtype=target.dtype, device=target.device)
-            if ctx.needs_input_grad[1]
-            else None
-        )
-
-        def strides(t):
-            if t is None:
-                return ()
-            shape = (1,) * (x.ndim - t.ndim) + tuple(t.shape)
-            raw = (0,) * (x.ndim - t.ndim) + tuple(t.stride())
-            return tuple(0 if n == 1 else st for n, st in zip(shape, raw))
-
-        if x.numel():
-            with torch_device_fn.device(x.device):
-                _bce_backward_kernel[(triton.cdiv(x.numel(), 512),)](
-                    x,
-                    target,
-                    weight,
-                    pos_weight,
-                    grad,
-                    dx,
-                    dt,
-                    x.numel(),
-                    tuple(x.shape),
-                    tuple(x.stride()),
-                    tuple(target.stride()),
-                    strides(weight),
-                    strides(pos_weight),
-                    tuple(grad.stride()),
-                    weight is not None,
-                    pos_weight is not None,
-                    ctx.reduction,
-                    dx is not None,
-                    dt is not None,
-                    512,
-                    enable_fp_fusion=False,
-                )
-        return dx, dt, None, None, None
+            fn = binary_cross_entropy_with_logits_weight_pos_weight_kernel
+            params = (
+                weight,
+                pos_weight,
+            )
+        if ctx.reduction == 1:
+            grad = full_reduction_vjp(
+                grad, x.shape, grad.dtype, mean_kernel_1, mean_kernel_2, average=True
+            )
+        elif ctx.reduction == 2:
+            grad = full_reduction_vjp(
+                grad, x.shape, grad.dtype, sum_kernel_1, sum_kernel_2
+            )
+        active = tuple(i for i in (0, 1) if ctx.needs_input_grad[i])
+        derivatives = pointwise_vjp(fn, grad, x, target, *params, active=active)
+        grads = dict(zip(active, derivatives))
+        return grads.get(0), grads.get(1), None, None, None
 
 
 def binary_cross_entropy_with_logits(

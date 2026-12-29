@@ -249,7 +249,7 @@ def _restore_registrar_state():
 
 @pytest.mark.binary_cross_entropy_with_logits_backward
 @pytest.mark.parametrize(
-    "weighted, positive", [(False, False), (True, False), (False, True)]
+    "weighted, positive", [(False, False), (True, False), (False, True), (True, True)]
 )
 @pytest.mark.parametrize("active", [(0,), (1,), (0, 1)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
@@ -310,3 +310,45 @@ def test_logits_infinite_weighted_scores():
     actual = torch.autograd.grad(out, (x, t), seed)
     expected = torch.autograd.grad(gold, (x, t), seed.double())
     torch.testing.assert_close(actual, expected, equal_nan=True)
+
+
+@pytest.mark.binary_cross_entropy_with_logits_backward
+@pytest.mark.parametrize(
+    "dtype,seed,weighted,positive,reduction",
+    [
+        (torch.bfloat16, i, w, p, r)
+        for i in range(8)
+        for w in [False, True]
+        for p in [False, True]
+        for r in range(3)
+    ]
+    + [(d, 1, True, True, 0) for d in (torch.float16, torch.float32)],
+)
+def test_logits_all_fp16_bit_patterns_fp64(dtype, seed, weighted, positive, reduction):
+    torch.manual_seed(seed)
+    values = (
+        torch.arange(65536, device=flag_gems.device, dtype=torch.int32)
+        .to(torch.int16)
+        .view(torch.float16)
+        .to(dtype)
+        .reshape(256, 256)
+    )
+    storage = torch.empty((256, 256, 2), device=values.device, dtype=dtype)
+    storage[..., 1] = values
+    x = storage[..., 1].detach().requires_grad_()
+    target = torch.rand_like(x).requires_grad_()
+    weight = torch.rand(256, dtype=dtype, device=x.device) if weighted else None
+    pos = torch.rand(256, dtype=dtype, device=x.device) * 2 if positive else None
+    ref = [v.detach().cpu().double().requires_grad_() for v in (x, target)]
+    out = flag_gems.binary_cross_entropy_with_logits(x, target, weight, pos, reduction)
+    gold = torch.nn.functional.binary_cross_entropy_with_logits(
+        *ref,
+        weight=weight.cpu().double() if weighted else None,
+        pos_weight=pos.cpu().double() if positive else None,
+        reduction=("none", "mean", "sum")[reduction],
+    )
+    seed = torch.randn((*out.shape, 2), device=x.device, dtype=dtype)[..., 1]
+    got = torch.autograd.grad(out, (x, target), seed)
+    expected = torch.autograd.grad(gold, ref, seed.cpu().double())
+    for a, b in zip((out, *got), (gold, *expected)):
+        torch.testing.assert_close(a.cpu(), b.to(dtype), equal_nan=True)
