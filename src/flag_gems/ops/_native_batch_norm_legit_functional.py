@@ -24,6 +24,7 @@ from torch import Tensor
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.vtc_batch import BatchNormVTC
 
 logger = logging.getLogger(__name__)
 
@@ -68,8 +69,8 @@ def batch_norm_forward_kernel(
     output_pointer,
     running_mean_pointer,
     running_var_pointer,
-    batch_dim,
-    spatial_dim,
+    batch_dim: tl.constexpr,
+    spatial_dim: tl.constexpr,
     input_batch_stride,
     input_feat_stride,
     input_spatial_stride,
@@ -130,18 +131,22 @@ def batch_norm_forward_kernel(
         tl.store(feat_pid + mean_pointer, mean)
         tl.store(feat_pid + inv_std_pointer, inv_std)
 
-        running_mean_pointer += feat_pid
-        running_var_pointer += feat_pid
+        # The running update is a forward-only side effect.
+        if running_mean_pointer is not None:
+            running_mean_pointer += feat_pid
+            running_var_pointer += feat_pid
 
-        running_mean = tl.load(running_mean_pointer)
-        running_var = tl.load(running_var_pointer)
+            running_mean = tl.load(running_mean_pointer)
+            running_var = tl.load(running_var_pointer)
 
-        n = batch_dim * spatial_dim
-        tl.store(running_mean_pointer, (1 - momentum) * running_mean + momentum * mean)
-        tl.store(
-            running_var_pointer,
-            (1 - momentum) * running_var + momentum * var * n / (n - 1),
-        )
+            n = batch_dim * spatial_dim
+            tl.store(
+                running_mean_pointer, (1 - momentum) * running_mean + momentum * mean
+            )
+            tl.store(
+                running_var_pointer,
+                (1 - momentum) * running_var + momentum * var * n / (n - 1),
+            )
 
     else:
         mean = tl.load(feat_pid + running_mean_pointer)
@@ -200,6 +205,57 @@ def _native_batch_norm_legit_functional(
     eps=1e-05,
 ):
     """Functional batch normalization returning saved mean and inverse std."""
+    return _native_batch_norm_legit_functional_primal(
+        input, weight, bias, running_mean, running_var, training, momentum, eps
+    )
+
+
+def _native_batch_norm_legit_functional_vtc(
+    input: Tensor,
+    weight=None,
+    bias=None,
+    running_mean=None,
+    running_var=None,
+    training=False,
+    momentum=0.1,
+    eps=1e-05,
+):
+    """Use the original forward and a VTC pullback of its selected tile."""
+    # Never alias input storage for writable running estimates.
+    if running_mean is None or running_var is None:
+        if not training or running_mean is not None or running_var is not None:
+            raise ValueError("Expected both running estimates")
+        running_mean = torch.zeros(
+            input.shape[1], device=input.device, dtype=input.dtype
+        )
+        running_var = torch.ones_like(running_mean)
+    return BatchNormVTC.apply(
+        _native_batch_norm_legit_functional_primal,
+        batch_norm_forward_kernel,
+        input,
+        weight,
+        bias,
+        running_mean,
+        running_var,
+        momentum,
+        eps,
+        training,
+        (training, momentum, eps),
+    )
+
+
+def _native_batch_norm_legit_functional_primal(
+    input: Tensor,
+    weight=None,
+    bias=None,
+    running_mean=None,
+    running_var=None,
+    training=False,
+    momentum=0.1,
+    eps=1e-05,
+    *,
+    _vtc=None,
+):
     logger.debug("GEMS _NATIVE_BATCH_NORM_LEGIT_FUNCTIONAL")
 
     input_3d = make_3d_for_bn(input)
@@ -215,7 +271,7 @@ def _native_batch_norm_legit_functional(
 
     # Launches 1D grid where each program operates over one feature.
     with torch_device_fn.device(input.device):
-        batch_norm_forward_kernel[(feat_dim,)](
+        _, context_meta = batch_norm_forward_kernel[(feat_dim,)](
             input_3d,
             weight,
             bias,
@@ -232,6 +288,8 @@ def _native_batch_norm_legit_functional(
             eps,
             is_train=training,
         )
+        if _vtc is not None:
+            _vtc.meta = context_meta
 
     # PyTorch's save_var is in fact inv_std = 1/sqrt(var + eps), not the variance.
     save_var = inv_std
