@@ -577,3 +577,32 @@ def test_vtc_tile_fold(count, cols):
     (want,) = torch.autograd.grad(x.sum(1) / cols, x, g.cpu().double())
     got = _tiles_vjp(g, 7, count, cols, torch.float32)
     torch.testing.assert_close(got.cpu(), want.float(), rtol=3e-6, atol=1e-8)
+
+
+@pytest.mark.multilabel_margin_loss_forward
+@pytest.mark.parametrize("classes", [257, 1024])
+def test_vtc_multilabel_tiles(classes):
+    x = (
+        torch.randn((3, classes), device=flag_gems.device)
+        .mul(4)
+        .round()
+        .div(4)
+        .requires_grad_()
+    )
+    labels = torch.full_like(x, -1, dtype=torch.int64)
+    labels[:2, :4] = torch.tensor([0, 0, 2, 5], device=x.device)
+    labels[1, 1] = -1
+    output, mask = flag_gems.multilabel_margin_loss_forward(x, labels, 0)
+    original = mask.clone()
+    r = x.detach().cpu().double().requires_grad_()
+    val, m = torch.ops.aten.multilabel_margin_loss_forward(r, labels.cpu(), 0)
+    assert torch.equal(mask.cpu(), m.float())
+    torch.testing.assert_close(output.cpu(), val.float(), rtol=3e-6, atol=1e-6)
+    seed = torch.randn_like(output)
+    for g in (seed, torch.zeros_like(seed), -seed, seed):
+        before = g.clone()
+        (dx,) = torch.autograd.grad(output, x, g, retain_graph=True)
+        (ref,) = torch.autograd.grad(val, r, g.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(dx.cpu(), ref.float(), rtol=3e-6, atol=1e-6)
+        assert torch.equal(g, before)
+        assert torch.equal(mask, original)

@@ -55,14 +55,6 @@ _RETURN_MAX_TARGET_LENGTH = _IS_ASCEND
 _INVALID_RESULT_DTYPE = torch.int64 if _RETURN_MAX_TARGET_LENGTH else torch.int32
 _ascend_vector_cores = None
 
-# Backward tuning is intentionally independent of the forward tiles.  A program
-# owns one (row, class-tile) result and streams both the target prefix and the
-# non-target class axis, so the complete gradient is emitted by one Triton
-# launch without an intermediate membership/multiplicity dispatch.
-_BACKWARD_TARGET_BLOCK = 64
-_BACKWARD_BLOCK_CANDIDATES = (128, 64, 32, 16)
-_BACKWARD_MIN_PROGRAMS = 512
-
 
 def _get_program_limits():
     if not _IS_ASCEND:
@@ -137,21 +129,22 @@ def _build_is_target_kernel(
         # sentinel are masked and replaced with zero before pointer arithmetic;
         # entries after the sentinel are ignored. Duplicate IDs intentionally
         # store the same value and remain duplicated in the later loss pass.
-        for target_start in range(0, n_classes, BLOCK):
-            target_offsets = target_start + tl.arange(0, BLOCK)
-            target_mask = target_offsets < n_classes
-            target_ids = tl.load(
-                target_ptr + row_base + target_offsets,
-                mask=target_mask,
-                other=-1,
-            )
-            valid_id = (target_ids >= 0) & (target_ids < n_classes)
-            active = target_mask & (target_offsets < row_stop) & valid_id
-            safe_ids = tl.where(active, target_ids, 0)
-            # The scratch is cleared by a preceding kernel. Atomic membership
-            # marking makes duplicate IDs deterministic across target blocks;
-            # only the final nonzero state matters, not the returned count.
-            tl.atomic_add(membership_ptr + row_base + safe_ids, 1, mask=active)
+        if membership_ptr is not None:
+            for target_start in range(0, n_classes, BLOCK):
+                target_offsets = target_start + tl.arange(0, BLOCK)
+                target_mask = target_offsets < n_classes
+                target_ids = tl.load(
+                    target_ptr + row_base + target_offsets,
+                    mask=target_mask,
+                    other=-1,
+                )
+                valid_id = (target_ids >= 0) & (target_ids < n_classes)
+                active = target_mask & (target_offsets < row_stop) & valid_id
+                safe_ids = tl.where(active, target_ids, 0)
+                # The scratch is cleared by a preceding kernel. Atomic membership
+                # marking makes duplicate IDs deterministic across target blocks;
+                # only the final nonzero state matters, not the returned count.
+                tl.atomic_add(membership_ptr + row_base + safe_ids, 1, mask=active)
 
     tl.store(invalid_flags_ptr + pid, program_invalid != 0)
 
@@ -367,6 +360,7 @@ def _tiled_loss_kernel(
     ACC_FP64: tl.constexpr,
     BLOCK_C: tl.constexpr,
     BLOCK_T: tl.constexpr,
+    SINGLE_TILE: tl.constexpr = False,
 ):
     """Bound each program to one target/class tile for large-C watchdog safety."""
     pid = tl.program_id(0)
@@ -376,7 +370,9 @@ def _tiled_loss_kernel(
     tile_start = pid * tiles_per_program
     tile_end = tl.minimum(tile_start + tiles_per_program, total_tiles)
 
-    for tile in range(tile_start, tile_end):
+    count = 1 if SINGLE_TILE else tile_end - tile_start
+    for relative in range(count):
+        tile = tile_start + relative
         row = tile // tiles_per_row
         tile_in_row = tile - row * tiles_per_row
         class_tile = tile_in_row // target_tiles
@@ -881,186 +877,12 @@ def multilabel_margin_loss_forward(
     return loss, is_target
 
 
-@libentry()
-@triton.jit
-def _multilabel_margin_loss_forward_backward_kernel(
-    x_ptr,
-    target_ptr,
-    is_target_ptr,
-    grad_ptr,
-    grad_output_ptr,
-    n_classes,
-    x_row_stride,
-    x_class_stride,
-    target_row_stride,
-    target_class_stride,
-    is_target_row_stride,
-    is_target_class_stride,
-    grad_row_stride,
-    grad_class_stride,
-    grad_output_stride,
-    mean_divisor,
-    ACC_FP64: tl.constexpr,
-    BLOCK_T: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    """Differentiate one row/class tile in one completely fused dispatch."""
-    row = tl.program_id(0)
-    tile = tl.program_id(1)
-    x_base = row * x_row_stride
-    target_base = row * target_row_stride
-    is_target_base = row * is_target_row_stride
-    grad_base = row * grad_row_stride
-
-    if ACC_FP64:
-        acc_type: tl.constexpr = tl.float64
-    else:
-        acc_type: tl.constexpr = tl.float32
-
-    grad_output = tl.load(grad_output_ptr + row * grad_output_stride).to(acc_type)
-    scale = grad_output / (tl.full((), 1.0, dtype=acc_type) * n_classes * mean_divisor)
-
-    own_offsets = tile * BLOCK + tl.arange(0, BLOCK)
-    own_mask = own_offsets < n_classes
-    x_own = tl.load(
-        x_ptr + x_base + own_offsets * x_class_stride,
-        mask=own_mask,
-        other=0.0,
-    )
-    own_membership = tl.load(
-        is_target_ptr + is_target_base + own_offsets * is_target_class_stride,
-        mask=own_mask,
-        other=1.0,
-    )
-    own_is_non_target = own_mask & (own_membership == 0.0)
-
-    # Find the active target-prefix end once, and recover the multiplicity of
-    # every class owned by this program directly from that prefix.
-    target_stop = n_classes
-    for target_start in range(0, n_classes, BLOCK_T):
-        target_offsets = target_start + tl.arange(0, BLOCK_T)
-        target_mask = target_offsets < n_classes
-        target_ids = tl.load(
-            target_ptr + target_base + target_offsets * target_class_stride,
-            mask=target_mask,
-            other=-1,
-        )
-        block_stop = tl.min(
-            tl.where(target_mask & (target_ids < 0), target_offsets, n_classes),
-            axis=0,
-        )
-        target_stop = tl.minimum(target_stop, block_stop)
-
-    own_multiplicity = tl.zeros((BLOCK,), dtype=tl.int32)
-    for target_start in range(0, target_stop, BLOCK_T):
-        target_offsets = target_start + tl.arange(0, BLOCK_T)
-        target_mask = target_offsets < target_stop
-        target_ids = tl.load(
-            target_ptr + target_base + target_offsets * target_class_stride,
-            mask=target_mask,
-            other=-2,
-        )
-        own_multiplicity += tl.sum(
-            ((target_ids[:, None] == own_offsets[None, :]) & target_mask[:, None]).to(
-                tl.int32
-            ),
-            axis=0,
-        )
-
-    if ACC_FP64:
-        accumulator = tl.zeros((BLOCK,), dtype=tl.float64)
-        own_multiplicity_weight = own_multiplicity.to(tl.float64)
-    else:
-        accumulator = tl.zeros((BLOCK,), dtype=tl.float32)
-        own_multiplicity_weight = own_multiplicity.to(tl.float32)
-
-    # First derivative term: an active own class is the left side of every
-    # hinge against the row's non-target classes.
-    own_is_target = own_multiplicity > 0
-    if tl.sum(own_is_target.to(tl.int32), axis=0) != 0:
-        for other_start in range(0, n_classes, BLOCK):
-            other_offsets = other_start + tl.arange(0, BLOCK)
-            other_mask = other_offsets < n_classes
-            other_membership = tl.load(
-                is_target_ptr + is_target_base + other_offsets * is_target_class_stride,
-                mask=other_mask,
-                other=1.0,
-            )
-            other_is_non_target = other_mask & (other_membership == 0.0)
-            if tl.sum(other_is_non_target.to(tl.int32), axis=0) != 0:
-                x_other = tl.load(
-                    x_ptr + x_base + other_offsets * x_class_stride,
-                    mask=other_mask,
-                    other=0.0,
-                )
-                one = tl.full((BLOCK,), 1.0, x_ptr.dtype.element_ty)
-                margin = ((one - x_own)[:, None] + x_other[None, :]).to(
-                    x_ptr.dtype.element_ty
-                )
-                active = (
-                    (margin > 0.0)
-                    & own_is_target[:, None]
-                    & other_is_non_target[None, :]
-                )
-                accumulator -= tl.sum(
-                    tl.where(active, own_multiplicity_weight[:, None], 0.0),
-                    axis=1,
-                )
-
-    # Mirrored term: a non-target own class is the right side of every hinge.
-    # Iterating the target prefix itself makes duplicate target IDs contribute
-    # once per occurrence, so no separate multiplicity tensor is needed.
-    if tl.sum(own_is_non_target.to(tl.int32), axis=0) != 0:
-        for target_start in range(0, target_stop, BLOCK_T):
-            target_offsets = target_start + tl.arange(0, BLOCK_T)
-            target_mask = target_offsets < target_stop
-            target_ids = tl.load(
-                target_ptr + target_base + target_offsets * target_class_stride,
-                mask=target_mask,
-                other=0,
-            )
-            x_target = tl.load(
-                x_ptr + x_base + target_ids * x_class_stride,
-                mask=target_mask,
-                other=0.0,
-            )
-            one = tl.full((BLOCK_T,), 1.0, x_ptr.dtype.element_ty)
-            margin = ((one - x_target)[:, None] + x_own[None, :]).to(
-                x_ptr.dtype.element_ty
-            )
-            active = (margin > 0.0) & target_mask[:, None] & own_is_non_target[None, :]
-            accumulator += tl.sum(active.to(acc_type), axis=0)
-
-    tl.store(
-        grad_ptr + grad_base + own_offsets * grad_class_stride,
-        accumulator * scale,
-        mask=own_mask,
-    )
-
-
 def _backward_row_class(tensor):
     if tensor.dim() == 0:
         return 1, 1
     if tensor.dim() == 1:
         return 1, int(tensor.shape[0])
     return int(tensor.shape[0]), int(tensor.shape[1])
-
-
-def _backward_strides(tensor):
-    if tensor.dim() == 0:
-        return 1, 1
-    if tensor.dim() == 1:
-        return 0, tensor.stride(0)
-    return tensor.stride(0), tensor.stride(1)
-
-
-def _backward_block(rows, n_classes):
-    for block in _BACKWARD_BLOCK_CANDIDATES:
-        if rows * triton.cdiv(n_classes, block) >= _BACKWARD_MIN_PROGRAMS:
-            return block
-    if n_classes < _BACKWARD_BLOCK_CANDIDATES[-1]:
-        return max(16, triton.next_power_of_2(n_classes))
-    return _BACKWARD_BLOCK_CANDIDATES[-1]
 
 
 def _fused_row_vjp(seed, x, target, membership):
@@ -1124,6 +946,41 @@ def _tiles_vjp(seed, rows, tiles, cols, dtype):
     return grad
 
 
+def _partial_loss_vjp(seed, x, target, membership, dtype):
+    rows, cols = _backward_row_class(x)
+    classes = triton.cdiv(cols, _LOSS_CLASS_BLOCK)
+    targets = triton.cdiv(cols, _BACKEND_LOSS_TARGET_BLOCK)
+    tiles = classes * targets
+    total = rows * tiles
+    # Replay only the first pass of validation. Duplicate targets and
+    # sentinels make the prefix length impossible to infer from membership.
+    lengths = target.new_empty((rows,))
+    flags = target.new_empty((rows,), dtype=torch.int32)
+    labels = pack_operand(target)
+    _build_is_target_kernel[(rows,)](
+        labels, None, lengths, flags, rows, cols, BLOCK=_VALIDATION_BLOCK
+    )
+    upstream = _tiles_vjp(seed, rows, tiles, cols, dtype)
+    fn = _tiled_loss_kernel.jit_function
+    sizes = (cols, classes, targets, total)
+    point = pack_operand(x, dtype)
+    dx = torch.zeros_like(point)
+    reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("input_ptr",))
+    reverse[(total,)](
+        vtc.Duplicated(point, dx),
+        vtc.Const(labels),
+        vtc.Const(pack_operand(membership)),
+        vtc.Const(lengths),
+        vtc.DuplicatedNoNeed.from_seed(upstream),
+        *sizes,
+        SINGLE_TILE=True,
+        ACC_FP64=dtype == torch.float64,
+        BLOCK_C=_LOSS_CLASS_BLOCK,
+        BLOCK_T=_BACKEND_LOSS_TARGET_BLOCK,
+    )
+    return pack_operand(dx, x.dtype)
+
+
 def multilabel_margin_loss_forward_backward(
     grad_output: torch.Tensor,
     input: torch.Tensor,
@@ -1131,7 +988,7 @@ def multilabel_margin_loss_forward_backward(
     reduction: int,
     is_target: torch.Tensor,
 ):
-    """Pure Triton derivative used by the custom forward autograd node."""
+    """Chain VTC pullbacks using the public membership output."""
     logger.debug("GEMS MULTILABEL_MARGIN_LOSS_FORWARD_BACKWARD")
     reduction = _normalize_reduction(reduction)
     if input.dim() > 2 or input.dtype not in _SUPPORTED_INPUT_DTYPES:
@@ -1169,48 +1026,24 @@ def multilabel_margin_loss_forward_backward(
             "multilabel_margin_loss_forward_backward: expected one grad per row"
         )
 
-    if n_classes <= _FUSED_CLASS_LIMIT:
-        with torch_device_fn.device(input.device):
-            seed = grad_output.resolve_neg()
-            dtype = torch.float64 if input.dtype == torch.float64 else torch.float32
-            if reduction and input.ndim > 1:
-                seed = _rows_vjp(seed, rows, rows if reduction == 1 else 1, dtype)
-            elif seed.ndim == 0:
-                seed = seed.expand(rows)
-            return _fused_row_vjp(seed, input, target, is_target)
-    grad_input = torch.empty_like(input, memory_format=torch.preserve_format)
-    xrs, xcs = _backward_strides(input)
-    trs, tcs = _backward_strides(target)
-    irs, ics = _backward_strides(is_target)
-    grs, gcs = _backward_strides(grad_input)
-    grad_output_stride = (
-        grad_output.stride(0) if reduction == 0 and grad_output.dim() == 1 else 0
-    )
-    block = _backward_block(rows, n_classes)
-    grid = (rows, triton.cdiv(n_classes, block))
     with torch_device_fn.device(input.device):
-        _multilabel_margin_loss_forward_backward_kernel[grid](
-            input,
-            target,
-            is_target,
-            grad_input,
-            grad_output,
-            n_classes,
-            xrs,
-            xcs,
-            trs,
-            tcs,
-            irs,
-            ics,
-            grs,
-            gcs,
-            grad_output_stride,
-            rows if reduction == 1 else 1,
-            ACC_FP64=input.dtype == torch.float64,
-            BLOCK_T=_BACKWARD_TARGET_BLOCK,
-            BLOCK=block,
+        seed = grad_output.resolve_neg()
+        dtype = torch.float64 if input.dtype == torch.float64 else torch.float32
+        point = pack_operand(input, dtype)
+        if reduction and input.ndim > 1:
+            seed = _rows_vjp(seed, rows, rows if reduction == 1 else 1, dtype)
+        elif seed.ndim == 0:
+            seed = seed.expand(rows)
+        if n_classes <= _FUSED_CLASS_LIMIT:
+            return pack_operand(
+                _fused_row_vjp(seed, point, target, is_target), input.dtype
+            )
+        return pack_operand(
+            _partial_loss_vjp(
+                pack_operand(seed, dtype), point, target, is_target, dtype
+            ),
+            input.dtype,
         )
-    return grad_input
 
 
 _multilabel_margin_loss_forward_impl = multilabel_margin_loss_forward
