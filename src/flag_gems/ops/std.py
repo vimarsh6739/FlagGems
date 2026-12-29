@@ -251,7 +251,7 @@ def _std_dim_kernel_non_inner(
     Out,
     X,
     M,
-    N,
+    N: tl.constexpr,
     K,
     correction,
     TILE_N: tl.constexpr,
@@ -605,7 +605,8 @@ def std_primal_vjp(grad, x, std, dim=None, correction=None, keepdim=False):
         primal = _std_dim_kernel_inner
         sizes = (m, n, c)
     else:
-        raise NotImplementedError("Expected an innermost reduction")
+        primal = _std_dim_kernel_non_inner
+        sizes = (m, n, k, c)
     fn = primal.jit_function
     dx = torch.zeros_like(point)
     params = dict(zip(fn.arg_names, (std, point, *sizes)))

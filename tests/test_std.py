@@ -345,7 +345,7 @@ def test_std_backward_real_degenerate_dof(dim, count, extra_correction):
         utils.gems_assert_equal(grad.cpu(), want, equal_nan=True)
 
 
-@pytest.mark.parametrize("dim", [2])
+@pytest.mark.parametrize("dim", [2, 1])
 @pytest.mark.parametrize("constant", [False, True])
 def test_vtc_std(dim, constant):
     from flag_gems.ops.std import std, std_primal_vjp
