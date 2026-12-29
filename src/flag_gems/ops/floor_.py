@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc_experimental import overwrite_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -88,3 +89,15 @@ def floor_(input):
             IS_BF16=IS_BF16,
         )
     return x
+
+
+def inplace_vjp(grad, x):
+    """Replay the overwritten vector from its pre-mutation point."""
+    return overwrite_vjp(
+        floor_kernel_,
+        grad,
+        x,
+        IS_FP32=x.dtype == torch.float32,
+        IS_FP16=x.dtype == torch.float16,
+        IS_BF16=x.dtype == torch.bfloat16,
+    )
