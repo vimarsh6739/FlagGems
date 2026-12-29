@@ -88,14 +88,24 @@ def _depth(x, indices, seed):
     m, k = n * c, h * w
     bm, bk = 64, min(64, triton.next_power_of_2(k))
     grid = (triton.cdiv(m, bm), triton.cdiv(k, bk))
-    middle = vtc.DuplicatedNoNeed.from_seed(seed)
-    saved = indices
+    depth_only = seed.shape[3:] == (h, w)
+    if depth_only:
+        # Public positions are flattened over D,H,W.
+        middle = vtc.DuplicatedNoNeed.from_seed(seed)
+        saved = indices
+    else:
+        part = x.new_empty((n, c, 1, h, w))
+        saved = torch.empty_like(part, dtype=torch.int64)
+        _d_reduce_kernel[grid](x, part, saved, m, d, k, bm, bk, True)
+        # The final saved position supplies its H,W part to this stage.
+        g = _spatial(part, indices, seed)
+        middle = vtc.Duplicated(part, g)
     dx = torch.zeros_like(x)
     reverse = vtc.autodiff(
         _d_reduce_kernel.jit_function,
         fast_math=True,
         zeroed_grad_args=("in_ptr",),
-        saved_output_args=(),
+        saved_output_args=() if depth_only else ("out_val_ptr",),
     )
     reverse[grid](
         vtc.Duplicated(x, dx),
@@ -108,7 +118,7 @@ def _depth(x, indices, seed):
         bk,
         True,
         True,
-        True,
+        depth_only,
     )
     return dx
 
@@ -131,12 +141,7 @@ def adaptive_max_pool3d_backward(
         x = pack_operand(self, dtype)
         seed = pack_operand(grad_output, dtype)
         idx = pack_operand(indices)
-        if (
-            x.shape[2] > 16
-            and seed.shape[2] == 1
-            and seed.shape[3] * seed.shape[4] > 1
-            and seed.shape[3:] == x.shape[3:]
-        ):
+        if x.shape[2] > 16 and seed.shape[2] == 1 and seed.shape[3] * seed.shape[4] > 1:
             dx = _depth(x, idx, seed)
         else:
             dx = _spatial(x, idx, seed)
