@@ -145,6 +145,14 @@ def test_vtc_hardswish_inplace(dtype):
     _check("hardswish", dtype, *())
 
 
+@pytest.mark.hardtanh
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float16, torch.bfloat16, torch.float64]
+)
+def test_vtc_hardtanh_inplace(dtype):
+    _check("hardtanh", dtype, *(-1.0, 1.0))
+
+
 @pytest.mark.log
 def test_vtc_log_inplace_capped_grid(monkeypatch):
     from types import SimpleNamespace

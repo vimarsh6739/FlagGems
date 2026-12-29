@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc_experimental import overwrite_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +54,13 @@ def hardtanh_kernel_(x_ptr, n_elements, min_val, max_val, BLOCK_SIZE: tl.constex
     # hardtanh is a pure clamp with no precision-losing arithmetic, so operate in
     # the input dtype directly; upcasting fp16/bf16 to float32 only wastes
     # registers/bandwidth (cf. relu, which also stays native).
-    y = tl.minimum(tl.maximum(x, min_val), max_val)
+    # Select the constant branches at both endpoints. Preserve the
+    # exact integer comparisons of the original clamp.
+    if x.dtype.is_floating():
+        y = tl.where(x <= min_val, min_val, x)
+        y = tl.where(y >= max_val, max_val, y)
+    else:
+        y = tl.minimum(tl.maximum(x, min_val), max_val)
     # tl.minimum/tl.maximum drop NaN (IEEE minNum/maxNum), but PyTorch hardtanh
     # propagates NaN. Restore that: x != x is True only for NaN.
     y = tl.where(x != x, x, y)
@@ -78,3 +85,10 @@ def hardtanh_(A, min_val=-1.0, max_val=1.0):
             A, n_elements, float(min_val), float(max_val), BLOCK_SIZE=1024
         )
     return A
+
+
+def inplace_vjp(grad, x, min_val=-1.0, max_val=1.0):
+    """Replay the overwritten vector from its pre-mutation point."""
+    return overwrite_vjp(
+        hardtanh_kernel_, grad, x, float(min_val), float(max_val), allow_double=True
+    )
