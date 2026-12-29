@@ -137,3 +137,35 @@ def test_vtc_cummax(shape, dim):
         torch.testing.assert_close(actual.cpu(), want.float(), atol=3e-6, rtol=3e-6)
         assert torch.equal(seed, before)
         assert torch.equal(i.cpu(), order)
+
+
+@pytest.mark.cummax
+@pytest.mark.parametrize("abc", [False])
+def test_vtc_cummax_partial(abc):
+    from importlib import import_module
+
+    from flag_gems.utils.vtc_cumulative import part_reverse
+
+    mod = import_module("flag_gems.ops.cummax")
+    entry = getattr(mod, "part_max" + ("_abc" if abc else "") + "_kernel")
+    a, b, c = (3, 239, 7) if abc else (1, 239, 1)
+    x = torch.randn(a, b, c, device=flag_gems.device).round()
+    x[:, 128:, :] = float("-inf")
+    y = x.new_empty((a, 2, c))
+    idx = y.new_empty(y.shape, dtype=torch.int64)
+    args = (b, c, 2) if abc else (b,)
+    entry[(a, 2, c) if abc else (2,)](x, None, y, idx, *args, 128, False)
+    ref = x.cpu().double().requires_grad_()
+    pieces = [torch.cummax(v, 1) for v in ref.split(128, dim=1)]
+    expected = torch.stack([v[:, -1, :] for v, _ in pieces], 1)
+    order = torch.stack([i[:, -1, :] + 128 * j for j, (_, i) in enumerate(pieces)], 1)
+    assert torch.equal(y.cpu(), expected.float())
+    assert torch.equal(idx.cpu(), order)
+    g = torch.randn_like(y)
+    for v in (g, torch.zeros_like(g), -g):
+        dx = part_reverse(entry, x, v, idx, (a, b, c), 128)
+        (want,) = torch.autograd.grad(
+            expected, ref, v.cpu().double(), retain_graph=True
+        )
+        assert torch.equal(dx.cpu(), want.float())
+        assert torch.equal(idx.cpu(), order)

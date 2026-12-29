@@ -71,3 +71,30 @@ def selected_scan_vjp(grad, indices, dim, column, batched=None):
         point = torch.zeros_like(seed)
         dx = scan_reverse(entry, point, seed, pack_operand(indices), (a, b, c), block)
         return dx if dx.dtype == grad.dtype else copy_tensor(dx, dtype=grad.dtype)
+
+
+def part_reverse(entry, point, seed, locations, shape, block, *, dx=None):
+    """Pull back each block's rightmost extremum to its input position."""
+    a, b, c = shape
+    parts = triton.cdiv(b, block)
+    flat = "n_elements" in entry.jit_function.arg_names
+    grid = (parts,) if flat else (a, parts, c)
+    args = (b,) if flat else (b, c, parts)
+    fresh = dx is None
+    if fresh:
+        dx = torch.zeros_like(point)
+    reverse = vtc.autodiff(
+        entry.jit_function, fast_math=True, zeroed_grad_args=("inp",) if fresh else ()
+    )
+    with torch_device_fn.device(point.device):
+        reverse[grid](
+            vtc.Duplicated(point, dx),
+            None,
+            vtc.DuplicatedNoNeed.from_seed(seed),
+            vtc.Const(locations),
+            *args,
+            block,
+            False,
+            True,
+        )
+    return dx
