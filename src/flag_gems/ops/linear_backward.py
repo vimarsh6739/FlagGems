@@ -30,9 +30,12 @@ from .linear import (
     _GEMV_NUM_STAGES,
     _GEMV_NUM_WARPS,
     _GEMV_SPLIT_K,
+    _may_transpose,
+    _transpose_weight,
     linear_gemv_kernel,
     linear_gemv_reduce_kernel,
     linear_kernel,
+    linear_transpose_kernel,
 )
 
 logger = logging.getLogger(__name__)
@@ -86,7 +89,16 @@ def linear_backward(
             if input.dtype == torch.float32 and m <= _GEMV_MAX_M and k:
                 _gemv(seed, x, w, b, dx, dw, db)
             else:
-                _dot(seed, x, w, b, dx, dw, db)
+                _dot(
+                    seed,
+                    x,
+                    w,
+                    b,
+                    dx,
+                    dw,
+                    db,
+                    input.dtype == torch.float32 and _may_transpose(weight, m),
+                )
     return (
         dx.view_as(input).to(input.dtype) if dx is not None else None,
         dw.to(weight.dtype) if dw is not None else None,
@@ -103,7 +115,7 @@ def _reverse(fn, *gradients):
     return vtc.autodiff(fn, fast_math=True, zeroed_grad_args=active)
 
 
-def _dot(seed, x, w, b, dx, dw, db):
+def _dot(seed, x, w, b, dx, dw, db, transpose):
     m, k = x.shape
     n = w.shape[0]
     fn = linear_kernel.jit_function
@@ -114,7 +126,12 @@ def _dot(seed, x, w, b, dx, dw, db):
         if k
         else vtc.Duplicated(torch.empty_like(seed), seed.clone())
     )
-    wt, dwt, strides = w, dw, w.stride()
+    if transpose:
+        wt = _transpose_weight(w)
+        dwt = torch.zeros_like(wt) if dw is not None else None
+        strides = wt.stride()[::-1]
+    else:
+        wt, dwt, strides = w, dw, w.stride()
     _reverse(fn, dx, dwt, db)[grid](
         _bind(x, dx),
         _bind(wt, dwt),
@@ -133,6 +150,20 @@ def _dot(seed, x, w, b, dx, dw, db):
         BLOCK_SIZE_N=bn,
         BLOCK_SIZE_K=bk,
     )
+    if transpose and dw is not None:
+        tile = 64
+        grid = (triton.cdiv(n, tile), triton.cdiv(k, tile))
+        _reverse(linear_transpose_kernel, dw)[grid](
+            _bind(w, dw),
+            vtc.DuplicatedNoNeed.from_seed(dwt),
+            n,
+            k,
+            *w.stride(),
+            *wt.stride(),
+            tile,
+            tile,
+            num_warps=4,
+        )
 
 
 def _gemv(seed, x, w, b, dx, dw, db):

@@ -164,7 +164,8 @@ def test_linear_backward_aligned(dtype):
 
 @pytest.mark.linear_backward
 @pytest.mark.parametrize(
-    "batch,k,n", [((3, 7), 43, 73), ((3,), 43, 73), ((3,), 259, 73)]
+    "batch,k,n",
+    [((3, 7), 43, 73), ((3,), 43, 73), ((3,), 259, 73), ((153,), 1024, 1024)],
 )
 def test_linear_vtc_masks(batch, k, n):
     x = torch.randn((*batch, k), device=flag_gems.device)
