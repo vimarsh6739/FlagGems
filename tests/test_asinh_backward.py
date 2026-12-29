@@ -715,3 +715,48 @@ def test_conjugate_imaginary_loss(inplace):
             utils.to_reference(torch.autograd.grad(want.sum(), ref)[0]),
             x.dtype,
         )
+
+
+@pytest.mark.asinh_backward
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+def test_asinh_vtc_signed_seeds(dtype):
+    from flag_gems.ops.asinh import asinh, asinh_primal_vjp
+
+    x = torch.linspace(-3.0, 3.0, 517, device=flag_gems.device, dtype=dtype)
+    x[0:4] = torch.tensor([0.0, 1e-4, -1e-4, 0.25], device=x.device, dtype=dtype)
+
+    a = x.detach().cpu().double().requires_grad_()
+    ref = torch.asinh(a)
+    y = asinh(x)
+    torch.testing.assert_close(y.cpu(), ref.to(dtype))
+    before = x.clone()
+    dy = torch.randn_like(y)
+    old = dy.clone()
+    for g in (dy, torch.zeros_like(dy), dy):
+        actual = asinh_primal_vjp(g, x)
+        (gold,) = torch.autograd.grad(ref, a, g.double().cpu(), retain_graph=True)
+        torch.testing.assert_close(actual.cpu(), gold.to(dtype))
+    assert torch.equal(x, before) and torch.equal(dy, old)
+
+
+@pytest.mark.asinh_backward
+def test_asinh_vtc_rounding_fp64():
+    pairs = [
+        (1.201171875, -1.263671875),
+        (1.21484375, -1.1064453125),
+        (-1.021484375, 1.0673828125),
+        (1.47265625, 1.265625),
+        (1.630859375, -0.65673828125),
+        (-1.34765625, 1.4658203125),
+        (-0.9853515625, -1.1943359375),
+        (-3.294921875, -1.2451171875),
+        (-1.232421875, -0.58544921875),
+    ]
+    x, g = torch.tensor(pairs, device=flag_gems.device, dtype=torch.float16).unbind(-1)
+    x = x.requires_grad_()
+    a = x.detach().cpu().double().requires_grad_()
+    (actual,) = torch.autograd.grad(flag_gems.asinh(x), x, g)
+    (gold,) = torch.autograd.grad(torch.asinh(a), a, g.cpu().double())
+    torch.testing.assert_close(actual.cpu(), gold.half(), rtol=0, atol=0)

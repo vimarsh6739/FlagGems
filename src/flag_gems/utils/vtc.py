@@ -200,3 +200,14 @@ def saved_pointwise_vjp(fn, seed, x, result, *params):
     )
     primal.wrapper(point, *params, out0=out, _entry=_BoundEntry(reverse, bindings))
     return dx
+
+
+def pack_operand(t, dtype=None):
+    """Pack strided data and perform any opmath cast in FlagGems."""
+    dtype = t.dtype if dtype is None else dtype
+    t = t.resolve_neg()
+    if t.is_contiguous() and t.dtype == dtype:
+        return t
+    from flag_gems.ops.copy import copy_
+
+    return copy_(t.new_empty(t.shape, dtype=dtype), t)

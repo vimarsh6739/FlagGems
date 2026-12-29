@@ -25,6 +25,7 @@ from torch.autograd.graph import increment_version
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.kernel_utils import PreparedLaunch, copy_tensor, strided_offset
+from flag_gems.utils.vtc import pack_operand, pointwise_vjp
 
 
 @triton.jit
@@ -306,44 +307,45 @@ def _asinh_inplace_autograd(x, forward):
 logger = logging.getLogger(__name__)
 
 
-@triton.jit
-def _asinh_fp64_unavailable(x):
-    tl.static_assert(False, "FP64 asinh requires a native libdevice asinh")
-
-
-# JIT dependency discovery resolves references even in unused dtype branches.
-_asinh_fp64 = getattr(tl_extra_shim, "asinh", _asinh_fp64_unavailable)
-
-
-# asinh(x) = sign(x) * log(|x| + sqrt(x^2 + 1))
-# The sign(x) * log(|x| + ...) form preserves sign on -inf input
-# (the naive x + sqrt(x^2+1) form evaluates to -inf + inf = NaN).
-# Uses float32 intermediate for numerical precision.
-# INT_TO_FLOAT promotion handles integer input tensors.
+# Use the logarithmic identity in the computation dtype.
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def asinh_func(x):
-    if x.dtype == tl.float64:
-        return (_asinh_fp64(x)).to(tl.float64 if x.dtype == tl.float64 else tl.float32)
-    x_fp32 = x.to(tl.float32)
-    abs_x = tl.abs(x_fp32)
-    y = tl.log(abs_x + tl.sqrt(abs_x * abs_x + 1.0))
-    return (tl.where(x_fp32 < 0.0, -y, y)).to(
-        tl.float64 if x.dtype == tl.float64 else tl.float32
+    dtype: tl.constexpr = tl.float64 if x.dtype == tl.float64 else tl.float32
+    z = x.to(dtype)
+    negative = z < 0.0
+    a = tl.where(negative, -z, z)
+    # Avoid overflow in the square and cancellation of log(1+x)
+    # at the origin. Use the same sign choice for both selections.
+    large = a > 1.0e10
+    small = a < (1.0e-8 if dtype == tl.float64 else 1.0e-4)
+    u = tl.where(large, 1.0, a)
+    v = tl.where(large, a, 1.0)
+    value = tl.log(u + tl.sqrt(u * u + 1.0))
+    value = tl.where(large, tl.log(v) + 0.6931471805599453, value)
+    value = tl.where(negative, -value, value)
+    return tl.where(small, z, value)
+
+
+def asinh_primal_vjp(seed, x):
+    """Combined reverse for the out-of-place first-order operator."""
+    dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+    (grad,) = pointwise_vjp(
+        asinh_func, pack_operand(seed, dtype), pack_operand(x, dtype)
     )
+    return pack_operand(grad, x.dtype)
 
 
 def asinh_backward_func(x, grad_output, prepared=None):
     if prepared is not None:
         return prepared(x, grad_output)
-    return _asinh_backward(x, grad_output)
+    return asinh_primal_vjp(grad_output, x)
 
 
 class AsinhFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, A):
         ctx.save_for_backward(A)
-        ctx.prepared = _make_asinh_plan(A)
         return asinh_func(A)
 
     @staticmethod
@@ -353,7 +355,7 @@ class AsinhFunction(torch.autograd.Function):
             (saved,) = ctx.saved_tensors
             return _asinh_graph_backward(saved, grad_output)
         (saved,) = ctx.saved_tensors
-        return asinh_backward_func(saved, grad_output, ctx.prepared)
+        return asinh_backward_func(saved, grad_output)
 
 
 def asinh(A):
