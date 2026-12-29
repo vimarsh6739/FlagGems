@@ -479,3 +479,32 @@ def test_convolution_backward_fresh_buffers(dtype, transposed, out):
                 assert actual is outputs[index]
         # Keep previous buffers alive so a warm call must bind different pointers.
         retained.append((args, outputs, result))
+
+
+@pytest.mark.convolution_backward
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_vtc_grouped_pullback(dtype, transposed):
+    args = _inputs(2, transposed, 2, dtype, layout="strided")
+    g, x, w = args[:3]
+    st, pad, dl, _, extra, groups = args[4:]
+    b = torch.randn(g.shape[1], device=g.device, dtype=dtype)
+    a, f, h = (t.detach().cpu().double().requires_grad_() for t in (x, w, b))
+    if transposed:
+        ref = torch.nn.functional.conv_transpose2d(a, f, h, st, pad, extra, groups, dl)
+    else:
+        ref = torch.nn.functional.conv2d(a, f, h, st, pad, dl, groups)
+    actual = flag_gems.convolution(x, w, b, *args[4:])
+    tol = 1e-11 if dtype == torch.float64 else 3e-5
+    torch.testing.assert_close(actual.cpu().double(), ref, rtol=tol, atol=tol)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        grads = flag_gems.convolution_backward(seed, *args[1:], (True, True, True))
+        expect = torch.autograd.grad(
+            ref, (a, f, h), seed.cpu().double(), retain_graph=True
+        )
+        for r, e in zip(grads, expect):
+            torch.testing.assert_close(r.cpu().double(), e, rtol=tol, atol=tol)
+        assert torch.equal(seed, old)
+        assert torch.equal(x.cpu().double(), a)
+        assert torch.equal(w.cpu().double(), f)

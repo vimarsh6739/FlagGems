@@ -28,7 +28,9 @@ def conv_operand(x, dtype):
         return contiguous_cast(x.resolve_neg(), accumulation_dtype(dtype))
 
 
-def conv_launch(fn, grid, needs, x, w, b, out, *args, output_slot=3, **meta):
+def conv_launch(
+    fn, grid, needs, x, w, b, out, *args, output_slot=3, serial_tiles=False, **meta
+):
     if needs is None:
         values = [x, w, b]
         values.insert(output_slot, out)
@@ -66,10 +68,18 @@ def conv_launch(fn, grid, needs, x, w, b, out, *args, output_slot=3, **meta):
             for t in points
         ):
             out = out.clone()
-        reverse = vtc.autodiff(primal, fast_math=True, zeroed_grad_args=active)
+        reverse = vtc.autodiff(
+            primal, fast_math=True, zeroed_grad_args=() if serial_tiles else active
+        )
         bound.insert(output_slot, vtc.DuplicatedNoNeed.from_seed(out))
         with torch_device_fn.device(out.device):
-            reverse[grid](*bound, *args, **meta)
+            if serial_tiles:
+                # An individual pullback sees a slice of the logical
+                # grid. Earlier calls may have populated the shadows.
+                for index in range(grid[0] * grid[1] * grid[2]):
+                    reverse[(1,)](*bound, *args, tile_start=index, **meta)
+            else:
+                reverse[grid](*bound, *args, **meta)
     return shadows
 
 

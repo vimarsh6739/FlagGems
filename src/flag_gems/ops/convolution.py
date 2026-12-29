@@ -50,7 +50,7 @@ def _conv_kernel(
     IN0,
     IN1,
     IN2,
-    KVOL,
+    KVOL: tl.constexpr,
     K12,
     K2,
     S0,
@@ -62,7 +62,7 @@ def _conv_kernel(
     DL0,
     DL1,
     DL2,
-    KDIM,
+    KDIM: tl.constexpr,
     x_ns,
     x_cs,
     x_0s,
@@ -85,6 +85,7 @@ def _conv_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     tile_start=None,
+    SINGLE_TAP: tl.constexpr = False,
 ):
     M = N * OUT0 * OUT1 * OUT2
     if tile_start is None:
@@ -115,12 +116,26 @@ def _conv_kernel(
     mask_n = offs_n < C_out_pg
     co_g = pid_g * C_out_pg + offs_n
 
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    # Standalone convolution_backward includes an FP64 contract.
+    acc_ty: tl.constexpr = (
+        tl.float64 if x_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=acc_ty)
 
     k_off = tl.arange(0, BLOCK_K)
 
-    for kstart in range(0, KDIM, BLOCK_K):
-        ks = kstart + k_off
+    # Deterministic reverse launches one output tile at a time. Visit
+    # one tap per K tile there, so each live input address within the
+    # program is owned by only one lane in a given loop iteration.
+    limit = KDIM
+    if SINGLE_TAP:
+        limit = KVOL * tl.cdiv(KDIM // KVOL, BLOCK_K) * BLOCK_K
+    for kstart in range(0, limit, BLOCK_K):
+        if SINGLE_TAP:
+            t = kstart // BLOCK_K
+            ks = (t // KVOL * BLOCK_K + k_off) * KVOL + t % KVOL
+        else:
+            ks = kstart + k_off
         kmask = ks < KDIM
 
         # decode the reduction index into (input-channel-in-group, k0, k1, k2)
@@ -192,8 +207,8 @@ def _conv_kernel(
         # only then adds the bias (a second rounding).  Reproduce that
         # round-trip instead of a single fused fp32 accumulate + bias + cast,
         # which is what makes bias-bearing reduced-precision workloads drift.
-        bv = tl.load(b_ptr + co_g, mask=mask_n, other=0.0).to(tl.float32)
-        acc = acc.to(out_ptr.dtype.element_ty).to(tl.float32) + bv[None, :]
+        bv = tl.load(b_ptr + co_g, mask=mask_n, other=0.0).to(acc_ty)
+        acc = acc.to(out_ptr.dtype.element_ty).to(acc_ty) + bv[None, :]
 
     ooff = (
         (bidx * out_ns)[:, None]
@@ -507,7 +522,11 @@ def _convolution_impl(
     has_bias = bias is not None and getattr(bias, "numel", lambda: 0)() > 0
     b_ptr = bias if has_bias else x
 
-    BM, BN, BK, num_warps = _select_tiles(M, C_out_pg, KDIM, x.dtype == torch.float32)
+    BM, BN, BK, num_warps = _select_tiles(
+        M, C_out_pg, KDIM, x.dtype in (torch.float32, torch.float64)
+    )
+    if x.dtype == torch.float64:
+        BM, BN, BK = min(BM, 32), min(BN, 32), min(BK, 16)
 
     grid = (triton.cdiv(M, BM), triton.cdiv(C_out_pg, BN), g)
     launch = _conv_kernel[grid] if make_launcher is None else make_launcher(grid)
