@@ -33,7 +33,7 @@ from flag_gems.utils.vtc_extrema import (
     full_vjp,
     global_storage,
 )
-from flag_gems.utils.vtc_selection import select_launch, selection_vjp
+from flag_gems.utils.vtc_selection import merge_launch, select_launch, selection_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -251,6 +251,8 @@ def _merge_extremes(
     TILES: tl.constexpr,
     BI: tl.constexpr,
     BP: tl.constexpr,
+    CHUNK: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     outer = (pid // TILES).to(tl.int64)
@@ -263,8 +265,16 @@ def _merge_extremes(
         v = v.to(tl.float32)
     i = tl.load(PartIndices + src, mask, 2147483647)
     value, index = tl.reduce((v, i), 0, _select_extreme)
+    if REUSE_INDEX:
+        index = tl.load(Indices + outer * INNER + col, col < INNER, other=0)
+    if PartValues.dtype.element_ty.is_floating():
+        winner = index // CHUNK
+        value = tl.load(
+            PartValues + (outer * PARTS + winner) * INNER + col, col < INNER, other=0.0
+        )
     tl.store(Values + outer * INNER + col, value, col < INNER)
-    tl.store(Indices + outer * INNER + col, index, col < INNER)
+    if not REUSE_INDEX:
+        tl.store(Indices + outer * INNER + col, index, col < INNER)
 
 
 @triton.jit
@@ -367,7 +377,7 @@ def max_dim(inp, dim=None, keepdim=False, *, _ctx=None):
                             (outer, parts, inner), dtype=torch.int32, device=inp.device
                         )
                     select_launch(
-                        _ctx if parts == 1 else None,
+                        _ctx,
                         _dense_extreme,
                         (outer * tiles, parts),
                         inp,
@@ -383,7 +393,10 @@ def max_dim(inp, dim=None, keepdim=False, *, _ctx=None):
                         num_warps=4,
                     )
                     if parts > 1:
-                        _merge_extremes[(outer * tiles,)](
+                        merge_launch(
+                            _ctx,
+                            _merge_extremes,
+                            (outer * tiles,),
                             part_values,
                             part_indices,
                             values,
@@ -393,6 +406,7 @@ def max_dim(inp, dim=None, keepdim=False, *, _ctx=None):
                             tiles,
                             bi,
                             triton.next_power_of_2(parts),
+                            chunk,
                             num_warps=4,
                         )
         if not keepdim:

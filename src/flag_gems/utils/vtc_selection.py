@@ -29,8 +29,8 @@ def select_launch(ctx, kernel, grid, inp, values, indices, *sizes, **options):
     return result
 
 
-def _bindings(fn, values, indices, seed):
-    value_name = fn.arg_names[1]
+def _bindings(fn, values, indices, seed, *, inputs=1):
+    value_name = fn.arg_names[inputs]
     saved = ()
     if values is None:
         y = vtc.DuplicatedNoNeed.from_seed(seed)
@@ -50,6 +50,8 @@ def selection_vjp(ctx, inp, values, indices, seed, dim):
     x = inp.resolve_neg()
     dx = torch.zeros_like(x)
     with torch_device_fn.device(x.device):
+        if hasattr(ctx, "merge"):
+            values, indices, seed = _partials(ctx, x, values, indices, seed)
         reverse, out, index = _bindings(kernel, values, indices, seed)
         reverse[grid](
             vtc.Duplicated(x, dx),
@@ -59,3 +61,31 @@ def selection_vjp(ctx, inp, values, indices, seed, dim):
             **{**options, "REUSE_INDEX": True},
         )
     return dx
+
+
+def merge_launch(
+    ctx, kernel, grid, parts, locations, values, indices, *sizes, **options
+):
+    kernel[grid](parts, locations, values, indices, *sizes, **options)
+    if ctx is not None:
+        ctx.merge = kernel, grid, sizes, options, tuple(parts.shape)
+
+
+def _partials(ctx, x, values, indices, seed):
+    kernel, grid, sizes, options = ctx.selection
+    merge, fold_grid, fold_sizes, fold_options, shape = ctx.merge
+    partial = x.new_empty(shape)
+    locations = x.new_empty(shape, dtype=torch.int32)
+    dpartial = torch.zeros_like(partial)
+    kernel[grid](x, partial, locations, *sizes, **options)
+    reverse, out, index = _bindings(merge, values, indices, seed, inputs=2)
+    reverse[fold_grid](
+        vtc.Duplicated(partial, dpartial),
+        vtc.Const(locations),
+        out,
+        index,
+        *fold_sizes,
+        REUSE_INDEX=True,
+        **fold_options,
+    )
+    return partial, locations, dpartial
