@@ -139,7 +139,7 @@ def test_mv_backward_single_kernel():
         for event in prof.key_averages()
         if event.device_time_total > 0
     ]
-    backward = [item for item in launches if "mv_backward_kernel" in item[0]]
+    backward = [item for item in launches if "revdiffemv_kernel" in item[0]]
     assert len(backward) == 1 and backward[0][1] == 1, launches
 
 

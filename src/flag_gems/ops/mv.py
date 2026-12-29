@@ -19,6 +19,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -41,13 +42,14 @@ def mv_kernel(
     B,
     C,
     N,
-    M,
+    M: tl.constexpr,
     stride_an,
     stride_am,
     stride_bm,
     stride_cn,
     BLOCK_N: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    OPMATH: tl.constexpr = tl.float32,
 ):
     pid = ext.program_id(0)
     offset_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)[:, None]
@@ -55,11 +57,11 @@ def mv_kernel(
     n_mask = offset_n < N
     A_ptrs = A + offset_n * stride_an + offset_m * stride_am
     B_ptrs = B + offset_m * stride_bm
-    acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=OPMATH)
     for m in range(0, M, BLOCK_M):
         m_mask = m + offset_m < M
-        a = tl.load(A_ptrs, mask=n_mask & m_mask, other=0.0).to(tl.float32)
-        b = tl.load(B_ptrs, mask=m_mask, other=0.0).to(tl.float32)
+        a = tl.load(A_ptrs, mask=n_mask & m_mask, other=0.0).to(OPMATH)
+        b = tl.load(B_ptrs, mask=m_mask, other=0.0).to(OPMATH)
         acc += a * b
         A_ptrs += BLOCK_M * stride_am
         B_ptrs += BLOCK_M * stride_bm
@@ -90,94 +92,9 @@ def mv(inp, vec):
     return out
 
 
-# The backward owns a column tile.  It streams row tiles so that the matrix
-# gradient and the reduction for the vector gradient are completed by the same
-# program and therefore by one kernel launch.
+# The original fixed backward tiles are independent of the forward tuner.
 _MV_BACKWARD_BLOCK_M = 32
 _MV_BACKWARD_BLOCK_N = 32
-
-
-@libentry()
-@triton.jit
-def mv_backward_kernel(
-    grad_output,
-    inp,
-    vec,
-    grad_inp,
-    grad_vec,
-    M,
-    N,
-    grad_output_stride,
-    inp_stride_m,
-    inp_stride_n,
-    vec_stride,
-    grad_inp_stride_m,
-    grad_inp_stride_n,
-    grad_vec_stride,
-    NEED_INP: tl.constexpr,
-    NEED_VEC: tl.constexpr,
-    ACC_FP64: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    column_offsets = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
-    column_mask = column_offsets < N
-    if ACC_FP64:
-        accumulator = tl.zeros((BLOCK_N,), dtype=tl.float64)
-    else:
-        accumulator = tl.zeros((BLOCK_N,), dtype=tl.float32)
-
-    if NEED_INP:
-        vec_values = tl.load(
-            vec + column_offsets * vec_stride,
-            mask=column_mask,
-            other=0.0,
-        )
-
-    for row_start in range(0, M, BLOCK_M):
-        row_offsets = row_start + tl.arange(0, BLOCK_M)
-        row_mask = row_offsets < M
-        grad_values = tl.load(
-            grad_output + row_offsets * grad_output_stride,
-            mask=row_mask,
-            other=0.0,
-        )
-        tile_mask = row_mask[:, None] & column_mask[None, :]
-
-        if NEED_INP:
-            tl.store(
-                grad_inp
-                + row_offsets[:, None] * grad_inp_stride_m
-                + column_offsets[None, :] * grad_inp_stride_n,
-                grad_values[:, None] * vec_values[None, :],
-                mask=tile_mask,
-            )
-
-        if NEED_VEC:
-            inp_values = tl.load(
-                inp
-                + row_offsets[:, None] * inp_stride_m
-                + column_offsets[None, :] * inp_stride_n,
-                mask=tile_mask,
-                other=0.0,
-            )
-            if ACC_FP64:
-                accumulator += tl.sum(
-                    inp_values.to(tl.float64) * grad_values[:, None].to(tl.float64),
-                    axis=0,
-                )
-            else:
-                accumulator += tl.sum(
-                    inp_values.to(tl.float32) * grad_values[:, None].to(tl.float32),
-                    axis=0,
-                )
-
-    if NEED_VEC:
-        tl.store(
-            grad_vec + column_offsets * grad_vec_stride,
-            accumulator,
-            mask=column_mask,
-        )
 
 
 def mv_backward(grad_output, inp, vec, output_mask=(True, True)):
@@ -206,33 +123,42 @@ def mv_backward(grad_output, inp, vec, output_mask=(True, True)):
         if need_vec:
             grad_vec.zero_()
         return grad_inp, grad_vec
-    grad_inp_ptr = grad_inp if need_inp else inp
-    grad_vec_ptr = grad_vec if need_vec else vec
-    grad_inp_stride_m = grad_inp.stride(0) if need_inp else 0
-    grad_inp_stride_n = grad_inp.stride(1) if need_inp else 0
-    grad_vec_stride = grad_vec.stride(0) if need_vec else 0
-    grid = (triton.cdiv(N, _MV_BACKWARD_BLOCK_N),)
+    dtype = torch.float64 if inp.dtype == torch.float64 else torch.float32
+    matrix = inp.contiguous().to(dtype)
+    vector = vec.contiguous().to(dtype)
+    seed = grad_output.contiguous().to(dtype)
+    dx = torch.zeros_like(matrix) if need_inp else None
+    dv = torch.zeros_like(vector) if need_vec else None
+    active = tuple(k for k, need in zip(("A", "B"), output_mask) if need)
+    reverse = vtc.autodiff(
+        mv_kernel.jit_function, fast_math=True, zeroed_grad_args=active
+    )
+    grid = (triton.cdiv(M, _MV_BACKWARD_BLOCK_N),)
     with torch_device_fn.device(inp.device):
-        mv_backward_kernel[grid](
-            grad_output,
-            inp,
-            vec,
-            grad_inp_ptr,
-            grad_vec_ptr,
+        reverse[grid](
+            vtc.Duplicated(matrix, dx) if need_inp else vtc.Const(matrix),
+            vtc.Duplicated(vector, dv) if need_vec else vtc.Const(vector),
+            vtc.DuplicatedNoNeed.from_seed(seed),
             M,
             N,
-            grad_output.stride(0),
-            inp.stride(0),
-            inp.stride(1),
-            vec.stride(0),
-            grad_inp_stride_m,
-            grad_inp_stride_n,
-            grad_vec_stride,
-            NEED_INP=need_inp,
-            NEED_VEC=need_vec,
-            ACC_FP64=inp.dtype == torch.float64,
+            *matrix.stride(),
+            vector.stride(0),
+            seed.stride(0),
             BLOCK_M=_MV_BACKWARD_BLOCK_M,
             BLOCK_N=_MV_BACKWARD_BLOCK_N,
+            OPMATH=tl.float64 if dtype == torch.float64 else tl.float32,
+        )
+    if need_inp:
+        grad_inp = (
+            dx
+            if dx.dtype == inp.dtype and dx.stride() == grad_inp.stride()
+            else grad_inp.copy_(dx)
+        )
+    if need_vec:
+        grad_vec = (
+            dv
+            if dv.dtype == vec.dtype and dv.stride() == grad_vec.stride()
+            else grad_vec.copy_(dv)
         )
     return grad_inp, grad_vec
 
