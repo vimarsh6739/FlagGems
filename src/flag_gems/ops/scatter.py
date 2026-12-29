@@ -59,61 +59,6 @@ def restore_scalar_layout(tensor, reference):
 
 
 @triton.jit
-def gather_kernel(
-    G,
-    I,
-    O,
-    N: tl.constexpr,
-    SHAPE: tl.constexpr,
-    IS: tl.constexpr,
-    GS: tl.constexpr,
-    XS: tl.constexpr,
-    DIM: tl.constexpr,
-    SIZE: tl.constexpr,
-    CLEAR: tl.constexpr,
-    B: tl.constexpr,
-):
-    # A scalar update can only address element zero. Avoid generating a
-    # vector gather with a constant address, unsupported by CANN lowering.
-    if N == 1 and SIZE == 1 and len(SHAPE) == 1:
-        valid = tl.load(I) == 0
-        if CLEAR:
-            tl.store(O, 0, valid)
-        else:
-            tl.store(O, tl.where(valid, tl.load(G), 0))
-        return
-    i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
-    live = i < N
-    if SIZE == 0:
-        if not CLEAR:
-            tl.store(O + i, 0, live)
-        return
-    coords = ()
-    rem = i
-    for d in tl.static_range(len(SHAPE) - 1, -1, -1):
-        coords = (rem % SHAPE[d],) + coords
-        rem = rem // SHAPE[d]
-    index = tl.load(I + offset(i, SHAPE, IS), live, other=0).to(tl.int64)
-    valid = live & (index >= 0) & (index < SIZE)
-    # Keep invalid lanes on a real element even on backends that do not
-    # reliably fill a masked indirect load with the requested other value.
-    index = tl.where(valid, index, 0)
-    address = tl.full((B,), 0, tl.int64)
-    for d in tl.static_range(len(SHAPE)):
-        c = index if d == DIM else coords[d]
-        if CLEAR:
-            address += c * XS[d]
-        else:
-            address += c * GS[d]
-    address = tl.where(valid, address, 0)
-    if CLEAR:
-        tl.store(O + address, 0, valid)
-    else:
-        value = tl.load(G + address)
-        tl.store(O + i, tl.where(valid, value, 0), live)
-
-
-@triton.jit
 def scatter_set_kernel(
     S,
     I,
@@ -639,7 +584,7 @@ def generate_scatter_kernel(
             code.writeline("IS_MUL: tl.constexpr,")
             code.writeline("BLOCK: tl.constexpr,")
             code.writeline("LOOP: tl.constexpr,")
-            code.writeline("INT32_OFFSET: tl.constexpr")
+            code.writeline("INT32_OFFSET: tl.constexpr, MASK_INVALID: tl.constexpr")
 
     code.writeline("):")
 
@@ -704,7 +649,9 @@ def generate_scatter_kernel(
                 # The Ascend add provider uses a scalar conditional assertion
                 # rather than lowering a vector predicate into a device assert.
                 code.writeline("valid = (cur_index >= 0) & (cur_index < inp_size_dim)")
-                code.writeline("if tl.sum((mask & ~valid).to(tl.int32), axis=0) != 0:")
+                code.writeline(
+                    "if not MASK_INVALID and tl.sum((mask & ~valid).to(tl.int32), axis=0) != 0:"
+                )
                 with code.indent():
                     code.writeline(
                         "tl.device_assert(False, 'scatter index out of bounds')"
@@ -714,6 +661,7 @@ def generate_scatter_kernel(
             else:
                 if not kunlun:
                     code.writeline(
+                        "if not MASK_INVALID: "
                         "tl.device_assert((~mask) | ((cur_index >= 0) & (cur_index < inp_size_dim)), "
                         "'scatter index out of bounds')"
                     )
@@ -830,7 +778,7 @@ def generate_destination_passing_wrapper(
                 # reduce options
                 code.writeline("IS_ADD,")
                 code.writeline("IS_MUL,")
-                code.writeline("INT32_OFFSET=int32_offset,")
+                code.writeline("INT32_OFFSET=int32_offset, MASK_INVALID=False,")
         code.writeline(")")
         code.writeline("return out")
 
@@ -850,6 +798,10 @@ def generate_code(
     code = generate_imports(code)
     code = generate_scatter_kernel(rank, kernel_name, code)
     code = generate_destination_passing_wrapper(rank, wrapper_name, kernel_name, code)
+    code.writeline(f"{wrapper_name}.kernel = {kernel_name}")
+    code.writeline(
+        f"{wrapper_name}.config = lambda args: (heur_block(args), loop_count(args))"
+    )
     return code
 
 
@@ -859,6 +811,10 @@ class ScatterFunction:
         self.overloads: Mapping[str, Callable] = {}
 
     def __call__(self, *args, **kwargs):
+        return self.resolve(*args)(*args, **kwargs)
+
+    def resolve(self, *args):
+        """Materialize the original rank specialization without a launch."""
         key = f"{self.arg_key(*args)}"
         if key in self.overloads:
             overload = self.overloads[key]
@@ -896,7 +852,7 @@ class ScatterFunction:
             overload = getattr(m, "_scatter_wrapper")
             self.overloads[key] = overload
 
-        return overload(*args, **kwargs)
+        return overload
 
     def arg_key(self, *args):
         tensors = [item for item in args if torch.is_tensor(item)]

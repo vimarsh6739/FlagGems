@@ -664,3 +664,34 @@ def test_registered_scatter_add_gradient():
         )
     for got, want in zip(actual, expected):
         utils.gems_assert_equal(got, utils.to_reference(want))
+
+
+@pytest.mark.scatter_add_backward
+@pytest.mark.parametrize(
+    "need_base,need_src", [(True, False), (False, True), (True, True)]
+)
+def test_vtc_scatter_add_replay(need_base, need_src):
+    x = torch.randn(3, 31, device=flag_gems.device, requires_grad=need_base)
+    index = torch.arange(545, device=x.device).remainder(27).expand(3, -1)
+    src = torch.randn_like(index, dtype=x.dtype, requires_grad=need_src)
+    got = flag_gems.ops.scatter_add(x, 1, index, src)
+    args = (x, src)
+    refs = tuple(
+        a.detach().double().cpu().requires_grad_(a.requires_grad) for a in args
+    )
+    want = refs[0].scatter_add(1, index.cpu(), refs[1])
+    torch.testing.assert_close(got.cpu(), want.float(), rtol=3e-6, atol=3e-6)
+    g = torch.randn_like(x)
+    orig = g.clone()
+    for seed in (g, torch.zeros_like(g), -g, g):
+        actual = torch.autograd.grad(
+            got, [a for a in args if a.requires_grad], seed, retain_graph=True
+        )
+        expected = torch.autograd.grad(
+            want,
+            [r for r in refs if r.requires_grad],
+            seed.cpu().double(),
+            retain_graph=True,
+        )
+        assert all(torch.equal(a.cpu(), b.float()) for a, b in zip(actual, expected))
+        assert torch.equal(g, orig)

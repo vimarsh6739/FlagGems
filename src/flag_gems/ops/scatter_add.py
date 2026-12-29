@@ -17,12 +17,13 @@ import logging
 
 import torch
 import triton
+import vtc
 
-from flag_gems.ops.scatter import _scatter_value, gather_kernel, scatter, scatter_
+from flag_gems.ops.scatter import _scatter_func, _scatter_value, scatter, scatter_
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.index_autograd import index_autograd
-from flag_gems.utils.indexing import contiguous_strides
-from flag_gems.utils.kernel_utils import PreparedLaunch as Launch
+from flag_gems.utils.kernel_utils import copy_tensor
+from flag_gems.utils.shape_utils import restride_dim
 
 
 def scalar_to_vector(tensor):
@@ -42,28 +43,58 @@ def restore_scalar_layout(tensor, reference):
     return vector_to_scalar(tensor) if reference.ndim == 0 else tensor
 
 
-def gather(grad, dim, index):
-    grad = _scatter_value(grad)
+def _reverse_add(grad, dim, index, need_src=True):
+    # The add entry is linear in its source and initial accumulator.
+    # Request the initial accumulator's derivative by returning its
+    # private shadow after the pullback, even with an inactive source.
     index = _scatter_value(index)
-    dim %= grad.ndim
-    out = torch.empty(index.shape, dtype=grad.dtype, device=grad.device)
-    if index.numel():
-        with torch_device_fn.device(grad.device):
-            gather_kernel[triton.cdiv(index.numel(), 256),](
-                grad,
-                index,
-                out,
-                index.numel(),
-                tuple(index.shape),
-                index.stride(),
-                grad.stride(),
-                contiguous_strides(grad.shape),
-                dim,
-                grad.shape[dim],
-                False,
-                256,
-            )
-    return out
+    grad = _scatter_value(grad)
+    dim = dim % grad.ndim
+    n = index.numel()
+    ds = grad.new_zeros(index.shape) if need_src else None
+    if not n:
+        return copy_tensor(grad), ds
+    with torch_device_fn.device(grad.device):
+        work = (
+            torch.float32
+            if grad.dtype in (torch.float16, torch.bfloat16)
+            else grad.dtype
+        )
+        seed = copy_tensor(grad, dtype=work)
+        point = torch.zeros_like(seed)
+        src = grad.new_zeros(index.shape)
+        view = restride_dim(point, dim, index.shape)
+        wrap = _scatter_func.resolve(src, index, view, point)
+        block, loop = wrap.config({"N": n})
+        reverse = vtc.autodiff(
+            wrap.kernel.jit_function,
+            fast_math=True,
+            zeroed_grad_args=("src_strided",) if need_src else (),
+        )
+        active = vtc.Duplicated(src, ds) if need_src else vtc.Const(src)
+        # 'inp' supplies strides only. The generated code never reads it.
+        reverse[(triton.cdiv(n, block * loop),)](
+            active,
+            vtc.Const(index),
+            None,
+            vtc.Duplicated(point, seed),
+            *view.stride(),
+            *index.stride(),
+            *src.stride(),
+            *index.shape,
+            grad.size(dim),
+            point.stride(dim),
+            n,
+            True,
+            False,
+            block,
+            loop,
+            False,
+            True,
+        )
+        return (
+            seed if seed.dtype == grad.dtype else copy_tensor(seed, dtype=grad.dtype)
+        ), ds
 
 
 def scatter_add_backward(grad_output, self, dim, index, src):
@@ -83,42 +114,20 @@ def scatter_add_backward(grad_output, self, dim, index, src):
         )
     if src.shape != index.shape:
         raise RuntimeError("scatter backward requires src.shape == index.shape")
-    return (grad_output, gather(grad_output, dim, index))
+    return _reverse_add(grad_output, dim, index)
 
 
 def prepare_index(inputs, p, slots):
     """Return a guarded fast plan or keep the existing general implementation."""
     if not p["need_src"] or not p["matching_shape"]:
         return None
-    x = inputs[0]
-    shape, dtype, device, _ = (tuple(x.shape), x.dtype, x.device, x.numel())
-    if inputs[1].shape == p["index"].shape:
-        index = p["index"]
-        ishape, count, dim = (tuple(index.shape), index.numel(), p["dim"] % x.ndim)
-        slot = slots[id(index)]
-        constants = (
-            count,
-            ishape,
-            index.stride(),
-            contiguous_strides(shape),
-            contiguous_strides(shape),
-            dim,
-            shape[dim],
-            False,
-            256,
-        )
-        launch = Launch(gather_kernel, triton.cdiv(count, 256), constants)
+    slot = slots[id(p["index"])]
+    dim = p["dim"]
 
-        def backward(saved, grad):
-            if saved[slot].is_neg() or saved[slot].stride() != constants[2]:
-                return grad, gather(grad, dim, saved[slot])
-            dv = torch.empty(ishape, dtype=dtype, device=device)
-            if count:
-                launch(_scatter_value(grad), saved[slot], dv)
-            return (grad, dv)
+    def backward(saved, grad):
+        return _reverse_add(grad, dim, saved[slot])
 
-        return backward
-    return None
+    return backward
 
 
 def _invoke(inputs, p):
@@ -128,12 +137,9 @@ def _invoke(inputs, p):
 
 def _vjp(grad, inputs, p):
     dim, index = p["dim"], p["index"]
-    dx = grad
-    if not p["need_src"]:
-        return dx, None
-    if not p["matching_shape"]:
+    if p["need_src"] and not p["matching_shape"]:
         raise RuntimeError("scatter backward requires src.shape == index.shape")
-    return dx, gather(grad, dim, index)
+    return _reverse_add(grad, dim, index, p["need_src"])
 
 
 def _scatter_autograd(inputs, p, invoke=_invoke):
