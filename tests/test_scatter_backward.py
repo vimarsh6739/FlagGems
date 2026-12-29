@@ -551,3 +551,36 @@ def test_invalid_scatter_shape(shape):
     for fn in (_reference, flag_gems.scatter):
         with pytest.raises(error):
             fn(x, 1, index, src)
+
+
+@pytest.mark.scatter_backward
+@pytest.mark.parametrize(
+    "need_base,need_src", [(True, False), (False, True), (True, True)]
+)
+def test_vtc_scatter_reused_destinations(need_base, need_src):
+    # Repeat destinations across program boundaries. Identical updates
+    # make the primal well defined independently of the overwrite order.
+    x = torch.randn(3, 13, device=flag_gems.device, requires_grad=need_base)
+    index = torch.arange(1025, device=x.device).remainder(7).expand(3, -1)
+    src = torch.ones_like(index, dtype=x.dtype, requires_grad=need_src)
+    got = flag_gems.ops.scatter(x, 1, index, src)
+    args = (x, src)
+    refs = tuple(
+        a.detach().double().cpu().requires_grad_(a.requires_grad) for a in args
+    )
+    want = refs[0].scatter(1, index.cpu(), refs[1])
+    assert torch.equal(got.cpu(), want.float())
+    g = torch.randn_like(x)
+    orig = g.clone()
+    for seed in (g, torch.zeros_like(g), -g, g):
+        actual = torch.autograd.grad(
+            got, [a for a in args if a.requires_grad], seed, retain_graph=True
+        )
+        expected = torch.autograd.grad(
+            want,
+            [r for r in refs if r.requires_grad],
+            seed.cpu().double(),
+            retain_graph=True,
+        )
+        assert all(torch.equal(a.cpu(), b.float()) for a, b in zip(actual, expected))
+        assert torch.equal(g, orig)

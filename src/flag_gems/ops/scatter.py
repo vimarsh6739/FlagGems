@@ -21,15 +21,15 @@ from typing import Any, Callable, List, Mapping, Tuple
 import torch
 import triton
 import triton.language as tl
+import vtc
 from packaging import version
 
 from flag_gems.ops.prod import reduce_mul
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
-from flag_gems.utils.index_autograd import _overwrite_rows, index_autograd
+from flag_gems.utils.index_autograd import index_autograd
 from flag_gems.utils.indexing import contiguous_strides
-from flag_gems.utils.kernel_utils import PreparedLaunch as Launch
 from flag_gems.utils.kernel_utils import copy_tensor
 from flag_gems.utils.kernel_utils import strided_offset as offset
 from flag_gems.utils.memory_overlap import assert_no_overlap
@@ -111,54 +111,6 @@ def gather_kernel(
     else:
         value = tl.load(G + address)
         tl.store(O + i, tl.where(valid, value, 0), live)
-
-
-def gather(grad, dim, index):
-    dim %= grad.ndim
-    out = torch.empty(index.shape, dtype=grad.dtype, device=grad.device)
-    if index.numel():
-        with torch_device_fn.device(grad.device):
-            gather_kernel[triton.cdiv(index.numel(), 256),](
-                grad,
-                index,
-                out,
-                index.numel(),
-                tuple(index.shape),
-                index.stride(),
-                grad.stride(),
-                contiguous_strides(grad.shape),
-                dim,
-                grad.shape[dim],
-                False,
-                256,
-            )
-    return out
-
-
-def clear(grad, dim, index):
-    dim %= grad.ndim
-    out = copy_tensor(grad)
-    if index.numel():
-        with torch_device_fn.device(grad.device):
-            if device.vendor_name == "kunlunxin":
-                # A partial masked indirect store can also clear the last
-                # indexed column in row zero. Use exactly the live lanes.
-                return _kunlun_autograd_set(None, index, out, dim)
-            gather_kernel[triton.cdiv(index.numel(), 256),](
-                grad,
-                index,
-                out,
-                index.numel(),
-                tuple(index.shape),
-                index.stride(),
-                grad.stride(),
-                contiguous_strides(grad.shape),
-                dim,
-                grad.shape[dim],
-                True,
-                256,
-            )
-    return out
 
 
 @triton.jit
@@ -249,68 +201,59 @@ def scatter_backward(grad_output, self, dim, index, src):
         )
     if src.shape != index.shape:
         raise RuntimeError("scatter backward requires src.shape == index.shape")
-    grad_output = _scatter_value(grad_output)
+    return _reverse_set(grad_output, dim, index, True, True)
+
+
+def _reverse_set(grad, dim, index, need_base, need_src):
+    # Scatter is linear at fixed indices. No source or base values are
+    # needed for the pullback, including for saved tensor hooks.
+    grad = _scatter_value(grad)
     index = _scatter_value(index)
-    return (clear(grad_output, dim, index), gather(grad_output, dim, index))
-
-
-def prepare_index(inputs, p, slots):
-    """Return a guarded fast plan or keep the existing general implementation."""
-    if not p["need_src"] or not p["matching_shape"]:
-        return None
-    x = inputs[0]
-    # CANN can count invalid lanes in bin zero. XPU cannot lower
-    # tt.histogram. GCU rejects the i64 fill and lacks masked histogram
-    # linkage. Use the checked clear and gather on these backends.
-    if x.device.type in ("npu", "gcu") or device.vendor_name == "kunlunxin":
-        return None
-    shape, dtype, target, n = (tuple(x.shape), x.dtype, x.device, x.numel())
-    index, src = (p["index"], inputs[1])
-    if src.shape != index.shape:
-        return None
-    dim, ishape, _ = (p["dim"] % x.ndim, tuple(index.shape), index.numel())
-    slot = slots[id(index)]
-    if (
-        x.ndim != 2
-        or dim != 1
-        or index.shape[0] != shape[0]
-        or (not 0 < shape[1] <= 256)
-        or (not 0 < index.shape[1] <= 128)
-    ):
-        return None
-    d, k = (shape[1], ishape[1])
-    # The row histogram uses signed 32-bit address arithmetic. Retain
-    # the original index for autograd version checks and use the general
-    # path for lazy or wide indices.
-    if (
-        index.is_neg()
-        or n >= 2**31
-        or sum((size - 1) * stride for size, stride in zip(ishape, index.stride()))
-        >= 2**31
-    ):
-        return None
-    constants = (
-        d,
-        k,
-        False,
-        d,
-        index.stride(0),
-        index.stride(1),
-        triton.next_power_of_2(d),
-        triton.next_power_of_2(k),
-    )
-    launch = Launch(_overwrite_rows, shape[0], constants)
-
-    def backward(saved, grad):
-        if saved[slot].is_neg():
-            return None
-        dx = torch.empty(shape, dtype=dtype, device=target)
-        dv = torch.empty(ishape, dtype=dtype, device=target)
-        if n:
-            launch(_scatter_value(grad), saved[slot], dx, dv)
-        return (dx, dv)
-
-    return backward
+    dim = dim % grad.ndim
+    dx = copy_tensor(grad) if need_base else None
+    ds = grad.new_zeros(index.shape) if need_src else None
+    if not index.numel():
+        return dx, ds
+    with torch_device_fn.device(grad.device):
+        src = grad.new_zeros(index.shape)
+        args = (
+            index.numel(),
+            tuple(index.shape),
+            src.stride(),
+            index.stride(),
+            contiguous_strides(grad.shape),
+            dim,
+            grad.shape[dim],
+            256,
+        )
+        grid = (triton.cdiv(index.numel(), 256),)
+        # ATen propagates to *all* matching source positions, including
+        # repeated destinations. A read/write destination shadow could
+        # consume a different program's seed before its source reads it.
+        # Request independent activities so the source sees the intact
+        # seed and the base receives the residual of the overwrite.
+        if need_src:
+            seed = grad
+            if not seed.is_contiguous() or seed.data_ptr() % 16:
+                seed = copy_tensor(seed)
+            source_vjp = vtc.autodiff(
+                scatter_set_kernel, fast_math=True, zeroed_grad_args=("S",)
+            )
+            source_vjp[grid](
+                vtc.Duplicated(src, ds),
+                vtc.Const(index),
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                *args,
+            )
+        if need_base:
+            base_vjp = vtc.autodiff(scatter_set_kernel, fast_math=True)
+            base_vjp[grid](
+                vtc.Const(src),
+                vtc.Const(index),
+                vtc.Duplicated(torch.zeros_like(dx), dx),
+                *args,
+            )
+    return dx, ds
 
 
 def _invoke(inputs, p):
@@ -319,15 +262,9 @@ def _invoke(inputs, p):
 
 
 def _vjp(grad, inputs, p):
-    dim, index = p["dim"], p["index"]
-    grad = _scatter_value(grad)
-    index = _scatter_value(index)
-    dx = clear(grad, dim, index)
-    if not p["need_src"]:
-        return dx, None
-    if not p["matching_shape"]:
+    if p["need_src"] and not p["matching_shape"]:
         raise RuntimeError("scatter backward requires src.shape == index.shape")
-    return dx, gather(grad, dim, index)
+    return _reverse_set(grad, p["dim"], p["index"], p["need_base"], p["need_src"])
 
 
 def _scatter_autograd(inputs, p):
@@ -339,9 +276,12 @@ def _scatter_autograd(inputs, p):
             raise IndexError("dimension out of range for scalar scatter")
         p["index"] = scalar_to_vector(index)
         inputs = tuple(scalar_to_vector(t) for t in inputs)
+    p["need_base"] = x.requires_grad
     p["need_src"] = src.requires_grad
     p["matching_shape"] = src.shape == index.shape or (scalar and src.ndim == 0)
-    result = index_autograd(inputs, p, _invoke, prepare_index, _vjp, save_inputs=False)
+    result = index_autograd(
+        inputs, p, _invoke, lambda *args: None, _vjp, save_inputs=False
+    )
     return vector_to_scalar(result) if scalar and x.ndim == 0 else result
 
 
