@@ -192,12 +192,61 @@ def sub_scalar_value_and_vjp(x, other, alpha, seed):
     return out.view(x.shape), dx.view(x.shape)
 
 
+def _sub_complex_vjp(fn, g, alpha, kinds, needs):
+    """Reverse the original real component kernel at the origin.
+
+    Each complex point and its shadow use matching interleaved views.
+    The two real stores consume independent private seed components.
+    Autograd handles reduction to the original broadcast shapes.
+    """
+    g = g.resolve_conj().resolve_neg()
+    points = [g.new_zeros(g.shape, dtype=g.dtype if c else g.real.dtype) for c in kinds]
+    grads = tuple(torch.zeros_like(p) if on else None for p, on in zip(points, needs))
+    if not g.numel():
+        return grads
+
+    def parts(x, c):
+        if c:
+            return torch.view_as_real(x).view(-1, 2).unbind(-1)
+        return (x.view(-1),)
+
+    args = []
+    bindings = []
+    active = []
+    for p, dp, c in zip(points, grads, kinds):
+        xs = parts(p, c)
+        ds = parts(dp, c) if dp is not None else (None,) * len(xs)
+        for x, dx in zip(xs, ds):
+            if dx is not None:
+                active.append(len(args))
+                bindings.append(vtc.Duplicated(x, dx))
+            else:
+                bindings.append(vtc.Const(x))
+            args.append(x)
+    alpha = complex(alpha)
+    args.extend([alpha.real, alpha.imag])
+    bindings.extend([vtc.Const(alpha.real), vtc.Const(alpha.imag)])
+    seeds = [
+        t.clone(memory_format=torch.contiguous_format).view(-1)
+        for t in (g.real, g.imag)
+    ]
+    bindings.extend(vtc.DuplicatedNoNeed.from_seed(t) for t in seeds)
+    p = fn.materialize(1)
+    rev = _reverse(p.jit_function, tuple(active), False)
+    p.wrapper(*args, out0=seeds[0], out1=seeds[1], _entry=_BoundEntry(rev, bindings))
+    return grads
+
+
 class _Sub(torch.autograd.Function):
     """Subtraction with native ATen gradient semantics for every operand form."""
 
     @staticmethod
     def forward(ctx, A, B, alpha):
         ctx.alpha = alpha
+        ctx.kinds = tuple(
+            t.is_complex() if torch.is_tensor(t) else isinstance(t, complex)
+            for t in (A, B)
+        )
         ctx.a_is_tensor = isinstance(A, torch.Tensor)
         ctx.b_is_tensor = isinstance(B, torch.Tensor)
         if ctx.a_is_tensor:
@@ -233,6 +282,12 @@ class _Sub(torch.autograd.Function):
             grads = pointwise_vjp(fn, seed, *args, ctx.alpha, active=active)
             result = dict(zip(active, grads))
             return result.get(0), result.get(1), None
+
+        if all(ctx.kinds):
+            return (
+                *_sub_complex_vjp(sub_complex_func, seed, ctx.alpha, ctx.kinds, needs),
+                None,
+            )
         grad_A = grad_B = None
         if ctx.a_is_tensor and ctx.needs_input_grad[0]:
             grad_A = _reduce_to_shape(grad_output, ctx.a_shape).to(ctx.a_dtype)
