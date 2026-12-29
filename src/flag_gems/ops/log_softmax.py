@@ -523,3 +523,12 @@ def log_softmax_inner_vjp(grad_output, x, output, dim=-1):
     from flag_gems.utils.vtc_softmax import softmax_vjp
 
     return softmax_vjp(log_softmax_kernel, grad_output, x, output, dim, inner=True)
+
+
+def log_softmax_non_inner_vjp(grad_output, x, output, dim=-1):
+    """VTC pullback of log_softmax_kernel_non_inner with its actual logits and result."""
+    from flag_gems.utils.vtc_softmax import softmax_vjp
+
+    return softmax_vjp(
+        log_softmax_kernel_non_inner, grad_output, x, output, dim, inner=False
+    )
