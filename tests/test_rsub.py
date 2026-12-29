@@ -274,3 +274,25 @@ def test_rsub_tensor_vtc_activity(active):
         for a, b in zip(grads, refs):
             torch.testing.assert_close(a.cpu(), b.float())
         assert torch.equal(before, seed)
+
+
+@pytest.mark.rsub_backward
+@pytest.mark.parametrize("active", [(0,)])
+def test_rsub_scalar_vtc_activity(active):
+    xs = [torch.randn((17, 33), device=flag_gems.device)]
+    for i in active:
+        xs[i].requires_grad_()
+    points = [x.detach().cpu().double().requires_grad_(x.requires_grad) for x in xs]
+    out = flag_gems.rsub_scalar(*xs, 1.75, alpha=-0.75)
+    gold = torch.rsub(*points, 1.75, alpha=-0.75)
+    torch.testing.assert_close(out.cpu(), gold.float())
+    seed = torch.randn_like(out)
+    before = seed.clone()
+    for dy in (seed, torch.zeros_like(seed), seed):
+        grads = torch.autograd.grad(out, [xs[i] for i in active], dy, retain_graph=True)
+        refs = torch.autograd.grad(
+            gold, [points[i] for i in active], dy.cpu().double(), retain_graph=True
+        )
+        for a, b in zip(grads, refs):
+            torch.testing.assert_close(a.cpu(), b.float())
+        assert torch.equal(before, seed)

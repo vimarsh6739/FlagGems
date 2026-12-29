@@ -101,7 +101,12 @@ class RsubScalarAutogradFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        grad_self, _ = rsub_backward(grad_output, ctx.alpha, self_dtype=ctx.self_dtype)
+        # The scalar value has no influence on the affine input VJP.
+        point = grad_output.new_zeros(grad_output.shape)
+        (grad_self,) = pointwise_vjp(
+            rsub_func_tensor_scalar, grad_output, point, 0.0, ctx.alpha
+        )
+        grad_self = grad_self.to(ctx.self_dtype)
         return grad_self, None, None
 
 
