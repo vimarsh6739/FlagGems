@@ -256,3 +256,31 @@ def test_special_log1p_out_broadcast(shapes, dtype):
     res_out_buf = torch.empty(shape, dtype=dtype, device=flag_gems.device)
     res_out = flag_gems.special_log1p_out(expanded, res_out_buf)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.special_log1p
+def test_vtc_special_log1p_pullback():
+    x = (
+        torch.tensor(
+            [-0.8, -0.7, -0.3, -0.125, 0.0, 0.25, 0.75, 1.5], device=flag_gems.device
+        )
+        .reshape(2, 4)
+        .T.requires_grad_()
+    )
+    old = x.detach().clone()
+    point = x.detach().cpu().double().requires_grad_()
+    result = flag_gems.special_log1p(x)
+    ref = torch.special.log1p(point)
+    torch.testing.assert_close(result.cpu().double(), ref, rtol=4e-6, atol=3e-7)
+    u = torch.linspace(-1.3, 0.85, x.numel(), device=x.device).reshape(x.shape)
+    for seed in (u, torch.zeros_like(u), -u, u, x.detach()):
+        before = seed.clone()
+        (actual,) = torch.autograd.grad(result, x, seed, retain_graph=True)
+        (expected,) = torch.autograd.grad(
+            ref, point, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(
+            actual.cpu().double(), expected, rtol=1e-5, atol=2e-6
+        )
+        assert torch.equal(x, old)
+        assert torch.equal(seed, before)

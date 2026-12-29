@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +32,7 @@ def special_log1p_func(x):
     return tl.log(1.0 + x.to(tl.float32))
 
 
-def special_log1p(A):
+def _forward(A):
     logger.debug("GEMS SPECIAL_LOG1P")
     if isinstance(A, torch.Tensor):
         return special_log1p_func(A)
@@ -42,3 +43,23 @@ def special_log1p(A):
 def special_log1p_out(A, out):
     logger.debug("GEMS SPECIAL_LOG1P_OUT")
     return special_log1p_func(A, out0=out)
+
+
+def special_log1p(A):
+    if torch.is_tensor(A) and A.requires_grad and torch.is_grad_enabled():
+        return _SpecialLog1p.apply(A)
+    return _forward(A)
+
+
+class _SpecialLog1p(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return _forward(x)
+
+    @staticmethod
+    def backward(ctx, g):
+        (x,) = ctx.saved_tensors
+        if x.untyped_storage().data_ptr() == g.untyped_storage().data_ptr():
+            g = g.clone()
+        return pointwise_vjp(special_log1p_func, g.resolve_neg(), x.resolve_neg())[0]
