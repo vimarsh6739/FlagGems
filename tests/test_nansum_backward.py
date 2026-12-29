@@ -478,6 +478,7 @@ def _restore_registrar_state():
         ((13, 7, 9), (0, 2)),
         ((3, 1, 7), 1),
         ((17, 23), None),
+        ((43, 1025), None),
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])

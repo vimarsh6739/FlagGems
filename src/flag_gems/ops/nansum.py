@@ -31,6 +31,7 @@ from flag_gems.utils.vtc_reduce import (
     compressed_vjp,
     compression_order,
     launch_reduction,
+    reduction_vjp_at,
 )
 
 
@@ -270,7 +271,15 @@ def _nansum_global(inp, *, dtype=None, _ctx=None):
     with torch_device_fn.device(inp.device):
         nansum_kernel_1[(mid_size, 1, 1)](inp, mid, M, block_size)
         out = torch.zeros([], dtype=dtype, device=inp.device)
-        nansum_kernel_2[(1,)](mid, out, mid_size)
+        launch_reduction(_ctx, nansum_kernel_2, (1,), mid, out, mid_size)
+        if _ctx is not None:
+            _ctx.first = (
+                nansum_kernel_1.jit_function,
+                (mid_size, 1, 1),
+                (M, block_size),
+                {},
+            )
+            _ctx.partial_dtype = compute_dtype
 
     return out
 
@@ -765,6 +774,17 @@ class _NansumVTC(torch.autograd.Function):
         (x,) = ctx.saved_tensors
         if not x.numel():
             return torch.empty_like(x), None, None, None
+
+        if ctx.first is not None:
+            # The last reduction tests partials for NaN. Recompute them
+            # from the input instead of keeping an intermediate for AD.
+            fn, grid, sizes, opts = ctx.first
+            x = x.contiguous()
+            mid = x.new_empty(grid[0], dtype=ctx.partial_dtype)
+            with torch_device_fn.device(x.device):
+                fn[grid](x, mid, *sizes, **opts)
+            dmid = reduction_vjp_at(ctx.launch, seed, mid)
+            return reduction_vjp_at(ctx.first, dmid, x), None, None, None
         return compressed_vjp(ctx.launch, seed, x, ctx.order), None, None, None
 
 
