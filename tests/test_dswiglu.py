@@ -116,3 +116,24 @@ def test_dswiglu(shape: tuple[int, ...], dtype: torch.dtype):
     fg_grad_input = flag_gems.dswiglu(grad_output, input_tensor, quantizer=None)
 
     utils.gems_assert_close(fg_grad_input, te_grad_input, dtype)
+
+
+@pytest.mark.dswiglu
+def test_dswiglu_repeat_masked():
+    # Cross both tile boundaries with a strided activation and cotangent.
+    torch.manual_seed(37)
+    x = torch.randn(146, 67, device=flag_gems.device).t()
+    x[0, :3] = 0
+    saved = x.clone()
+    ref = x.cpu().double().requires_grad_()
+    a, b = ref.chunk(2, dim=-1)
+    y = torch.nn.functional.silu(a) * b
+    actual = flag_gems.swiglu(x)
+    torch.testing.assert_close(actual.cpu().double(), y, rtol=3e-6, atol=2e-6)
+    seed = torch.randn(73, 67, device=x.device).t()
+    for dy in (seed, torch.zeros_like(seed), seed):
+        before = dy.clone()
+        (expected,) = torch.autograd.grad(y, ref, dy.cpu().double(), retain_graph=True)
+        dx = flag_gems.dswiglu(dy, x)
+        torch.testing.assert_close(dx.cpu().double(), expected, rtol=3e-6, atol=2e-6)
+        assert torch.equal(x, saved) and torch.equal(dy, before)

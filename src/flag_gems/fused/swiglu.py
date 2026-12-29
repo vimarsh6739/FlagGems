@@ -18,6 +18,7 @@ from typing import Any, Optional
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.utils import tl_extra_shim
 
@@ -68,65 +69,9 @@ def swiglu_kernel(
     tl.store(output_ptr, out.to(x_a.dtype), mask=mask)
 
 
-@triton.jit
-def dswiglu_kernel(
-    grad_out_ptr,
-    input_ptr,
-    grad_in_ptr,
-    M,
-    H,
-    stride_grad_out_m,
-    stride_grad_out_h,
-    stride_in_m,
-    stride_in_h,
-    stride_grad_in_m,
-    stride_grad_in_h,
-    BLOCK_SIZE_M: tl.constexpr,
-    BLOCK_SIZE_H: tl.constexpr,
-):
-    pid_m = tl.program_id(0)
-    pid_h = tl.program_id(1)
-
-    offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    offs_h = pid_h * BLOCK_SIZE_H + tl.arange(0, BLOCK_SIZE_H)
-
-    mask = (offs_m[:, None] < M) & (offs_h[None, :] < H)
-
-    grad_out_ptr = (
-        grad_out_ptr
-        + offs_m[:, None] * stride_grad_out_m
-        + offs_h[None, :] * stride_grad_out_h
-    )
-    input_a_ptr = (
-        input_ptr + offs_m[:, None] * stride_in_m + offs_h[None, :] * stride_in_h
-    )
-    input_b_ptr = (
-        input_ptr + offs_m[:, None] * stride_in_m + (offs_h[None, :] + H) * stride_in_h
-    )
-    grad_a_ptr = (
-        grad_in_ptr
-        + offs_m[:, None] * stride_grad_in_m
-        + offs_h[None, :] * stride_grad_in_h
-    )
-    grad_b_ptr = (
-        grad_in_ptr
-        + offs_m[:, None] * stride_grad_in_m
-        + (offs_h[None, :] + H) * stride_grad_in_h
-    )
-
-    grad_out = tl.load(grad_out_ptr, mask=mask, other=0.0).to(tl.float32)
-    x_a = tl.load(input_a_ptr, mask=mask, other=0.0).to(tl.float32)
-    x_b = tl.load(input_b_ptr, mask=mask, other=0.0).to(tl.float32)
-
-    sig = sigmoid(x_a)
-    silu = x_a * sig
-    d_silu = sig + x_a * sig * (1 - sig)
-
-    grad_a = grad_out * x_b * d_silu
-    grad_b = grad_out * silu
-
-    tl.store(grad_a_ptr, grad_a.to(x_a.dtype), mask=mask)
-    tl.store(grad_b_ptr, grad_b.to(x_a.dtype), mask=mask)
+_swiglu_vjp = vtc.autodiff(
+    swiglu_kernel, fast_math=True, zeroed_grad_args=("input_ptr",)
+)
 
 
 def swiglu(input_tensor: torch.Tensor, quantizer: Optional[Any] = None) -> torch.Tensor:
@@ -179,25 +124,22 @@ def dswiglu(
     M = input_tensor.numel() // (2 * H)
     grad_out_2d = grad_output.contiguous().view(M, H)
     input_2d = input_tensor.contiguous().view(M, 2 * H)
-    grad_in_2d = torch.empty_like(input_2d)
+    grad_in_2d = torch.zeros_like(input_2d)
 
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_SIZE_M"]),
         triton.cdiv(H, META["BLOCK_SIZE_H"]),
     )
 
-    dswiglu_kernel[grid](
-        grad_out_2d,
-        input_2d,
-        grad_in_2d,
+    _swiglu_vjp[grid](
+        vtc.Duplicated(input_2d, grad_in_2d),
+        vtc.DuplicatedNoNeed.from_seed(grad_out_2d),
         M,
         H,
-        grad_out_2d.stride(0),
-        grad_out_2d.stride(1),
         input_2d.stride(0),
         input_2d.stride(1),
-        grad_in_2d.stride(0),
-        grad_in_2d.stride(1),
+        grad_out_2d.stride(0),
+        grad_out_2d.stride(1),
         BLOCK_SIZE_M=64,
         BLOCK_SIZE_H=64,
     )
