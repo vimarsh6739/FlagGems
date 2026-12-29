@@ -479,3 +479,42 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.nanmedian_backward
+@pytest.mark.parametrize("n", [31])
+@pytest.mark.parametrize("axis", [None, 1, 2])
+def test_vtc_nanmedian(n, axis):
+    from importlib import import_module
+
+    m = import_module("flag_gems.ops.nanmedian")
+    shape = (n,) if axis is None else (3, n, 5) if axis == 1 else (3, 5, n)
+    t = torch.randn(shape, device=flag_gems.device)
+    x = t.argsort(dim=axis or 0).float()
+    if axis is None:
+        x.fill_(2.0)
+        x[::7] = float("nan")
+    else:
+        x.select(axis, 0).fill_(float("nan"))
+        x[0].fill_(float("nan"))
+    x.requires_grad_()
+    a = x.detach().cpu().double().requires_grad_()
+    if axis is None:
+        y = m.nanmedian_vtc(x)
+        ref = a.nanmedian()
+    else:
+        y, index = m.nanmedian_dim(x, axis)
+        ref, order = a.nanmedian(axis)
+        # All NaN rows have no unique winner. FlagGems specifies the
+        # initial position. CPU nanmedian may choose a different NaN.
+        only_nan = a.isnan().all(axis)
+        assert torch.equal(index.cpu(), order.masked_fill(only_nan, 0))
+        ref = torch.where(only_nan, a.select(axis, 0), ref)
+    torch.testing.assert_close(y.cpu(), ref.float(), equal_nan=True, rtol=0, atol=0)
+    g = torch.randn_like(y)
+    for v in (g, torch.zeros_like(g), -g, g):
+        original = v.clone()
+        (dx,) = torch.autograd.grad(y, x, v, retain_graph=True)
+        (target,) = torch.autograd.grad(ref, a, v.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(dx.cpu(), target.float(), rtol=3e-6, atol=1e-7)
+        assert torch.equal(v, original)

@@ -20,13 +20,17 @@ from collections import namedtuple
 import torch
 import triton
 import triton.language as tl
+import vtc
 
+from flag_gems.ops.median import _median_representative
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.kernel_utils import copy_tensor
 from flag_gems.utils.limits import get_dtype_max, get_dtype_min
 from flag_gems.utils.shape_utils import c_contiguous_stride
+from flag_gems.utils.vtc import pack_operand
 
 from .topk import _get_finfo_val
 
@@ -256,10 +260,82 @@ def _tie_backward(grad_out, values, indices, inp, input_shape, dim, keepdim):
     return grad_input
 
 
+def _nanmedian_entry(inp, n):
+    if n <= MAX_BLOCK_N and inp.dtype != torch.float64:
+        return nanmedian_select_kernel
+
+    return None
+
+
+def _nanmedian_reverse(g, inp, dim, *, indices=None, value=None):
+    if not inp.ndim:
+        return copy_tensor(g)
+    if not inp.numel():
+        return torch.empty_like(inp)
+    global_reduce = value is not None
+    n = inp.numel() if global_reduce else inp.shape[dim]
+    m = inp.numel() // n
+    entry = _nanmedian_entry(inp, n)
+    if entry is None:
+        # A host kthvalue fallback can still provide positions. They
+        # use the generic fixed-position read, without a new search.
+        entry = nanmedian_select_kernel
+    with torch_device_fn.device(inp.device):
+        if global_reduce:
+            x = pack_operand(inp)
+            pos = None
+        else:
+            x = inp.new_empty(inp.shape)
+            pos = vtc.Const(pack_operand(indices))
+        dx = torch.zeros_like(x)
+        g = pack_operand(g)
+        if g.data_ptr() % 16:
+            g = copy_tensor(g)
+        args = (vtc.Duplicated(x, dx), vtc.DuplicatedNoNeed.from_seed(g), pos, m, n)
+        options = (
+            not global_reduce,
+            triton.next_power_of_2(n) if global_reduce else 0,
+            vtc.Const(value) if global_reduce else None,
+        )
+        reverse = vtc.autodiff(
+            entry.jit_function, fast_math=True, zeroed_grad_args=("inp",)
+        )
+        reverse[(m,)](*args, triton.next_power_of_2(n), inp.is_cuda, *options)
+        if not global_reduce and dim != inp.ndim - 1:
+            shape = (*inp.shape[:dim], *inp.shape[dim + 1 :], n)
+            dx = pack_operand(dx.reshape(shape).movedim(-1, dim))
+        return dx
+
+
 def nanmedian_dim_backward(grad_out, values, indices, inp, dim, keepdim, input_shape):
-    if not input_shape:
-        return _tie_backward(grad_out, values, indices, inp, (), None, False)
-    return _tie_backward(grad_out, values, indices, inp, input_shape, dim, keepdim)
+    if grad_out is None:
+        return None
+    dim = _normalize_dim(dim, inp.ndim)
+    return _nanmedian_reverse(grad_out, inp, dim, indices=indices)
+
+
+class _NanMedianVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        n = x.numel()
+        if n == 0 or n > 4096 or _nanmedian_entry(x, n) is None:
+            raise NotImplementedError(
+                "Expected a single-program global nanmedian up to width 4096"
+            )
+        result = _nanmedian_dim_impl(
+            x.reshape(-1), 0, False, global_block=triton.next_power_of_2(n)
+        )
+        ctx.save_for_backward(x, result.values)
+        return result.values
+
+    @staticmethod
+    def backward(ctx, g):
+        x, value = ctx.saved_tensors
+        return _nanmedian_reverse(g, x, 0, value=value)
+
+
+def nanmedian_vtc(inp):
+    return _NanMedianVTC.apply(inp)
 
 
 @triton.jit
@@ -516,45 +592,54 @@ def nanmedian_select_kernel(
     N: tl.constexpr,
     BLOCK_N: tl.constexpr,
     USE_ISNAN: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
+    GLOBAL_BLOCK: tl.constexpr = 0,
+    saved=None,
 ):
     pid = tle.program_id(0)
-    offsets = tl.arange(0, BLOCK_N)
-    mask = offsets < N
-    dtype = inp.dtype.element_ty
-    if dtype.is_floating():
-        max_value = float("inf")
-        fallback_value = _get_finfo_val(dtype, return_max=False)
+    if saved is not None:
+        value = tl.load(saved + pid)
+    elif REUSE_INDEX:
+        loc = tl.load(out_indices + pid)
+        value = tl.load(inp + pid * N + loc)
     else:
-        max_value = get_dtype_max(dtype)
-        fallback_value = get_dtype_min(dtype)
-    vals = tl.load(inp + pid * N + offsets, mask=mask, other=max_value)
+        offsets = tl.arange(0, BLOCK_N)
+        mask = offsets < N
+        dtype = inp.dtype.element_ty
+        if dtype.is_floating():
+            max_value = float("inf")
+        else:
+            max_value = get_dtype_max(dtype)
+        vals = tl.load(inp + pid * N + offsets, mask=mask, other=max_value)
 
-    if dtype.is_floating():
-        valid = mask & _is_not_nan(vals, USE_ISNAN)
-    else:
-        valid = mask
-    valid_count = tl.sum(valid.to(tl.int32), axis=0)
-    median_rank = (valid_count - 1) // 2
+        if dtype.is_floating():
+            valid = mask & _is_not_nan(vals, USE_ISNAN)
+        else:
+            valid = mask
+        valid_count = tl.sum(valid.to(tl.int32), axis=0)
+        median_rank = (valid_count - 1) // 2
 
-    active = valid
-    median_val = tl.full((), fallback_value, dtype=vals.dtype)
-    median_idx = tl.full((), 0, dtype=tl.int32)
-    for select_iter in tl.static_range(0, BLOCK_N):
-        select_vals = tl.where(active, vals, max_value)
-        cur_val = tl.min(select_vals, axis=0)
-        cur_idx = tl.min(tl.where(active & (vals == cur_val), offsets, BLOCK_N), axis=0)
-        take = select_iter == median_rank
-        median_val = tl.where(take, cur_val, median_val)
-        median_idx = tl.where(take, cur_idx, median_idx)
-        active = active & (offsets != cur_idx)
+        active = valid
+        median_idx = tl.full((), 0, dtype=tl.int32)
+        for select_iter in tl.static_range(0, BLOCK_N):
+            select_vals = tl.where(active, vals, max_value)
+            cur_val = tl.min(select_vals, axis=0)
+            cur_idx = tl.min(
+                tl.where(active & (vals == cur_val), offsets, BLOCK_N), axis=0
+            )
+            take = select_iter == median_rank
+            median_idx = tl.where(take, cur_idx, median_idx)
+            active = active & (offsets != cur_idx)
 
-    if dtype.is_floating():
-        all_nan = valid_count == 0
-        median_val = tl.where(all_nan, float("nan"), median_val)
-        median_idx = tl.where(all_nan, 0, median_idx)
+        if dtype.is_floating():
+            all_nan = valid_count == 0
+            median_idx = tl.where(all_nan, 0, median_idx)
 
-    tl.store(out_values + pid, median_val)
-    tl.store(out_indices + pid, median_idx)
+        tl.store(out_indices + pid, median_idx)
+        value = tl.load(inp + pid * N + median_idx)
+    if GLOBAL_BLOCK:
+        value = _median_representative(inp + pid * N, value, N, GLOBAL_BLOCK)
+    tl.store(out_values + pid, value)
 
 
 @libentry()
@@ -1034,7 +1119,9 @@ def _launch_radix_select(inp, values, indices, M, N, *, use_histogram=False):
         )
 
 
-def _nanmedian_dim_impl(inp, dim, keepdim, out=None, *, get_row_selector=None):
+def _nanmedian_dim_impl(
+    inp, dim, keepdim, out=None, *, get_row_selector=None, global_block=0
+):
     dim = _normalize_dim(dim, inp.ndim)
 
     if inp.ndim == 0:
@@ -1125,6 +1212,7 @@ def _nanmedian_dim_impl(inp, dim, keepdim, out=None, *, get_row_selector=None):
                     N,
                     block_n,
                     is_cuda,
+                    GLOBAL_BLOCK=global_block,
                 )
 
         if not values_contiguous:
