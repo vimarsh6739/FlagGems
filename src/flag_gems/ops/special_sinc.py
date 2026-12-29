@@ -16,10 +16,12 @@
 import logging
 import math
 
+import torch
 import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -30,13 +32,43 @@ def special_sinc_func(x):
     # Compute normalized special_sinc: sin(pi * x) / (pi * x)
     # When x == 0, special_sinc(x) = 1
     x_f32 = x.to(tl.float32)
-    pi = math.pi
-    pi_x = pi * x_f32
-    # Handle x == 0 case to avoid division by zero
-    # special_sinc(0) = 1
-    return tl.where(x_f32 == 0.0, 1.0, tl.sin(pi_x) / pi_x)
+    px = math.pi * x_f32
+    # The usual quotient is ill-conditioned in reverse near zero.
+    # Evaluate the even Taylor expansion there and keep the quotient
+    # finite also on unselected lanes. The next term at 1/4 is < 1e-19.
+    small = tl.abs(px) < 0.25
+    phase = tl.where(small, 1.0, px)
+    z = tl.where(small, px, 0.0)
+    z = z * z
+    p = 1.0 / 6227020800.0
+    p = p * z - 1.0 / 39916800.0
+    p = p * z + 1.0 / 362880.0
+    p = p * z - 1.0 / 5040.0
+    p = p * z + 1.0 / 120.0
+    p = p * z - 1.0 / 6.0
+    return tl.where(small, 1.0 + z * p, tl.sin(phase) / phase)
+
+
+def _forward(A):
+    logger.debug("GEMS SPECIAL_SINC")
+    return special_sinc_func(A)
 
 
 def special_sinc(A):
-    logger.debug("GEMS SPECIAL_SINC")
-    return special_sinc_func(A)
+    if torch.is_tensor(A) and A.requires_grad and torch.is_grad_enabled():
+        return _SpecialSinc.apply(A)
+    return _forward(A)
+
+
+class _SpecialSinc(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return _forward(x)
+
+    @staticmethod
+    def backward(ctx, g):
+        (x,) = ctx.saved_tensors
+        if x.untyped_storage().data_ptr() == g.untyped_storage().data_ptr():
+            g = g.clone()
+        return pointwise_vjp(special_sinc_func, g.resolve_neg(), x.resolve_neg())[0]
