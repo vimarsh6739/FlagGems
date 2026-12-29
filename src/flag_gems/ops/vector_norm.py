@@ -92,10 +92,18 @@ def l2_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
     tl.store(Out, out)
 
 
+@triton.jit
+def _norm_abs(x):
+    # The norm uses the zero subgradient at a zero input.
+    return tl.where(x == 0, 0.0, tl.abs(x))
+
+
 @libentry()
 @triton.autotune(configs=runtime.get_tuned_config("vector_norm"), key=["M", "N"])
 @triton.jit
-def max_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+def max_norm_kernel(
+    X, Out, M, N: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr
+):
     pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     X = X + pid * N
     Out = Out + pid
@@ -113,7 +121,7 @@ def max_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
         mask = row_mask & col_mask
 
         a = tl.load(X + cols, mask, other=0.0).to(acc_dtype)
-        _max = tl.maximum(tl.abs(a), _max)
+        _max = tl.maximum(_norm_abs(a), _max)
 
     max = tl.max(_max, axis=1)
     out = max[:, None]
@@ -747,11 +755,17 @@ def _norm_pullback(primal, grid, x, y, seed, *sizes, **options):
 
 
 def _norm_rows_vjp(x, y, grad, p, rows, n):
-    available = {2: l2_norm_kernel}
+    available = {2: l2_norm_kernel, float("inf"): max_norm_kernel}
     if p not in available:
         raise NotImplementedError(f"No row-wise VTC norm for order {p}")
     # Preserve the forward tuner. Use independent backward tiles.
     block = min(triton.next_power_of_2(n), 1024)
+    if p in (float("inf"), -float("inf")):
+        # A nested maximum splits a tie between partials before the
+        # elements. Use one tile to give all tied elements equal weight.
+        block = triton.next_power_of_2(n)
+        if block > 65536:
+            raise NotImplementedError("VTC extrema need one tile for equal ties")
 
     return _norm_pullback(
         available[p], (rows,), x, y, grad, rows, n, BLOCK_M=1, BLOCK_N=block
