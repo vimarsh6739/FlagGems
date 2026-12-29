@@ -89,3 +89,36 @@ def test_slow_conv_transpose2d_backward(
         utils.gems_assert_close(gw, ref_grads[1], dtype, atol=_atol(dtype))
     finally:
         torch.backends.cuda.matmul.allow_tf32 = saved_tf32
+
+
+@pytest.mark.slow_conv_transpose2d_backward
+@pytest.mark.parametrize("dtype,ci,co", [(torch.float32, 3, 7), (torch.float64, 5, 3)])
+@pytest.mark.parametrize("active", [(0,), (1,), (2,), (0, 1), (0, 1, 2)])
+def test_vtc_slow_transpose(dtype, ci, co, active):
+    x = torch.randn(2, ci, 7, 6, dtype=dtype, device=flag_gems.device).transpose(-1, -2)
+    w = torch.randn(ci, co, 2, 3, dtype=dtype, device=x.device).transpose(-1, -2)
+    b = None if active == (0, 1) else torch.randn(co, dtype=dtype, device=x.device)
+    args = (x, w, b)
+    leaves = [args[i].requires_grad_() for i in active]
+    points = [
+        t.detach().cpu().double().requires_grad_() if t is not None else None
+        for t in args
+    ]
+    k, st, pad, extra, dl = (3, 2), (2, 1), (1, 1), (1, 0), (1, 2)
+    y = flag_gems.slow_conv_transpose2d(x, w, k, b, st, pad, extra, dl)
+    ref = torch.nn.functional.conv_transpose2d(*points, st, pad, extra, 1, dl)
+    tol = 2e-11 if dtype == torch.float64 else 2e-5
+    torch.testing.assert_close(y.cpu().double(), ref, rtol=tol, atol=tol)
+    g = torch.randn_like(y)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        actual = torch.autograd.grad(y, leaves, seed, retain_graph=True)
+        expect = torch.autograd.grad(
+            ref, [points[i] for i in active], seed.cpu().double(), retain_graph=True
+        )
+        for r, e in zip(actual, expect):
+            torch.testing.assert_close(r.cpu().double(), e, rtol=tol, atol=tol)
+        assert torch.equal(seed, old)
+        for val, point in zip(args, points):
+            if val is not None:
+                assert torch.equal(val.cpu().double(), point)

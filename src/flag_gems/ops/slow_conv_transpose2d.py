@@ -38,6 +38,7 @@ import triton.language as tl
 
 from flag_gems.runtime import device
 from flag_gems.utils.dot_precision import dot_input_precision
+from flag_gems.utils.vtc_conv import conv_launch, conv_operand, conv_results
 
 logger = logging.getLogger(__name__)
 
@@ -151,7 +152,7 @@ def _sct2d_fma(
     w_ptr,
     b_ptr,
     o_ptr,
-    Cin,
+    Cin: tl.constexpr,
     Hin,
     Win,
     Cout,
@@ -484,6 +485,7 @@ def _forward(
     hout,
     wout,
     has_bias,
+    needs=None,
 ):
     """Run the forward kernels for the 4-D ``x`` into ``out``."""
     xs0, xs1, xs2, xs3 = x.stride()
@@ -506,7 +508,10 @@ def _forward(
     ):
         block = 128
         grid = (triton.cdiv(cout * hout * wout, block), n)
-        _sct2d_fma[grid](
+        return conv_launch(
+            _sct2d_fma,
+            grid,
+            needs,
             x,
             weight,
             b_ptr,
@@ -543,7 +548,6 @@ def _forward(
             ACC64=(x.dtype == torch.float64),
             num_warps=4,
         )
-        return out
 
     # fp32 runs the dot with "tf32x3": three tf32 passes give tensor-core
     # throughput while keeping the error at ieee level (measured ~1e-5 vs an
@@ -704,6 +708,37 @@ def _grad_bias(g, cout):
     return gb
 
 
+def _transpose_vjp(g, x, weight, st, pd, dl, kh, kw, needs):
+    _, cin, hin, win = x.shape
+    cout = weight.shape[1]
+    hout, wout = g.shape[2:]
+    dtype = x.dtype
+    # Reverse the affine bias at zero. The original node saves only
+    # input and weight and the geometry is already fixed by grad_out.
+    bias = x.new_zeros((cout,)) if needs[2] else None
+    grads = _forward(
+        conv_operand(x, dtype),
+        conv_operand(weight, dtype),
+        conv_operand(bias, dtype),
+        conv_operand(g, dtype),
+        st,
+        pd,
+        None,
+        dl,
+        kh,
+        kw,
+        cin,
+        cout,
+        hin,
+        win,
+        hout,
+        wout,
+        bias is not None,
+        needs,
+    )
+    return conv_results(grads, dtype)
+
+
 class _SlowConvTranspose2d(torch.autograd.Function):
     """Autograd entry point; gradients come from the Triton kernels above."""
 
@@ -745,8 +780,19 @@ class _SlowConvTranspose2d(torch.autograd.Function):
     def backward(ctx, grad_out):
         x, weight = ctx.saved_tensors
         st, pd, dl, kh, kw = ctx.params
-        gi, gw = _backward(grad_out, x, weight, st, pd, dl, kh, kw)
-        gb = _grad_bias(grad_out, ctx.cout) if ctx.has_bias else None
+        if (
+            x.device.type != "cuda"
+            or x.dtype == torch.float64
+            or x.shape[1] < 16
+            or ctx.cout < 16
+            or grad_out.shape[2] * grad_out.shape[3] < 16
+        ):
+            gi, gw, gb = _transpose_vjp(
+                grad_out, x, weight, st, pd, dl, kh, kw, ctx.needs_input_grad[:3]
+            )
+        else:
+            gi, gw = _backward(grad_out, x, weight, st, pd, dl, kh, kw)
+            gb = _grad_bias(grad_out, ctx.cout) if ctx.has_bias else None
         return gi, gw, gb, None, None, None, None, None, None, None
 
 
