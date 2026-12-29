@@ -28,10 +28,9 @@ logger = logging.getLogger(__name__)
 @triton.jit
 def cubic_weight(d, a: tl.constexpr):
     ad = tl.abs(d)
-    ad2 = ad * ad
-    ad3 = ad2 * ad
-    w1 = (a + 2.0) * ad3 - (a + 3.0) * ad2 + 1.0
-    w2 = a * ad3 - 5.0 * a * ad2 + 8.0 * a * ad - 4.0 * a
+    # The factored cubic avoids cancellation near the outer tap.
+    w1 = ((a + 2.0) * ad - (a + 3.0)) * ad * ad + 1.0
+    w2 = ((a * ad - 5.0 * a) * ad + 8.0 * a) * ad - 4.0 * a
     return tl.where(ad <= 1.0, w1, tl.where(ad < 2.0, w2, 0.0))
 
 
@@ -53,7 +52,7 @@ def _upsample_bicubic2d_row_kernel(
     C,
     H_in,
     W_in,
-    H_out,
+    H_out: tl.constexpr,
     W_out,
     strideN,
     strideC,
@@ -63,111 +62,150 @@ def _upsample_bicubic2d_row_kernel(
     out_strideC,
     out_strideH,
     out_strideW,
-    scale_h,
-    scale_w,
+    scale_h: tl.constexpr,
+    scale_w: tl.constexpr,
     align_corners: tl.constexpr,
     BLOCK_W: tl.constexpr,
+    SERIAL: tl.constexpr = 1,
+    COPY: tl.constexpr = False,
 ):
-    pid = tl.program_id(0)
-    num_w_blocks = tl.cdiv(W_out, BLOCK_W)
-
-    pid_w = pid % num_w_blocks
-    row_id = pid // num_w_blocks
-
-    y_out = row_id % H_out
-    nc = row_id // H_out
-    c = nc % C
-    n = nc // C
-
-    fy = y_out * 1.0
-    if align_corners:
-        in_y = fy * scale_h
-    else:
-        in_y = (fy + 0.5) * scale_h - 0.5
-
-    y0f = tl.floor(in_y)
-    y0 = y0f.to(tl.int32)
-    ty = in_y - y0f
-
-    y_m1 = tl.maximum(0, tl.minimum(H_in - 1, y0 - 1))
-    y_0 = tl.maximum(0, tl.minimum(H_in - 1, y0 + 0))
-    y_p1 = tl.maximum(0, tl.minimum(H_in - 1, y0 + 1))
-    y_p2 = tl.maximum(0, tl.minimum(H_in - 1, y0 + 2))
-
-    a = -0.75
-    wy0 = cubic_weight(1.0 + ty, a)
-    wy1 = cubic_weight(ty, a)
-    wy2 = cubic_weight(1.0 - ty, a)
-    wy3 = cubic_weight(2.0 - ty, a)
-
-    n_64 = n.to(tl.int64)
-    c_64 = c.to(tl.int64)
-    base_ptr = in_ptr + n_64 * strideN + c_64 * strideC
-
-    row_m1_ptr = base_ptr + y_m1.to(tl.int64) * strideH
-    row_0_ptr = base_ptr + y_0.to(tl.int64) * strideH
-    row_p1_ptr = base_ptr + y_p1.to(tl.int64) * strideH
-    row_p2_ptr = base_ptr + y_p2.to(tl.int64) * strideH
-
-    x_out = pid_w * BLOCK_W + tl.arange(0, BLOCK_W)
-    mask = x_out < W_out
-
-    fx = x_out.to(tl.float32)
-    if align_corners:
-        in_x = fx * scale_w
-    else:
-        in_x = (fx + 0.5) * scale_w - 0.5
-
-    x0f = tl.floor(in_x)
-    x0 = x0f.to(tl.int32)
-    tx = in_x - x0f
-
-    x_m1 = tl.maximum(0, tl.minimum(W_in - 1, x0 - 1))
-    x_0 = tl.maximum(0, tl.minimum(W_in - 1, x0 + 0))
-    x_p1 = tl.maximum(0, tl.minimum(W_in - 1, x0 + 1))
-    x_p2 = tl.maximum(0, tl.minimum(W_in - 1, x0 + 2))
-
-    wx0 = cubic_weight(1.0 + tx, a)
-    wx1 = cubic_weight(tx, a)
-    wx2 = cubic_weight(1.0 - tx, a)
-    wx3 = cubic_weight(2.0 - tx, a)
-
-    off_x_m1 = x_m1 * strideW
-    off_x_0 = x_0 * strideW
-    off_x_p1 = x_p1 * strideW
-    off_x_p2 = x_p2 * strideW
-
-    v0 = tl.load(row_m1_ptr + off_x_m1).to(tl.float32)
-    v1 = tl.load(row_m1_ptr + off_x_0).to(tl.float32)
-    v2 = tl.load(row_m1_ptr + off_x_p1).to(tl.float32)
-    v3 = tl.load(row_m1_ptr + off_x_p2).to(tl.float32)
-    acc = (v0 * wx0 + v1 * wx1 + v2 * wx2 + v3 * wx3) * wy0
-
-    v0 = tl.load(row_0_ptr + off_x_m1).to(tl.float32)
-    v1 = tl.load(row_0_ptr + off_x_0).to(tl.float32)
-    v2 = tl.load(row_0_ptr + off_x_p1).to(tl.float32)
-    v3 = tl.load(row_0_ptr + off_x_p2).to(tl.float32)
-    acc += (v0 * wx0 + v1 * wx1 + v2 * wx2 + v3 * wx3) * wy1
-
-    v0 = tl.load(row_p1_ptr + off_x_m1).to(tl.float32)
-    v1 = tl.load(row_p1_ptr + off_x_0).to(tl.float32)
-    v2 = tl.load(row_p1_ptr + off_x_p1).to(tl.float32)
-    v3 = tl.load(row_p1_ptr + off_x_p2).to(tl.float32)
-    acc += (v0 * wx0 + v1 * wx1 + v2 * wx2 + v3 * wx3) * wy2
-
-    v0 = tl.load(row_p2_ptr + off_x_m1).to(tl.float32)
-    v1 = tl.load(row_p2_ptr + off_x_0).to(tl.float32)
-    v2 = tl.load(row_p2_ptr + off_x_p1).to(tl.float32)
-    v3 = tl.load(row_p2_ptr + off_x_p2).to(tl.float32)
-    acc += (v0 * wx0 + v1 * wx1 + v2 * wx2 + v3 * wx3) * wy3
-
-    out_offset = (
-        n_64 * out_strideN
-        + c_64 * out_strideC
-        + y_out.to(tl.int64) * out_strideH
-        + x_out.to(tl.int64) * out_strideW
+    # Preserve the double-precision coordinate arithmetic of the
+    # backward schema. Scales are host parameters, not active inputs.
+    precision: tl.constexpr = (
+        tl.float64 if in_ptr.dtype.element_ty == tl.float64 else tl.float32
     )
-    tl.store(out_ptr + out_offset, acc.to(out_ptr.dtype.element_ty), mask=mask)
+    # For a unit aligned output the coordinate is always zero. A unit
+    # step there retains the floating-point tap products in fast math.
+    sh = tl.full((), scale_h, precision)
+    sw = tl.full((), scale_w, precision)
+
+    # With deterministic algorithms each program visits the pixels of
+    # one plane in order. The normal tiled specialization has SERIAL=1.
+    for tile in range(SERIAL):
+        pid = tl.program_id(0) * SERIAL + tile
+        num_w_blocks = tl.cdiv(W_out, BLOCK_W)
+
+        pid_w = pid % num_w_blocks
+        row_id = pid // num_w_blocks
+
+        y_out = row_id % H_out
+        nc = row_id // H_out
+        c = nc % C
+        n = nc // C
+
+        if COPY:
+            x_out = pid_w * BLOCK_W + tl.arange(0, BLOCK_W)
+            off = (
+                n.to(tl.int64) * strideN
+                + c.to(tl.int64) * strideC
+                + y_out.to(tl.int64) * strideH
+                + x_out.to(tl.int64) * strideW
+            )
+            out = (
+                n.to(tl.int64) * out_strideN
+                + c.to(tl.int64) * out_strideC
+                + y_out.to(tl.int64) * out_strideH
+                + x_out.to(tl.int64) * out_strideW
+            )
+            value = tl.load(in_ptr + off, x_out < W_out, 0.0)
+            tl.store(out_ptr + out, value, x_out < W_out)
+        else:
+            # Decode the row from each flat output position. Scalar row zero
+            # would fold away all zero-weight products on one-program grids.
+            if H_out == 1:
+                pixel_x = pid_w * BLOCK_W + tl.arange(0, BLOCK_W)
+                flat = y_out.to(tl.int64) * W_out + pixel_x
+                fy = (flat // W_out).to(precision)
+            else:
+                fy = y_out.to(precision)
+            if align_corners:
+                in_y = fy * sh
+            else:
+                in_y = (fy + 0.5) * sh - 0.5
+
+            y0f = tl.floor(in_y)
+            y0 = y0f.to(tl.int64)
+            ty = in_y - y0f
+
+            y_m1 = tl.maximum(0, tl.minimum(H_in - 1, y0 - 1))
+            y_0 = tl.maximum(0, tl.minimum(H_in - 1, y0 + 0))
+            y_p1 = tl.maximum(0, tl.minimum(H_in - 1, y0 + 1))
+            y_p2 = tl.maximum(0, tl.minimum(H_in - 1, y0 + 2))
+
+            a = -0.75
+            wy0 = cubic_weight(1.0 + ty, a)
+            wy1 = cubic_weight(ty, a)
+            wy2 = cubic_weight(1.0 - ty, a)
+            wy3 = cubic_weight(2.0 - ty, a)
+
+            n_64 = n.to(tl.int64)
+            c_64 = c.to(tl.int64)
+            base_ptr = in_ptr + n_64 * strideN + c_64 * strideC
+
+            row_m1_ptr = base_ptr + y_m1.to(tl.int64) * strideH
+            row_0_ptr = base_ptr + y_0.to(tl.int64) * strideH
+            row_p1_ptr = base_ptr + y_p1.to(tl.int64) * strideH
+            row_p2_ptr = base_ptr + y_p2.to(tl.int64) * strideH
+
+            x_out = pid_w * BLOCK_W + tl.arange(0, BLOCK_W)
+            mask = x_out < W_out
+
+            fx = x_out.to(precision)
+            if align_corners:
+                in_x = fx * sw
+            else:
+                in_x = (fx + 0.5) * sw - 0.5
+
+            x0f = tl.floor(in_x)
+            x0 = x0f.to(tl.int64)
+            tx = in_x - x0f
+
+            x_m1 = tl.maximum(0, tl.minimum(W_in - 1, x0 - 1))
+            x_0 = tl.maximum(0, tl.minimum(W_in - 1, x0 + 0))
+            x_p1 = tl.maximum(0, tl.minimum(W_in - 1, x0 + 1))
+            x_p2 = tl.maximum(0, tl.minimum(W_in - 1, x0 + 2))
+
+            wx0 = cubic_weight(1.0 + tx, a)
+            wx1 = cubic_weight(tx, a)
+            wx2 = cubic_weight(1.0 - tx, a)
+            wx3 = cubic_weight(2.0 - tx, a)
+
+            off_x_m1 = x_m1 * strideW
+            off_x_0 = x_0 * strideW
+            off_x_p1 = x_p1 * strideW
+            off_x_p2 = x_p2 * strideW
+
+            v0 = tl.load(row_m1_ptr + off_x_m1).to(precision)
+            v1 = tl.load(row_m1_ptr + off_x_0).to(precision)
+            v2 = tl.load(row_m1_ptr + off_x_p1).to(precision)
+            v3 = tl.load(row_m1_ptr + off_x_p2).to(precision)
+            acc = (v0 * wx0 + v1 * wx1 + v2 * wx2 + v3 * wx3) * wy0
+
+            v0 = tl.load(row_0_ptr + off_x_m1).to(precision)
+            v1 = tl.load(row_0_ptr + off_x_0).to(precision)
+            v2 = tl.load(row_0_ptr + off_x_p1).to(precision)
+            v3 = tl.load(row_0_ptr + off_x_p2).to(precision)
+            acc += (v0 * wx0 + v1 * wx1 + v2 * wx2 + v3 * wx3) * wy1
+
+            v0 = tl.load(row_p1_ptr + off_x_m1).to(precision)
+            v1 = tl.load(row_p1_ptr + off_x_0).to(precision)
+            v2 = tl.load(row_p1_ptr + off_x_p1).to(precision)
+            v3 = tl.load(row_p1_ptr + off_x_p2).to(precision)
+            acc += (v0 * wx0 + v1 * wx1 + v2 * wx2 + v3 * wx3) * wy2
+
+            v0 = tl.load(row_p2_ptr + off_x_m1).to(precision)
+            v1 = tl.load(row_p2_ptr + off_x_0).to(precision)
+            v2 = tl.load(row_p2_ptr + off_x_p1).to(precision)
+            v3 = tl.load(row_p2_ptr + off_x_p2).to(precision)
+            acc += (v0 * wx0 + v1 * wx1 + v2 * wx2 + v3 * wx3) * wy3
+
+            out_offset = (
+                n_64 * out_strideN
+                + c_64 * out_strideC
+                + y_out.to(tl.int64) * out_strideH
+                + x_out.to(tl.int64) * out_strideW
+            )
+            tl.store(out_ptr + out_offset, acc.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 def upsample_bicubic2d(
@@ -213,11 +251,11 @@ def upsample_bicubic2d(
         )
 
     if align_corners:
-        scale_h = 0.0 if H_out <= 1 else (H_in - 1.0) / (H_out - 1.0)
-        scale_w = 0.0 if W_out <= 1 else (W_in - 1.0) / (W_out - 1.0)
+        scale_h = 1.0 if H_out <= 1 else (H_in - 1.0) / (H_out - 1.0)
+        scale_w = 1.0 if W_out <= 1 else (W_in - 1.0) / (W_out - 1.0)
     else:
-        scale_h = float(H_in) / float(H_out)
-        scale_w = float(W_in) / float(W_out)
+        scale_h = 1.0 / scales_h if scales_h is not None else float(H_in) / float(H_out)
+        scale_w = 1.0 / scales_w if scales_w is not None else float(W_in) / float(W_out)
 
     out = torch.empty((N, C, H_out, W_out), dtype=input.dtype, device=device)
 
@@ -246,6 +284,7 @@ def upsample_bicubic2d(
         float(scale_h),
         float(scale_w),
         align_corners,
+        COPY=(H_in, W_in) == (H_out, W_out),
     )
 
     return out
