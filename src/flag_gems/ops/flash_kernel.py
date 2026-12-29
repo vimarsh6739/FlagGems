@@ -911,6 +911,7 @@ def flash_fwd_splitkv_kernel(
     BLOCK_K: tl.constexpr,
     num_warps: tl.constexpr,
     num_stages: tl.constexpr,
+    REPLAY: tl.constexpr = False,
 ):
     m_block = tl.program_id(0)
     split_id = tl.program_id(1)
@@ -957,13 +958,13 @@ def flash_fwd_splitkv_kernel(
     if IS_EVEN_MN & BLOCK_K == d:
         Q = tl.load(p_qm, cache_modifier=".cg")
     else:
-        Q = tl.load(p_qm, mask=qmask, cache_modifier=".cg")
+        Q = tl.load(p_qm, mask=qmask, other=0.0, cache_modifier=".cg")
 
     h_hk_ratio = h // hk
     k_ptr += bid * k_batch_stride
     k_ptr += (hid // h_hk_ratio) * k_head_stride
-    v_ptr += bid * k_batch_stride
-    v_ptr += (hid // h_hk_ratio) * k_head_stride
+    v_ptr += bid * v_batch_stride
+    v_ptr += (hid // h_hk_ratio) * v_head_stride
 
     k_offset = (
         tl.arange(0, BLOCK_N)[None, :] * k_row_stride + tl.arange(0, BLOCK_K)[:, None]
@@ -971,7 +972,7 @@ def flash_fwd_splitkv_kernel(
     p_k0 = k_ptr + k_offset
 
     v_offset = (
-        tl.arange(0, BLOCK_N)[:, None] * k_row_stride + tl.arange(0, BLOCK_K)[None, :]
+        tl.arange(0, BLOCK_N)[:, None] * v_row_stride + tl.arange(0, BLOCK_K)[None, :]
     )
     p_v0 = v_ptr + v_offset
 
@@ -979,11 +980,10 @@ def flash_fwd_splitkv_kernel(
     rowmax_ = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
     rowsum_ = tl.zeros([BLOCK_M], dtype=tl.float32)
 
-    if split_block_max <= masking_block_min:
+    if not REPLAY and split_block_max <= masking_block_min:
         # no masking needed
-        for n_block in tl.range(
-            split_block_min, split_block_max, num_stages=num_stages
-        ):
+        for delta in tl.range(0, blocks_per_split, num_stages=num_stages):
+            n_block = split_block_min + delta
             kv_off = n_block * BLOCK_N * k_row_stride
             if d == BLOCK_K:
                 K = tl.load(p_k0 + kv_off, cache_modifier=".cg")
@@ -993,10 +993,12 @@ def flash_fwd_splitkv_kernel(
                 )
             if PRE_LOAD_V:
                 if d == BLOCK_K:
-                    V = tl.load(p_v0 + kv_off, cache_modifier=".cg")
+                    V = tl.load(
+                        p_v0 + n_block * BLOCK_N * v_row_stride, cache_modifier=".cg"
+                    )
                 else:
                     V = tl.load(
-                        p_v0 + kv_off,
+                        p_v0 + n_block * BLOCK_N * v_row_stride,
                         mask=dmask[None, :],
                         cache_modifier=".cg",
                         other=0.0,
@@ -1026,10 +1028,12 @@ def flash_fwd_splitkv_kernel(
 
             if not PRE_LOAD_V:
                 if d == BLOCK_K:
-                    V = tl.load(p_v0 + kv_off, cache_modifier=".cg")
+                    V = tl.load(
+                        p_v0 + n_block * BLOCK_N * v_row_stride, cache_modifier=".cg"
+                    )
                 else:
                     V = tl.load(
-                        p_v0 + kv_off,
+                        p_v0 + n_block * BLOCK_N * v_row_stride,
                         mask=dmask[None, :],
                         cache_modifier=".cg",
                         other=0.0,
@@ -1037,20 +1041,29 @@ def flash_fwd_splitkv_kernel(
             P = P.to(v_ptr.type.element_ty)
             acc_ = tl.dot(P, V, acc_)
     else:
-        for n_block in tl.range(split_block_min, min(split_block_max, n_block_max)):
+        count = tl.minimum(blocks_per_split, n_block_max - split_block_min)
+        for delta in tl.range(0, count):
+            n_block = split_block_min + delta
             kv_off = n_block * BLOCK_N * k_row_stride
             col_idx = n_block * BLOCK_N + tl.arange(0, BLOCK_N)
             row_idx = m_block * BLOCK_M + tl.arange(0, BLOCK_M)
             if IS_EVEN_MN & d == BLOCK_K:
                 K = tl.load(p_k0 + kv_off, cache_modifier=".cg")
                 if PRE_LOAD_V:
-                    V = tl.load(p_v0 + kv_off, cache_modifier=".cg")
+                    V = tl.load(
+                        p_v0 + n_block * BLOCK_N * v_row_stride, cache_modifier=".cg"
+                    )
             elif d == BLOCK_K:
                 kvmask = col_idx < seqlen_k
-                K = tl.load(p_k0 + kv_off, mask=kvmask[None, :], cache_modifier=".cg")
+                K = tl.load(
+                    p_k0 + kv_off, mask=kvmask[None, :], other=0.0, cache_modifier=".cg"
+                )
                 if PRE_LOAD_V:
                     V = tl.load(
-                        p_v0 + kv_off, mask=kvmask[:, None], cache_modifier=".cg"
+                        p_v0 + n_block * BLOCK_N * v_row_stride,
+                        mask=kvmask[:, None],
+                        other=0.0,
+                        cache_modifier=".cg",
                     )
             else:
                 kvmask = col_idx < seqlen_k
@@ -1062,7 +1075,7 @@ def flash_fwd_splitkv_kernel(
                 )
                 if PRE_LOAD_V:
                     V = tl.load(
-                        p_v0 + kv_off,
+                        p_v0 + n_block * BLOCK_N * v_row_stride,
                         mask=dmask[None, :] & kvmask[:, None],
                         cache_modifier=".cg",
                         other=0.0,
@@ -1104,14 +1117,19 @@ def flash_fwd_splitkv_kernel(
 
             if not PRE_LOAD_V:
                 if IS_EVEN_MN & d == BLOCK_K:
-                    V = tl.load(p_v0 + kv_off, cache_modifier=".cg")
+                    V = tl.load(
+                        p_v0 + n_block * BLOCK_N * v_row_stride, cache_modifier=".cg"
+                    )
                 elif d == BLOCK_K:
                     V = tl.load(
-                        p_v0 + kv_off, mask=kvmask[:, None], cache_modifier=".cg"
+                        p_v0 + n_block * BLOCK_N * v_row_stride,
+                        mask=kvmask[:, None],
+                        other=0.0,
+                        cache_modifier=".cg",
                     )
                 else:
                     V = tl.load(
-                        p_v0 + kv_off,
+                        p_v0 + n_block * BLOCK_N * v_row_stride,
                         mask=dmask[None, :] & kvmask[:, None],
                         cache_modifier=".cg",
                         other=0.0,

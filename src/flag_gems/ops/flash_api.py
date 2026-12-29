@@ -1122,10 +1122,10 @@ def mha_fwd(
     )
 
 
-def _disjoint_points(q, k, v, grad):
+def _disjoint_points(*points):
     result = []
     seen = set()
-    for raw in (q, k, v, grad):
+    for raw in points:
         x = raw.resolve_neg().contiguous()
         ptr = x.untyped_storage().data_ptr()
         result.append(x.clone() if ptr in seen else x)
@@ -1236,6 +1236,97 @@ def _dense_vjp(params, needs):
     return grads
 
 
+def mha_split_vjp(
+    q,
+    k,
+    v,
+    grad,
+    grad_lse=None,
+    *,
+    softmax_scale=None,
+    is_causal=False,
+    alibi_slopes=None,
+    softcap=0.0,
+    needs=(True, True, True),
+):
+    """Differentiate the split-KV partials, including their optional LSE seeds.
+
+    grad is in [split, batch, head, query, dim] order. The split
+    boundaries match the original forward heuristic for this many
+    partitions. A single split also works with a low-precision output.
+    """
+    b, m, h, d = q.shape
+    n = k.shape[1]
+    if (
+        grad.ndim != 5
+        or grad.shape[1:] != (b, h, m, d)
+        or not grad.shape[0]
+        or len(needs) != 3
+    ):
+        raise ValueError("Expected split cotangents and three activities")
+    if not any(needs):
+        return (None,) * 3
+    if grad_lse is not None and (
+        grad_lse.shape != grad.shape[:-1] or grad_lse.dtype != torch.float32
+    ):
+        raise ValueError("Expected one FP32 log-sum-exp seed per split row")
+    if softmax_scale is None:
+        softmax_scale = d ** (-0.5)
+    if grad_lse is not None:
+        q, k, v, grad, grad_lse = _disjoint_points(q, k, v, grad, grad_lse)
+    else:
+        q, k, v, grad = _disjoint_points(q, k, v, grad)
+    params = _mha_dense(
+        q,
+        k,
+        v,
+        None,
+        alibi_slopes,
+        0.0,
+        softmax_scale,
+        is_causal,
+        -1,
+        -1,
+        softcap,
+        False,
+        split_params=True,
+    )
+    params.o_ptr = grad
+    params.softmax_lse_ptr = torch.empty(
+        grad.shape[:-1], dtype=torch.float32, device=q.device
+    )
+    active, grads = _bind_flash(params, needs)
+    if grad_lse is not None:
+        params.softmax_lse_ptr = vtc.DuplicatedNoNeed.from_seed(grad_lse)
+    if not m or not n or not b:
+        return grads
+    # Subdivide within a split. Keep exactly the same keys per split.
+    bm, bn = 16, 16
+    native = block_n_splitkv_heuristic(d)
+    splits = grad.shape[0]
+    blocks = triton.cdiv(triton.cdiv(n, native), splits) * (native // bn)
+    grid = (triton.cdiv(m, bm), splits, b * h)
+    even = is_even_mn(m, n, bm, bn, params.window_size_left, params.window_size_right)
+    vtc.autodiff(
+        flash_fwd_splitkv_kernel.jit_function,
+        fast_math=True,
+        strong_zero=True,
+        zeroed_grad_args=active,
+    )[grid](
+        *params.args(),
+        IS_EVEN_MN=even,
+        PRE_LOAD_V=True,
+        blocks_per_split=blocks,
+        BLOCK_M=bm,
+        BLOCK_N=bn,
+        BLOCK_K=triton.next_power_of_2(d),
+        num_warps=4,
+        num_stages=1,
+        REPLAY=True,
+    )
+    return grads
+
+
 def _mha_dense(
     q,
     k,
@@ -1251,6 +1342,7 @@ def _mha_dense(
     return_softmax,
     disable_splitkv=False,
     replay=None,
+    split_params=False,
 ):
     CHECK_DEVICE(q), CHECK_DEVICE(k), CHECK_DEVICE(v)
     q_dtype = q.dtype
@@ -1294,6 +1386,7 @@ def _mha_dense(
 
     seqlenq_ngroups_swapped = (
         replay is None
+        and not split_params
         and seqlen_q == 1
         and alibi_slopes is None
         and num_heads > num_heads_k
@@ -1567,6 +1660,8 @@ def _mha_dense(
             0,  # k_page_stride,
         )
 
+        if split_params:
+            return params
         if replay is not None:
             return _dense_vjp(params, replay[0])
 

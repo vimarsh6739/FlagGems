@@ -1579,3 +1579,81 @@ def test_vtc_packed_mha(mode):
                 assert torch.count_nonzero(x) == 0
     for x, original in zip(points, before):
         assert torch.equal(x, original)
+
+
+@pytest.mark.flash_attention_forward
+@pytest.mark.parametrize(
+    "splits,active",
+    [(1, (True, True, True)), (2, (True, True, True)), (2, (True, False, True))],
+)
+def test_vtc_split_partials(splits, active):
+    torch.manual_seed(61)
+    m, n, d = 33, 197, 32
+
+    def point(length):
+        return (torch.randn(1, length, 2, d, device=device) * 0.25).half()
+
+    q, k, v = point(m), point(n), point(n)
+    scale = d**-0.5
+    params = flash_api._mha_dense(
+        q, k, v, None, None, 0.0, scale, False, -1, -1, 0.0, False, split_params=True
+    )
+    partial = torch.empty(
+        (splits, 1, 2, m, d),
+        device=device,
+        dtype=torch.float16 if splits == 1 else torch.float32,
+    )
+    logs = torch.empty(partial.shape[:-1], device=device, dtype=torch.float32)
+    params.o_ptr = partial
+    params.softmax_lse_ptr = logs
+    tile = flash_api.block_n_splitkv_heuristic(d)
+    blocks = triton.cdiv(triton.cdiv(n, tile), splits)
+    grid = (triton.cdiv(m, flash_api.block_m_splitkv_heuristic(d)), splits, 2)
+    flash_api.flash_fwd_splitkv_kernel[grid](*params.args(), blocks_per_split=blocks)
+    dy = torch.randn_like(partial)
+    dl = torch.randn_like(logs) if splits > 1 else None
+    points = [q, k, v, dy] + ([dl] if dl is not None else [])
+    before = [x.clone() for x in points]
+    a, b, c = [x.cpu().double().requires_grad_() for x in (q, k, v)]
+    values, lse = [], []
+    for key, val in zip(b.split(blocks * tile, 1), c.split(blocks * tile, 1)):
+        scores = a.transpose(1, 2) @ key.transpose(1, 2).transpose(2, 3) * scale
+        values.append(scores.softmax(-1) @ val.transpose(1, 2))
+        lse.append(scores.logsumexp(-1))
+    target = torch.stack(values)
+    aux = torch.stack(lse)
+
+    def compare(x, y):
+        error = (x.cpu().double() - y.detach()).abs()
+        assert error.norm() <= 0.002 * y.norm()
+        assert error.max() <= 0.005 * y.abs().max()
+
+    compare(partial, target)
+    compare(logs, aux)
+    expected = torch.autograd.grad(
+        (target, aux),
+        (a, b, c),
+        (
+            dy.cpu().double(),
+            dl.cpu().double() if dl is not None else torch.zeros_like(aux),
+        ),
+    )
+    for zero in (False, True, False):
+        grads = flash_api.mha_split_vjp(
+            q,
+            k,
+            v,
+            torch.zeros_like(dy) if zero else dy,
+            torch.zeros_like(dl) if zero and dl is not None else dl,
+            softmax_scale=scale,
+            needs=active,
+        )
+        for use, x, y in zip(active, grads, expected):
+            if not use:
+                assert x is None
+            elif zero:
+                assert torch.count_nonzero(x) == 0
+            else:
+                compare(x, y)
+    for x, y in zip(points, before):
+        assert torch.equal(x, y)
