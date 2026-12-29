@@ -34,6 +34,7 @@ from flag_gems.utils.reduction_helpers import (
     fill_scalar_,
     normalize_dims,
 )
+from flag_gems.utils.vtc_reduce import full_reduction_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -832,8 +833,14 @@ class _MeanFunction(torch.autograd.Function):
     def backward(ctx, grad_output):
         if not ctx.needs_input_grad[0]:
             return None, None
-        dims = list(range(len(ctx.input_shape)))
-        grad_input = _mean_backward(grad_output, ctx.input_shape, ctx.input_dtype, dims)
+        grad_input = full_reduction_vjp(
+            grad_output,
+            ctx.input_shape,
+            ctx.input_dtype,
+            mean_kernel_1,
+            mean_kernel_2,
+            average=True,
+        )
         return grad_input, None
 
 
