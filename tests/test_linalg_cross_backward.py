@@ -228,3 +228,40 @@ def test_linalg_cross_backward_reused_graph_unaligned_gradient(dtype):
         )
         for got, want in zip(actual, expected):
             utils.gems_assert_close(got, want, dtype, atol=_atol(dtype))
+
+
+@pytest.mark.linalg_cross_backward
+@pytest.mark.parametrize(
+    "shape1,shape2,dim,is_complex", [((263, 3), (263, 3), -1, False)]
+)
+@pytest.mark.parametrize("needs", [(True, True), (True, False), (False, True)])
+def test_linalg_cross_vtc(shape1, shape2, dim, is_complex, needs):
+    from flag_gems.ops.linalg_cross import linalg_cross_primal_vjp
+
+    dtype = torch.complex64 if is_complex else torch.float32
+    wide = torch.complex128 if is_complex else torch.float64
+    x, y = (
+        torch.randn(shape, dtype=dtype, device=flag_gems.device)
+        for shape in (shape1, shape2)
+    )
+    a, b = (v.cpu().to(wide).requires_grad_() for v in (x, y))
+    ref = torch.linalg.cross(a, b, dim=dim)
+    got = flag_gems.linalg_cross(x, y, dim=dim)
+    torch.testing.assert_close(got.cpu(), ref.to(dtype))
+    g = torch.randn_like(got).conj()
+    before = g.clone()
+    for seed in (g, torch.zeros_like(g), g):
+        dxs = linalg_cross_primal_vjp(seed, x, y, dim, needs)
+        gold = torch.autograd.grad(ref, (a, b), seed.cpu().to(wide), retain_graph=True)
+        for actual, want, need in zip(dxs, gold, needs):
+            if need:
+                torch.testing.assert_close(
+                    actual.cpu(), want.to(dtype), rtol=1e-5, atol=1e-5
+                )
+            else:
+                assert actual is None
+    assert (
+        torch.equal(before, g)
+        and torch.equal(a, x.cpu().to(wide))
+        and torch.equal(b, y.cpu().to(wide))
+    )

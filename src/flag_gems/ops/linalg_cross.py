@@ -22,6 +22,7 @@ import triton.language as tl
 from flag_gems.ops.sum_to_size import sum_to_size
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.vtc_outer import product_launch
 
 logger = logging.getLogger(__name__)
 
@@ -783,7 +784,50 @@ def _get_strided_layout(input, other, output, dim):
     )
 
 
-def _launch_linalg_cross_kernel(input, other, output, dim, layout=None):
+def _cross_launch(fn, grid, needs, is_complex, x, y, out, *sizes, **opts):
+    if needs is None:
+        return fn[grid](x, y, out, *sizes, **opts)
+    grads = product_launch(fn.jit_function, grid, needs, x, y, out, *sizes, **opts)
+    if is_complex:
+        return tuple(torch.view_as_complex(g) if g is not None else None for g in grads)
+    return grads
+
+
+def linalg_cross_primal_vjp(
+    grad_output, input, other, dim=-1, needs_input_grad=(True, True)
+):
+    """Use the generic forward selection and both real components of complex seeds."""
+    dim, shape = _validate_inputs(input, other, dim)
+    if grad_output.shape != shape or grad_output.dtype != input.dtype:
+        raise ValueError("Expected a cross-product cotangent")
+    needs = tuple(bool(v) for v in needs_input_grad[:2])
+    if not any(needs) or not grad_output.numel():
+        return tuple(
+            torch.zeros_like(x) if need else None
+            for x, need in zip((input, other), needs)
+        )
+    # Independent contiguous point storage also gives stride-zero input
+    # views independent shadows. Broadcast within the kernel still uses
+    # the original zero strides and accumulates into the smaller operand.
+    dtype = (
+        torch.float32 if input.dtype in (torch.float16, torch.bfloat16) else input.dtype
+    )
+    # A long broadcast would accumulate thousands of contributions
+    # into a single FP32 atomic. Widen that sum before the final cast.
+    if grad_output.numel() // min(input.numel(), other.numel()) >= 1024 and dtype in (
+        torch.float32,
+        torch.complex64,
+    ):
+        dtype = torch.complex128 if input.is_complex() else torch.float64
+    x, y, seed = (
+        _materialize_lazy_view(t).contiguous().to(dtype)
+        for t in (input, other, grad_output)
+    )
+    grads = _linalg_cross_impl(x, y, dim, output=seed, needs=needs)
+    return tuple(g.to(input.dtype) if g is not None else None for g in grads)
+
+
+def _launch_linalg_cross_kernel(input, other, output, dim, layout=None, *, needs=None):
     num_vectors = output.numel() // 3
     if num_vectors == 0:
         return
@@ -796,6 +840,10 @@ def _launch_linalg_cross_kernel(input, other, output, dim, layout=None):
             other_real = torch.view_as_real(other)
             output_real = torch.view_as_real(output)
             if layout is None:
+                if needs is not None:
+                    raise NotImplementedError(
+                        "Unintegrated complex_contiguous specialization"
+                    )
                 _linalg_cross_complex_contiguous_kernel[grid](
                     input_real,
                     other_real,
@@ -814,6 +862,10 @@ def _launch_linalg_cross_kernel(input, other, output, dim, layout=None):
                     output_component,
                     outer1_size,
                 ) = layout
+                if needs is not None:
+                    raise NotImplementedError(
+                        "Unintegrated complex_strided specialization"
+                    )
                 _linalg_cross_complex_strided_kernel[grid](
                     input_real,
                     other_real,
@@ -834,7 +886,11 @@ def _launch_linalg_cross_kernel(input, other, output, dim, layout=None):
                 )
         else:
             if layout is None:
-                _linalg_cross_real_kernel[grid](
+                return _cross_launch(
+                    _linalg_cross_real_kernel,
+                    grid,
+                    needs,
+                    False,
                     input,
                     other,
                     output,
@@ -852,6 +908,10 @@ def _launch_linalg_cross_kernel(input, other, output, dim, layout=None):
                     output_component,
                     outer1_size,
                 ) = layout
+                if needs is not None:
+                    raise NotImplementedError(
+                        "Unintegrated real_strided specialization"
+                    )
                 _linalg_cross_real_strided_kernel[grid](
                     input,
                     other,
@@ -872,12 +932,16 @@ def _launch_linalg_cross_kernel(input, other, output, dim, layout=None):
                 )
 
 
-def _launch_lastdim_broadcast_kernel(input, other, output):
+def _launch_lastdim_broadcast_kernel(input, other, output, *, needs=None):
     num_vectors = output.numel() // 3
     block_size = 128 if output.is_complex() else 256
     grid = (triton.cdiv(num_vectors, block_size),)
     with torch_device_fn.device(output.device):
         if output.is_complex():
+            if needs is not None:
+                raise NotImplementedError(
+                    "Unintegrated complex_lastdim_broadcast specialization"
+                )
             _linalg_cross_complex_lastdim_broadcast_kernel[grid](
                 torch.view_as_real(input),
                 torch.view_as_real(other),
@@ -889,6 +953,10 @@ def _launch_lastdim_broadcast_kernel(input, other, output):
                 num_warps=4,
             )
         else:
+            if needs is not None:
+                raise NotImplementedError(
+                    "Unintegrated real_lastdim_broadcast specialization"
+                )
             _linalg_cross_real_lastdim_broadcast_kernel[grid](
                 input,
                 other,
@@ -901,7 +969,7 @@ def _launch_lastdim_broadcast_kernel(input, other, output):
             )
 
 
-def _launch_dim1_3d_kernel(input, other, output):
+def _launch_dim1_3d_kernel(input, other, output, *, needs=None):
     num_vectors = output.numel() // 3
     is_small = num_vectors <= 32
     block_size = (
@@ -915,6 +983,8 @@ def _launch_dim1_3d_kernel(input, other, output):
     other_batch_stride = 0 if other.shape[0] == 1 else other.stride(0)
     with torch_device_fn.device(output.device):
         if output.is_complex():
+            if needs is not None:
+                raise NotImplementedError("Unintegrated complex_dim1_3d specialization")
             _linalg_cross_complex_dim1_3d_kernel[grid](
                 torch.view_as_real(input),
                 torch.view_as_real(other),
@@ -927,6 +997,8 @@ def _launch_dim1_3d_kernel(input, other, output):
                 num_warps=num_warps,
             )
         else:
+            if needs is not None:
+                raise NotImplementedError("Unintegrated real_dim1_3d specialization")
             _linalg_cross_real_dim1_3d_kernel[grid](
                 input,
                 other,
@@ -940,7 +1012,7 @@ def _launch_dim1_3d_kernel(input, other, output):
             )
 
 
-def _linalg_cross_impl(input, other, dim, output=None):
+def _linalg_cross_impl(input, other, dim, output=None, *, needs=None):
     dim, output_shape = _validate_inputs(input, other, dim)
     input = _resolve_view(input)
     other = _resolve_view(other)
@@ -965,8 +1037,8 @@ def _linalg_cross_impl(input, other, dim, output=None):
             and output.is_contiguous()
         )
         if fast_contiguous:
-            _launch_linalg_cross_kernel(input, other, output, dim)
-            return output
+            result = _launch_linalg_cross_kernel(input, other, output, dim, needs=needs)
+            return output if needs is None else result
 
         if (
             input.ndim == 2
@@ -975,8 +1047,8 @@ def _linalg_cross_impl(input, other, dim, output=None):
             and other.is_contiguous()
             and output.is_contiguous()
         ):
-            _launch_lastdim_broadcast_kernel(input, other, output)
-            return output
+            result = _launch_lastdim_broadcast_kernel(input, other, output, needs=needs)
+            return output if needs is None else result
 
         if (
             input.ndim == 3
@@ -987,20 +1059,34 @@ def _linalg_cross_impl(input, other, dim, output=None):
             and other.shape[2] == output.shape[2]
             and output.is_contiguous()
         ):
-            _launch_dim1_3d_kernel(input, other, output)
-            return output
+            result = _launch_dim1_3d_kernel(input, other, output, needs=needs)
+            return output if needs is None else result
 
         layout = _get_strided_layout(input, other, output, dim)
-        _launch_linalg_cross_kernel(
+        result = _launch_linalg_cross_kernel(
             input,
             other,
             output,
             dim,
             layout,
+            needs=needs,
         )
-        return output
+        return output if needs is None else result
 
     input_moved, other_moved, output_dim = _prepare_inputs(input, other, dim)
+    if needs is not None:
+        seed = output.movedim(output_dim, -1).contiguous()
+        grads = _launch_linalg_cross_kernel(
+            input_moved, other_moved, seed, -1, needs=needs
+        )
+        return tuple(
+            (
+                _sum_broadcast_gradient(g.movedim(-1, output_dim), x.shape)
+                if g is not None
+                else None
+            )
+            for g, x in zip(grads, (input, other))
+        )
     output_moved = torch.empty_like(input_moved)
     _launch_linalg_cross_kernel(input_moved, other_moved, output_moved, -1)
     result = output_moved.movedim(-1, output_dim).contiguous()
