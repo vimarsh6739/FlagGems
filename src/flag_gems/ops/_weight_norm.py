@@ -246,15 +246,16 @@ def _wn_fwd_last_scale_kernel(
     tl.store(out_ptr + mo[:, None] * K + cols[None, :], x * d[None, :], mask=mask)
 
 
+# The product P * Q bounds both loops and the reverse scratch size.
 @triton.jit
 def _wn_fwd_mid_kernel(
     v_ptr,
     g_ptr,
     out_ptr,
     norm_ptr,
-    P,
+    P: tl.constexpr,
     N,
-    Q,
+    Q: tl.constexpr,
     sP,
     sN,
     sQ,
@@ -358,64 +359,6 @@ def _wn_bwd_last_kernel(
             val = gv[None, :] * (w * inv[None, :] - x * (acc * inv3)[None, :])
             tl.store(vg_ptr + mo[:, None] * K + cols[None, :], val, mask=mask)
         tl.store(gg_ptr + cols * ggs, acc * inv, mask=cmask)
-
-
-@triton.jit
-def _wn_bwd_mid_kernel(
-    v_ptr,
-    w_ptr,
-    g_ptr,
-    n_ptr,
-    vg_ptr,
-    gg_ptr,
-    P,
-    N,
-    Q,
-    sP,
-    sN,
-    sQ,
-    wsP,
-    wsN,
-    wsQ,
-    gs,
-    ggs,
-    BLOCK_T: tl.constexpr,
-):
-    n = tl.program_id(0)
-    t = tl.arange(0, BLOCK_T)
-    total = P * Q
-    norm = tl.load(n_ptr + n).to(tl.float32)
-    inv = 1.0 / norm
-    inv3 = inv * inv * inv
-    gv = tl.load(g_ptr + n * gs).to(tl.float32)
-    acc = 0.0
-    for base in range(0, total, BLOCK_T):
-        to = base + t
-        mask = to < total
-        p = to // Q
-        q = to % Q
-        x = tl.load(v_ptr + p * sP + n * sN + q * sQ, mask=mask, other=0.0).to(
-            tl.float32
-        )
-        w = tl.load(w_ptr + p * wsP + n * wsN + q * wsQ, mask=mask, other=0.0).to(
-            tl.float32
-        )
-        acc = acc + tl.sum(x * w)
-    for base in range(0, total, BLOCK_T):
-        to = base + t
-        mask = to < total
-        p = to // Q
-        q = to % Q
-        x = tl.load(v_ptr + p * sP + n * sN + q * sQ, mask=mask, other=0.0).to(
-            tl.float32
-        )
-        w = tl.load(w_ptr + p * wsP + n * wsN + q * wsQ, mask=mask, other=0.0).to(
-            tl.float32
-        )
-        tl.store(
-            vg_ptr + (p * N + n) * Q + q, gv * (w * inv - x * (acc * inv3)), mask=mask
-        )
-    tl.store(gg_ptr + n * ggs, acc * inv)
 
 
 # --------------------------------------------------------------------------
@@ -760,32 +703,11 @@ def _backward(v, g, norm, grad, dim):
             SINGLE=single,
         )
         return vg, gg
-    P, Q, sP, sN, sQ, ok = _layout_mid(v, d)
-    _, _, wsP, wsN, wsQ, okw = _layout_mid(grad, d)
+    P, Q, sP, sN, sQ, _ = _layout_mid(v0, d)
     N = shape[d]
-    if not (ok and okw):
-        raise NotImplementedError("_weight_norm: unsupported stride layout")
-    _wn_bwd_mid_kernel[(N,)](
-        v,
-        grad,
-        g,
-        norm,
-        vg,
-        gg,
-        P,
-        N,
-        Q,
-        sP,
-        sN,
-        sQ,
-        wsP,
-        wsN,
-        wsQ,
-        gs,
-        ggs,
-        BLOCK_T=1024,
+    return _norm_vjp(
+        _wn_fwd_mid_kernel, (N,), inputs, P, N, Q, sP, sN, sQ, gs0, BLOCK_T=1024
     )
-    return vg, gg
 
 
 class _WeightNormFunction(torch.autograd.Function):
