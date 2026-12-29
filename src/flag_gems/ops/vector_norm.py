@@ -208,7 +208,7 @@ def min_norm_kernel_1(X, Mid, M, BLOCK_SIZE: tl.constexpr):
     else:
         acc_dtype = tl.float32
     x = tl.load(X, mask=mask, other=float("inf")).to(acc_dtype)
-    mid = tl.min(tl.abs(x))
+    mid = tl.min(_norm_abs(x))
     tl.store(Mid, mid)
 
 
@@ -782,6 +782,7 @@ def _norm_full_vjp(x, y, grad, p):
     available = {
         2: (l2_norm_kernel_1, l2_norm_kernel_2),
         float("inf"): (max_norm_kernel_1, max_norm_kernel_2),
+        -float("inf"): (min_norm_kernel_1, min_norm_kernel_2),
     }
     if p not in available:
         raise NotImplementedError(f"No full VTC norm for order {p}")
