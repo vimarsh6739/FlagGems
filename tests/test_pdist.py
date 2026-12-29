@@ -333,10 +333,16 @@ def test_pdist_backward_single_kernel():
         for event in prof.key_averages()
         if event.device_time_total > 0
     ]
-    kernels = [row for row in launches if "pdist_backward" in row[0]]
+    kernels = [row for row in launches if "revdiffe_pdist_forward_p2_kernel" in row[0]]
     assert len(kernels) == 1, launches
     assert kernels[0][1] == 1, kernels
-    assert all("pdist_backward" in key for key, _ in launches), launches
+    # Initialize the input shadow and copy the caller-owned seed.
+    assert (
+        sum(count for key, count in launches if "FillFunctor" in key or "Memset" in key)
+        == 1
+    ), launches
+    assert sum(count for key, count in launches if "Memcpy" in key) == 1, launches
+    assert sum(count for key, count in launches) == 3, launches
 
 
 @pytest.mark.pdist_forward_backward
@@ -397,3 +403,41 @@ def test_pdist_backward_torch_dispatch(p):
     ref_out = torch.ops.aten.pdist(ref_inp, p)
     (ref_dx,) = torch.autograd.grad(ref_out, (ref_inp,), (ref_grad,))
     utils.gems_assert_close(dx, ref_dx, torch.float32)
+
+
+@pytest.mark.parametrize("power", [2.0])
+def test_vtc_pdist(power):
+    torch.manual_seed(305)
+    x = torch.randn(9, 79, device=flag_gems.device)
+    x[1] = x[0]
+    x[2, 0] = x[3, 0]
+    x[4] = 0.0
+    x[5] = 1.0
+    x.requires_grad_()
+    old = x.detach().clone()
+    a = x.detach().cpu().double().requires_grad_()
+    z = torch.pdist(a, p=power)
+    y = flag_gems.pdist(x, power)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=2e-6, atol=2e-6)
+    seed = torch.randn(*y.shape, 2, device=x.device)[..., 1]
+    before = seed.clone()
+    saved = y.clone()
+    for g in (seed, torch.zeros_like(seed), seed):
+        got = torch.autograd.grad(y, x, g, retain_graph=True)[0]
+        want = torch.autograd.grad(z, a, g.cpu().double(), retain_graph=True)[0]
+        torch.testing.assert_close(got.cpu(), want.float(), rtol=1e-5, atol=5e-6)
+    for v, v0 in zip((x, y, seed), (old, saved, before)):
+        assert torch.equal(v, v0)
+
+
+@pytest.mark.parametrize("power", [2.0])
+def test_vtc_pdist_feature_tail(power):
+    torch.manual_seed(231)
+    x = torch.randn(4, 1047, device=flag_gems.device, requires_grad=True)
+    a = x.detach().cpu().double().requires_grad_()
+    z = torch.pdist(a, p=power)
+    y = flag_gems.pdist(x, p=power)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=3e-6, atol=3e-6)
+    got = torch.autograd.grad(y.sum(), x)[0]
+    want = torch.autograd.grad(z.sum(), a)[0]
+    torch.testing.assert_close(got.cpu(), want.float(), rtol=1e-5, atol=5e-6)

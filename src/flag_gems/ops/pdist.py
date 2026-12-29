@@ -19,6 +19,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -33,10 +34,11 @@ def _pdist_forward_p2_kernel(
     x_ptr,
     out_ptr,
     N,
-    M,
+    M: tl.constexpr,
     stride_x,
     stride_out,
     BLOCK_M: tl.constexpr,
+    SEARCH_STEPS: tl.constexpr = 32,
 ):
     """Forward kernel for p=2 (Euclidean distance) case."""
     # Each program handles one pair of rows
@@ -49,17 +51,15 @@ def _pdist_forward_p2_kernel(
 
     # Binary search to find row i for this output index
     # N*(N-1)//2 total pairs
-    num_pairs = N * (N - 1) // 2
-
-    if pid >= num_pairs:
-        return
+    # The launch is exactly the number of unordered pairs.
 
     # Find which row this pair belongs to
     # We need smallest i such that i * N - (i * (i + 1)) // 2 > pid
     # This is the cumulative count of pairs up to row i-1
     lo = 0
     hi = N - 1
-    while lo < hi:
+    # The upper-bound search stays at its fixed point once lo == hi.
+    for _ in range(SEARCH_STEPS):
         mid = (lo + hi) // 2
         pairs_before_mid = mid * N - (mid * (mid + 1)) // 2
         if pairs_before_mid <= pid:
@@ -71,29 +71,27 @@ def _pdist_forward_p2_kernel(
     pairs_before_i = i * N - (i * (i + 1)) // 2
     j = pid - pairs_before_i + i + 1
 
-    if i >= N or j >= N:
-        return
-
     # Load row i and row j
     i_offset = i * stride_x
     j_offset = j * stride_x
 
-    m_offsets = tl.arange(0, BLOCK_M)
-    m_mask = m_offsets < M
+    dist = tl.full((), 0.0, tl.float32)
+    for start in range(0, M, BLOCK_M):
+        m_offsets = start + tl.arange(0, BLOCK_M)
+        m_mask = m_offsets < M
 
-    xi_vals = tl.load(x_ptr + i_offset + m_offsets, mask=m_mask, other=0.0).to(
-        tl.float32
-    )
-    xj_vals = tl.load(x_ptr + j_offset + m_offsets, mask=m_mask, other=0.0).to(
-        tl.float32
-    )
+        xi_vals = tl.load(x_ptr + i_offset + m_offsets, mask=m_mask, other=0.0).to(
+            tl.float32
+        )
+        xj_vals = tl.load(x_ptr + j_offset + m_offsets, mask=m_mask, other=0.0).to(
+            tl.float32
+        )
 
-    # Compute Euclidean distance: sum((xi - xj)^2)
-    diff = xi_vals - xj_vals
-    sq_dist = diff * diff
-    dist = tl.sum(sq_dist, axis=0)
-    dist = tl.sqrt(dist)
-
+        # Compute Euclidean distance: sum((xi - xj)^2)
+        diff = xi_vals - xj_vals
+        sq_dist = diff * diff
+        dist += tl.sum(sq_dist, axis=0)
+    dist = tl.where(dist == 0.0, 0.0, tl.sqrt(tl.where(dist == 0.0, 1.0, dist)))
     out_idx = pid * stride_out
     tl.store(out_ptr + out_idx, dist.to(out_ptr.dtype.element_ty))
 
@@ -319,6 +317,7 @@ def pdist(x, p=2.0):
                 x.stride(0),
                 out.stride(0),
                 BLOCK_M=BLOCK_M,
+                SEARCH_STEPS=N.bit_length(),
             )
         elif p == 1.0:
             _pdist_forward_p1_kernel[(num_pairs,)](
@@ -497,6 +496,49 @@ def pdist_backward(grad_output, x, p, pdist_out):
         # coordinates instead of taking a norm, so its derivative is zero)
         # have an identically zero gradient; ATen returns zeros for both.
         return torch.zeros((N, M), dtype=x.dtype, device=x.device)
+    if p == 2.0:
+        fn = _pdist_forward_p2_kernel
+    else:
+        fn = None
+    if fn is not None:
+        values = x.contiguous()
+        # Subunit powers amplify rounding near coincident coordinates.
+        # Re-evaluate with a double shadow before rounding the final dx.
+        fractional = 0.0 < p < 1.0
+        if fractional:
+            values = values.double()
+        dx = torch.zeros_like(values)
+        y = pdist_out.contiguous()
+        seed = grad_output.contiguous().clone()
+        count = N * (N - 1) // 2
+        if y.shape != (count,) or seed.shape != y.shape:
+            raise ValueError("Incompatible pdist or gradient shape")
+        rev = vtc.autodiff(
+            fn.jit_function,
+            fast_math=True,
+            strong_zero=True,
+            zeroed_grad_args=("x_ptr",),
+            saved_output_args=() if fractional else ("out_ptr",),
+        )
+        output = (
+            vtc.DuplicatedNoNeed.from_seed(seed.double())
+            if fractional
+            else vtc.Duplicated(y, seed)
+        )
+        args = (float(p),) if fn is _pdist_forward_general_kernel else ()
+        with torch_device_fn.device(values.device):
+            rev[(count,)](
+                vtc.Duplicated(values, dx),
+                output,
+                N,
+                M,
+                *args,
+                values.stride(0),
+                y.stride(0),
+                BLOCK_M=min(triton.next_power_of_2(M), 1024),
+                SEARCH_STEPS=N.bit_length(),
+            )
+        return dx.to(x.dtype)
     if p == 2.0:
         mode = 0
     elif p == 1.0:
