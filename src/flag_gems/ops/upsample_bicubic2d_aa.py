@@ -395,29 +395,32 @@ def upsample_bicubic2d_aa_kernel(
 def general_interpolate_bicubic2d_aa_kernel(
     ptr_o,
     ptr_i,
-    N,
-    C,
+    N: tl.constexpr,
+    C: tl.constexpr,
     OH,
     OW,
     IH,
     IW,
     reciprocal_scale_h,
     reciprocal_scale_w,
+    interpolate_h: tl.constexpr,
+    interpolate_w: tl.constexpr,
     BLOCK_X: tl.constexpr,
     BLOCK_Y: tl.constexpr,
 ):
     pid_x = ext.program_id(axis=0)
     pid_y = ext.program_id(axis=1)
-    ow = (pid_x * BLOCK_X + tl.arange(0, BLOCK_X)) % OW
-    oh = (pid_y * BLOCK_Y + tl.arange(0, BLOCK_Y)) % OH
+    col_idx = pid_x * BLOCK_X + tl.arange(0, BLOCK_X)
+    row_idx = pid_y * BLOCK_Y + tl.arange(0, BLOCK_Y)
+    # Original modulo addresses keep the loads in range. Each pixel
+    # must have one writer so its cotangent is consumed exactly once.
+    output_mask = (row_idx[:, None] < OH) & (col_idx[None, :] < OW)
+    ow = col_idx % OW
+    oh = row_idx % OH
 
     support_w = 2 * reciprocal_scale_w if (reciprocal_scale_w >= 1.0) else 2.0
     support_h = 2 * reciprocal_scale_h if (reciprocal_scale_h >= 1.0) else 2.0
 
-    interpolate_w = (support_w + 0.5).to(tl.int32) * 2 + 1
-    interpolate_h = (support_h + 0.5).to(tl.int32) * 2 + 1
-
-    # _compute_weights_span
     center_w = (ow + 0.5) * reciprocal_scale_w
     center_h = (oh + 0.5) * reciprocal_scale_h
     span_start_w = tl.maximum(center_w - support_w + 0.5, 0).to(tl.int32)
@@ -478,7 +481,7 @@ def general_interpolate_bicubic2d_aa_kernel(
             weight_y_total = tl.where(weight_y_total != 0, weight_y_total, 1)
             result /= weight_y_total[:, None]
             offset_o = ((n * C + c) * OH + oh[:, None]) * OW + ow[None, :]
-            tl.store(ptr_o + offset_o, result)
+            tl.store(ptr_o + offset_o, result, mask=output_mask)
 
 
 def bicubic_reciprocal_scale(src_size, dst_size, align_corners, scale):
@@ -495,6 +498,12 @@ def bicubic_reciprocal_scale(src_size, dst_size, align_corners, scale):
 
 
 # https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/native/native_functions.yaml#L12547
+def _span_sizes(h, w):
+    # The original cubic support is twice the larger of one and
+    # the reciprocal scale. Bind the filter width at specialization.
+    return tuple(2 * int(2 * max(1.0, v) + 0.5) + 1 for v in (h, w))
+
+
 def _upsample_bicubic2d_aa(
     input: torch.Tensor,
     output_size: Tuple[int],
@@ -525,6 +534,11 @@ def _upsample_bicubic2d_aa(
         if (reciprocal_scale_w >= 1.0) or (reciprocal_scale_h >= 1.0)
         else upsample_bicubic2d_aa_kernel
     )
+    sizes = (
+        _span_sizes(reciprocal_scale_h, reciprocal_scale_w)
+        if kernel is general_interpolate_bicubic2d_aa_kernel
+        else ()
+    )
     with torch_device_fn.device(input.device):
         kernel[grid](
             output,
@@ -537,5 +551,6 @@ def _upsample_bicubic2d_aa(
             IW,
             reciprocal_scale_h,
             reciprocal_scale_w,
+            *sizes,
         )
     return output
