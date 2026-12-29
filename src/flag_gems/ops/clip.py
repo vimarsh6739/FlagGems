@@ -46,7 +46,8 @@ def clip_func_min(x, mini):
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clip_func_max(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
+    a = x.to(tl.float32)
+    return tl.where((a > maxi) | (maxi != maxi), maxi, a)
 
 
 def clip(A, mini=None, maxi=None):
@@ -101,4 +102,12 @@ def clip_min_vjp(grad, x, mini):
 
     return pointwise_vjp(
         clip_func_min, grad, x, convert_scalar_to_dtype(mini, x.dtype)
+    )[0]
+
+
+def clip_max_vjp(grad, x, maxi):
+    from flag_gems.utils.vtc import pointwise_vjp
+
+    return pointwise_vjp(
+        clip_func_max, grad, x, convert_scalar_to_dtype(maxi, x.dtype)
     )[0]
