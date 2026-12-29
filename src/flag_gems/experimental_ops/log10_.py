@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import overwrite_vjp
+
 
 @triton.jit
 def log10_(x_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
@@ -65,3 +67,8 @@ def log10_(*args, **kwargs):
         x.copy_(buf)
 
     return x
+
+
+def inplace_vjp(grad, x):
+    """Differentiate the overwritten vector from its original point."""
+    return overwrite_vjp(_log10__kernel, grad, x)
