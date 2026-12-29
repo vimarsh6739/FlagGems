@@ -22,6 +22,7 @@ import triton.language as tl
 from flag_gems.ops.asinh import _asinh_inplace_autograd
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.kernel_utils import copy_tensor
+from flag_gems.utils.vtc_experimental import overwrite_vjp
 
 from .copy import copy_
 
@@ -41,12 +42,12 @@ def asinh_kernel_(
 
     if COMPUTE_FP32:
         x32 = x.to(tl.float32)
-        abs_x = tl.abs(x32)
+        abs_x = tl.where(x32 < 0.0, -x32, x32)
         y32 = tl.log(abs_x + tl.sqrt(abs_x * abs_x + 1.0))
         y32 = tl.where(x32 < 0.0, -y32, y32)
         y = y32.to(x.dtype)
     else:
-        abs_x = tl.abs(x)
+        abs_x = tl.where(x < 0.0, -x, x)
         y = tl.log(abs_x + tl.sqrt(abs_x * abs_x + 1.0))
         y = tl.where(x < 0.0, -y, y)
 
@@ -99,3 +100,14 @@ def _asinh_inplace_forward(*args, **kwargs):
 def asinh_(A):
     logger.debug("GEMS ASINH_")
     return _asinh_inplace_autograd(A, _asinh_inplace_forward)
+
+
+def inplace_vjp(grad, x):
+    """Replay the overwritten vector from its pre-mutation point."""
+    return overwrite_vjp(
+        asinh_kernel_,
+        grad,
+        x,
+        COMPUTE_FP32=x.dtype in (torch.float16, torch.bfloat16),
+        allow_double=True,
+    )
