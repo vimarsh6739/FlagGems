@@ -51,3 +51,29 @@ def full_reduction_vjp(seed, shape, dtype, first, last, *, average=False):
             vtc.Duplicated(point, dx), vtc.DuplicatedNoNeed.from_seed(dmid), n, block
         )
     return contiguous_cast(dx, dtype)
+
+
+def launch_reduction(ctx, kernel, grid, x, y, *sizes, **options):
+    """Keep only the launch parameters chosen by the original LibEntry."""
+    result = kernel[grid](x, y, *sizes, **options)
+    if ctx is not None:
+        _, selected = result
+        meta = {**options, **selected}
+        ctx.launch = (
+            kernel.jit_function,
+            grid(meta) if callable(grid) else grid,
+            sizes,
+            meta,
+        )
+
+
+def dim_reduction_vjp(ctx, seed):
+    """Differentiate the original linear reduction at an arbitrary zero input."""
+    fn, grid, sizes, meta = ctx.launch
+    point = seed.new_zeros(ctx.input_shape)
+    dx = torch.zeros_like(point)
+    inp = vtc.Duplicated(point, dx)
+    out = vtc.DuplicatedNoNeed.from_seed(contiguous_cast(seed))
+    with torch_device_fn.device(seed.device):
+        _reverse(fn, "input_ptr")[grid](out, inp, *sizes, **meta)
+    return contiguous_cast(dx, ctx.input_dtype)

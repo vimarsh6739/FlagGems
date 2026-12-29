@@ -34,7 +34,11 @@ from flag_gems.utils.reduction_helpers import (
     prepare_out,
     reduction_dtype,
 )
-from flag_gems.utils.vtc_reduce import full_reduction_vjp
+from flag_gems.utils.vtc_reduce import (
+    dim_reduction_vjp,
+    full_reduction_vjp,
+    launch_reduction,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -199,6 +203,9 @@ class _SumDim(torch.autograd.Function):
         dims = _normalize_sum_dims(inp, dim)
         ctx.input_shape = inp.shape
         ctx.input_dtype = inp.dtype
+        ctx.launch = None
+        ctx.generic = forward_impl is None
+        ctx.full = len(dims) == inp.ndim
         ctx.keep_shape = [1 if d in dims else size for d, size in enumerate(inp.shape)]
         if forward_impl is not None:
             if len(set(dims)) != len(dims):
@@ -208,10 +215,26 @@ class _SumDim(torch.autograd.Function):
             # The vendor full-reduction route distinguishes an omitted dimension
             # from an explicit list, even when both reduce every dimension.
             return forward_impl(inp, dim if inp.ndim else None, keepdim, dtype=dtype)
-        return _sum_dim_impl(inp, dims, keepdim, dtype=dtype)
+        return _sum_dim_comm(ctx, inp, dims, keepdim, dtype=dtype)
 
     @staticmethod
     def backward(ctx, grad_output):
+        if ctx.generic and (ctx.full or not ctx.input_shape.numel()):
+            return (
+                full_reduction_vjp(
+                    grad_output,
+                    ctx.input_shape,
+                    ctx.input_dtype,
+                    sum_kernel_1,
+                    sum_kernel_2,
+                ),
+                None,
+                None,
+                None,
+                None,
+            )
+        if ctx.launch is not None:
+            return dim_reduction_vjp(ctx, grad_output), None, None, None, None
         return _sum_input_grad(ctx, grad_output), None, None, None, None
 
 
@@ -416,6 +439,10 @@ def sum_dim_kernel(
 
 
 def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
+    return _sum_dim_comm(None, inp, dim, keepdim, dtype=dtype, out=out)
+
+
+def _sum_dim_comm(ctx, inp, dim, keepdim, *, dtype, out=None):
     requested_dtype = out.dtype if dtype is None and out is not None else dtype
     if inp.is_complex() or (requested_dtype is not None and requested_dtype.is_complex):
         return complex_reduction(
@@ -468,7 +495,7 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
                 M = math.prod(inp.shape[:d])
                 K = math.prod(inp.shape[d + 1 :])
                 if K == 1:
-                    sum_dim_kernel_inner[(M,)](work, inp, M, N)
+                    launch_reduction(ctx, sum_dim_kernel_inner, (M,), work, inp, M, N)
                 else:
                     grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]))
                     sum_dim_kernel_non_inner[grid](work, inp, M, N, K)
