@@ -595,6 +595,8 @@ def _launch_exact_row(
     diagonal: int,
     num_warps: int = 4,
     num_stages: int = 2,
+    *,
+    ctx=None,
 ):
     M, N = input.shape[-2:]
     total = input.numel()
@@ -604,7 +606,10 @@ def _launch_exact_row(
     batch = total // (M * N)
     grid = (M, batch)
     with torch_device_fn.device(input.device):
-        _tril_exact_row_kernel[grid](
+        _apply_tril(
+            ctx,
+            _tril_exact_row_kernel,
+            grid,
             input,
             out,
             int(diagonal),
@@ -847,6 +852,7 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int, *, ctx=N
             out,
             diagonal,
             num_warps=_wide_exact_row_warps(N),
+            ctx=ctx,
         )
     if batch == 1 and M == 1024 and N == 1024 and diagonal == 0:
         return _launch_exact_diag0_tile(

@@ -303,7 +303,9 @@ def test_tril_backward_capped_grid(monkeypatch, shape):
 
 
 @pytest.mark.tril_backward
-@pytest.mark.parametrize("shape,diagonal", [((17, 43), 3), ((17, 2053), -1)])
+@pytest.mark.parametrize(
+    "shape,diagonal", [((17, 43), 3), ((17, 2053), -1), ((257, 2048), 5)]
+)
 def test_tril_vtc_variants(shape, diagonal):
     x = torch.randn(shape, device=flag_gems.device, requires_grad=True)
     ref = x.detach().cpu().double().requires_grad_()
