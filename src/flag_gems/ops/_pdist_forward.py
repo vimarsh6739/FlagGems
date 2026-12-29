@@ -181,7 +181,7 @@ def _pdist_forward_general_kernel(
     x_ptr,
     out_ptr,
     N: tl.constexpr,
-    M,
+    M: tl.constexpr,
     p_val,
     stride_x,
     BLOCK_M: tl.constexpr,
@@ -201,23 +201,28 @@ def _pdist_forward_general_kernel(
     i_offset = row_i * stride_x
     j_offset = row_j * stride_x
 
-    sum_pow = 0.0
+    precision: tl.constexpr = x_ptr.dtype.element_ty
+    sum_pow = tl.full((), 0.0, precision)
     for m in range(0, M, BLOCK_M):
         m_offsets = m + tl.arange(0, BLOCK_M)
         m_mask = m_offsets < M
 
-        xi = tl.load(x_ptr + i_offset + m_offsets, mask=m_mask, other=0.0).to(
-            tl.float32
-        )
-        xj = tl.load(x_ptr + j_offset + m_offsets, mask=m_mask, other=0.0).to(
-            tl.float32
-        )
+        xi = tl.load(x_ptr + i_offset + m_offsets, mask=m_mask, other=0.0).to(precision)
+        xj = tl.load(x_ptr + j_offset + m_offsets, mask=m_mask, other=0.0).to(precision)
 
         diff = tl.abs(xi - xj)
-        powered = tl.where(diff > 0.0, tl.exp(p_val * tl.log(diff)), 0.0)
+        if p_val == 0.0:
+            powered = tl.where(diff != 0.0, 1.0, 0.0).to(precision)
+        else:
+            safe = tl.where(diff > 0.0, diff, 1.0)
+            powered = tl.where(diff > 0.0, tl.exp(p_val * tl.log(safe)), 0.0)
         sum_pow += tl.sum(powered)
 
-    dist = tl.where(sum_pow > 0.0, tl.exp(tl.log(sum_pow) / p_val), 0.0)
+    if p_val == 0.0:
+        dist = sum_pow
+    else:
+        safe_sum = tl.where(sum_pow > 0.0, sum_pow, 1.0)
+        dist = tl.where(sum_pow > 0.0, tl.exp(tl.log(safe_sum) / p_val), 0.0)
 
     tl.store(out_ptr + pid, dist)
 
