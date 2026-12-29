@@ -1000,7 +1000,7 @@ def test_multilabel_margin_loss_invalid_rank():
         flag_gems.multilabel_margin_loss(inp, target, 1)
 
 
-@pytest.mark.parametrize("classes,reduction", [(37, 0)])
+@pytest.mark.parametrize("classes,reduction", [(37, 0), (2049, 0)])
 def test_vtc_multilabel_margin(classes, reduction):
     torch.manual_seed(344)
     x = torch.randn(5, classes, 2, device=flag_gems.device)[..., 1]

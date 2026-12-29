@@ -231,7 +231,7 @@ def _finish_kernel(
     part_ptr,
     out_ptr,
     C,
-    n_ct,
+    n_ct: tl.constexpr,
     ACC64: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -543,11 +543,38 @@ def _launch_backward(self, target, reduction, grad_out):
     single = not reduced and classes <= min(_R0_SINGLE_TILE_MAX, cap)
     block = triton.next_power_of_2(classes) if single else _BLOCK_C
     tiles = triton.cdiv(classes, block)
-    if reduced or tiles != 1:
+    if reduced:
         return _remaining_backward(self, target, reduction, grad_out)
     with torch_device_fn.device(self.device):
         precision = torch.float64 if acc64 else torch.float32
         seed = grad_out.contiguous().to(precision)
+
+        def linear(fn, grid, shape, *sizes, **meta):
+            # Both linear folds have point-independent pullbacks.
+            point = seed.new_zeros(shape)
+            grad = torch.zeros_like(point)
+            kernel = fn.jit_function
+            reverse = vtc.autodiff(
+                kernel, fast_math=True, zeroed_grad_args=(kernel.arg_names[0],)
+            )
+            reverse[grid](
+                vtc.Duplicated(point, grad),
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                *sizes,
+                ACC64=acc64,
+                **meta,
+            )
+            return grad
+
+        if tiles > 1:
+            seed = linear(
+                _finish_kernel,
+                (rows,),
+                (rows, tiles),
+                classes,
+                tiles,
+                BLOCK=_FINISH_BLOCK,
+            )
         x = self.contiguous().to(precision)
         dx = torch.zeros_like(x)
         rev = vtc.autodiff(
