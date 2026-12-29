@@ -19,7 +19,9 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.rrelu_with_noise import _rrelu_with_noise_eval
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +106,16 @@ def rrelu_with_noise_backward(
     self_is_result: bool = False,
 ):
     logger.debug("GEMS RRELU_WITH_NOISE_BACKWARD")
+    if not training:
+        return _inference(grad_output, input, lower, upper)
     out = torch.empty_like(grad_output)
     return _launch_rrelu_with_noise_backward(
         grad_output, input, noise, lower, upper, training, out
     )
+
+
+def _inference(seed, x, lower, upper):
+    slope = (float(lower) + float(upper)) * 0.5
+    return pointwise_vjp(
+        _rrelu_with_noise_eval, seed.resolve_neg(), x.resolve_neg(), slope
+    )[0]

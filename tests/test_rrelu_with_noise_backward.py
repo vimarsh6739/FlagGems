@@ -38,3 +38,27 @@ def test_rrelu_with_noise_backward(shape, dtype):
         grad_output, inp, noise, lower, upper, True, False
     )
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.rrelu_with_noise_backward
+def test_vtc_rrelu_eval():
+    x = torch.randn((37, 29), device=flag_gems.device)
+    x[:, 0] = 0.0
+    g = torch.randn_like(x)
+    noise = torch.randn_like(x)
+    saved = noise.clone()
+    val = flag_gems.rrelu_with_noise(x, noise, 0.125, 0.375, False)
+    r = x.cpu().double().requires_grad_()
+    ref = torch.where(r > 0, r, r * 0.25)
+    assert torch.equal(val.cpu(), ref.float())
+    for seed in (g, torch.zeros_like(g), -g, g):
+        before = seed.clone()
+        actual = flag_gems.rrelu_with_noise_backward(
+            seed, x, noise, 0.125, 0.375, False, False
+        )
+        (expected,) = torch.autograd.grad(
+            ref, r, seed.cpu().double(), retain_graph=True
+        )
+        assert torch.equal(actual.cpu(), expected.float())
+        assert torch.equal(seed, before)
+        assert torch.equal(noise, saved)
