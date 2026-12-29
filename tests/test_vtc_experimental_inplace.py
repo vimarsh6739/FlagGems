@@ -113,3 +113,9 @@ def test_vtc_log2_inplace(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_log10_inplace(dtype):
     _check("log10", dtype)
+
+
+@pytest.mark.rsqrt
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_rsqrt_inplace(dtype):
+    _check("rsqrt", dtype)
