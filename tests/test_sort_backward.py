@@ -453,3 +453,24 @@ def test_sort_backward_preserves_index_version_check():
         index.add_(0)
         with pytest.raises(RuntimeError, match="modified by an inplace operation"):
             torch.autograd.grad(output, value, torch.ones_like(output))
+
+
+@pytest.mark.sort_backward
+@pytest.mark.parametrize("descending", [False, True])
+def test_vtc_sort_kernel(descending):
+    from flag_gems.ops.sort import sort_backward, sort_kernel
+
+    x = torch.randn((9, 73), device=flag_gems.device).argsort(-1).float()
+    y = torch.empty_like(x)
+    idx = torch.empty_like(x, dtype=torch.int64)
+    sort_kernel[(9,)](x, y, idx, 73, 128, descending, True)
+    ref = x.cpu().double().requires_grad_()
+    gold, order = torch.sort(ref, dim=-1, descending=descending)
+    assert torch.equal(y.cpu(), gold.float())
+    assert torch.equal(idx.cpu(), order)
+    g = torch.randn_like(y)
+    for seed in (g, torch.zeros_like(g), -g):
+        actual = sort_backward(seed, idx)
+        (want,) = torch.autograd.grad(gold, ref, seed.cpu().double(), retain_graph=True)
+        assert torch.equal(actual.cpu(), want.float())
+        assert torch.equal(idx.cpu(), order)

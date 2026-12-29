@@ -19,10 +19,12 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops.topk import _get_finfo_val, _get_iinfo_val, argsort
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.vtc import pack_operand
 
 
 def contiguous_strides(shape):
@@ -73,28 +75,6 @@ def copy_tensor(tensor, shape=None, zero=False, dtype=None):
     return out
 
 
-@triton.jit
-def _sort_scatter_kernel(
-    G,
-    I,
-    O,
-    N: tl.constexpr,
-    SHAPE: tl.constexpr,
-    GS: tl.constexpr,
-    IS: tl.constexpr,
-    D: tl.constexpr,
-    INNER: tl.constexpr,
-    B: tl.constexpr,
-):
-    i = tl.program_id(0) * B + tl.arange(0, B)
-    live = i < N
-    g = tl.load(G + offset(i, SHAPE, GS), live, other=0)
-    index = tl.load(I + offset(i, SHAPE, IS), live, other=0).to(tl.int64)
-    original = i // INNER % D
-    dest = i + (index - original) * INNER
-    tl.store(O + dest, g, live)
-
-
 def sort_backward(grad_output, indices, dim=-1):
     if grad_output.shape != indices.shape:
         raise RuntimeError("sort gradient and indices shapes differ")
@@ -105,28 +85,36 @@ def sort_backward(grad_output, indices, dim=-1):
     if not -grad_output.ndim <= dim < grad_output.ndim:
         raise IndexError("sort dim out of range")
     dim %= grad_output.ndim
-    out = torch.empty(
-        grad_output.shape, dtype=grad_output.dtype, device=grad_output.device
-    )
-    n = out.numel()
-    if n:
-        inner = math.prod(grad_output.shape[dim + 1 :])
-        _sort_scatter_kernel[triton.cdiv(n, 256),](
-            grad_output,
-            indices,
-            out,
-            n,
-            tuple(out.shape),
-            grad_output.stride(),
-            indices.stride(),
-            out.shape[dim],
-            inner,
-            256,
+    if not grad_output.numel():
+        return grad_output.new_empty(grad_output.shape)
+    # Sorting is a permutation once the saved order is fixed. Its pullback
+    # is independent of the data, which the original API does not retain.
+    with torch_device_fn.device(grad_output.device):
+        g = pack_operand(grad_output.movedim(dim, -1))
+        # Borrowed output seeds must be aligned. Use the existing Triton
+        # packer for offset views to avoid a native clone in the binder.
+        if g.data_ptr() & 15:
+            g = copy_tensor(g)
+        p = pack_operand(indices.movedim(dim, -1))
+        x = torch.zeros_like(g)
+        dx = torch.zeros_like(g)
+        n = g.shape[-1]
+        block = min(1024, triton.next_power_of_2(n))
+        grid = (g.numel() // n, triton.cdiv(n, block))
+        reverse = vtc.autodiff(
+            sort_kernel.jit_function, fast_math=True, zeroed_grad_args=("in_ptr",)
         )
-    return out
-
-
-_CODE = {}
+        reverse[grid](
+            vtc.Duplicated(x, dx),
+            vtc.DuplicatedNoNeed.from_seed(g),
+            vtc.Const(p),
+            n,
+            block,
+            False,
+            True,
+            True,
+        )
+        return pack_operand(dx.movedim(-1, dim))
 
 
 def _invoke(op, raw, inputs, p):
@@ -136,80 +124,12 @@ def _invoke(op, raw, inputs, p):
     return raw(x, p["dim"], p["descending"])
 
 
-def _make_sort_gradient(shape, dtype, device, n, dim, index_dtype):
-    dim = dim % len(shape) if shape else 0
-    dimension = shape[dim] if shape else 1
-    inner = math.prod(shape[dim + 1 :]) if shape else 1
-    strides = contiguous_strides(shape)
-    constants = (n, shape, strides, strides, dimension, inner, 256)
-    grid = (triton.cdiv(n, 256), 1, 1)
-    common_key = ("sort-gradient", device, dtype, index_dtype, constants, 0, 0)
-    common = _CODE.get(common_key)
-
-    def gradient(grad, index):
-        nonlocal common
-        if n and torch_device_fn.current_device() != device.index:
-            with torch_device_fn.device(device):
-                return gradient(grad, index)
-        out = torch.empty_like(grad, memory_format=torch.contiguous_format)
-        if n:
-            ga, ia = grad.data_ptr() & 15, index.data_ptr() & 15
-            dense = (
-                grad.is_contiguous()
-                and index.is_contiguous()
-                and grad.dtype == dtype
-                and index.dtype == index_dtype
-                and ga == 0
-                and ia == 0
-            )
-            if dense:
-                selected, key, launch = constants, common_key, common
-            else:
-                selected = (
-                    n,
-                    shape,
-                    grad.stride(),
-                    index.stride(),
-                    dimension,
-                    inner,
-                    256,
-                )
-                key = (
-                    "sort-gradient",
-                    device,
-                    grad.dtype,
-                    index.dtype,
-                    selected,
-                    ga,
-                    ia,
-                )
-                launch = _CODE.get(key)
-            args = (grad, index, out, *selected)
-            if launch is None:
-                compiled = _sort_scatter_kernel[grid](*args, num_warps=4)
-                launch = compiled[grid]
-                if len(_CODE) >= 256:
-                    _CODE.pop(next(iter(_CODE)))
-                _CODE[key] = launch
-            else:
-                launch(*args)
-            if dense:
-                common = launch
-        return out
-
-    return gradient
-
-
 class IndexBackwardFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, op, raw, p, *inputs):
         result = _invoke("sort", raw, inputs, p)
-        x = inputs[0]
         index = result[1]
-        ctx.gradient_factory = _make_sort_gradient(
-            tuple(x.shape), x.dtype, x.device, x.numel(), p["dim"], index.dtype
-        )
-        # Sort's Jacobian needs the permutation only, not the input values.
+        ctx.dim = p["dim"]
         ctx.save_for_backward(index)
         ctx.mark_non_differentiable(index)
         return result
@@ -219,7 +139,7 @@ class IndexBackwardFunction(torch.autograd.Function):
         if torch.is_grad_enabled():
             return _once_backward(ctx, grad, *unused)
         # Re-read saved_tensors each VJP for hooks and index version checks.
-        value = ctx.gradient_factory(grad, ctx.saved_tensors[0])
+        value = sort_backward(grad, ctx.saved_tensors[0], ctx.dim)
         return None, None, None, value
 
 
@@ -742,28 +662,39 @@ def sort_kernel(
     BLOCK_SIZE: tl.constexpr,
     DESCENDING: tl.constexpr,
     IS_FLOAT: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
-    cols = tl.arange(0, BLOCK_SIZE)
+    cols = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = cols < N
-    offset = tl.program_id(0) * N + cols
-    in_ptr += offset
-    out_ptr += offset
-    out_index_ptr += offset
-
-    if IS_FLOAT:
-        mask_val = _get_finfo_val(in_ptr.dtype.element_ty, return_max=not DESCENDING)
-        in_val = tl.load(in_ptr, mask=mask, other=mask_val)
+    base = tl.program_id(0) * N
+    offset = base + cols
+    if REUSE_INDEX:
+        sorted_index_val = tl.load(out_index_ptr + offset, mask, other=0)
     else:
-        mask_val = _get_iinfo_val(in_ptr.dtype.element_ty, return_max=not DESCENDING)
-        in_val = tl.load(in_ptr, mask=mask, other=mask_val)
-
-    index_val = tl.arange(0, BLOCK_SIZE)
-
-    sorted_in_val, sorted_index_val = argsort(
-        in_val, index_val, 0, descending=DESCENDING
-    )
-    tl.store(out_ptr, sorted_in_val, mask=mask)
-    tl.store(out_index_ptr, sorted_index_val, mask=mask)
+        if IS_FLOAT:
+            mask_val = _get_finfo_val(
+                in_ptr.dtype.element_ty, return_max=not DESCENDING
+            )
+        else:
+            mask_val = _get_iinfo_val(
+                in_ptr.dtype.element_ty, return_max=not DESCENDING
+            )
+        in_val = tl.load(in_ptr + offset, mask=mask, other=mask_val)
+        index_val = tl.arange(0, BLOCK_SIZE)
+        sorted_in_val, sorted_index_val = argsort(
+            in_val, index_val, 0, descending=DESCENDING
+        )
+        tl.store(out_index_ptr + offset, sorted_index_val, mask=mask)
+    if IS_FLOAT:
+        # This value selection is shared by the complete bitonic primal
+        # and the value-only specialization with a supplied order.
+        valid = mask & (sorted_index_val >= 0) & (sorted_index_val < N)
+        selected = tl.load(in_ptr + base + sorted_index_val, valid, other=0.0)
+        if REUSE_INDEX:
+            sorted_in_val = selected
+        else:
+            sorted_in_val = tl.where(valid, selected, sorted_in_val)
+    tl.store(out_ptr + offset, sorted_in_val, mask=mask)
 
 
 def sort(inp, dim=-1, descending=False):
