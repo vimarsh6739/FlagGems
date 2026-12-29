@@ -151,7 +151,8 @@ def test_rms_norm_empty_rows(monkeypatch):
 
     for name in (
         "rms_norm_kernel",
-        "rms_norm_grad_dx_kernel",
+        "_rms_saved",
+        "_rms_combined",
         "rms_norm_grad_dw_kernel",
     ):
         monkeypatch.setitem(flag_gems.rms_norm.__globals__, name, NoLaunch())
@@ -513,3 +514,27 @@ def test_rms_norm_negative_view(operand):
         assert got.device == inp.device and got.dtype == x.dtype
         assert got.shape == ref.shape
         utils.gems_assert_close(got.detach().cpu(), ref.detach(), x.dtype)
+
+
+@pytest.mark.rms_norm
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("width", [73, 4096])
+def test_rms_norm_vjp_tail(dtype, width):
+    eps = 0.005
+    x = torch.randn(13, width, device=flag_gems.device, dtype=dtype, requires_grad=True)
+    weight = torch.randn(width, device=x.device, dtype=dtype, requires_grad=True)
+    dy = torch.randn_like(x)
+    ref_x, ref_weight = (
+        v.detach().cpu().double().requires_grad_() for v in (x, weight)
+    )
+    # The pullback follows the real RMS norm, then rounds once.
+    normalized = torch.nn.functional.rms_norm(ref_x, (width,), eps=eps)
+    expected = normalized * ref_weight
+    y = flag_gems.rms_norm(x, [width], weight, eps)
+    for seed in (dy, torch.zeros_like(dy), dy):
+        grads = torch.autograd.grad(y, (x, weight), seed, retain_graph=True)
+        gold = torch.autograd.grad(
+            expected, (ref_x, ref_weight), seed.cpu().double(), retain_graph=True
+        )
+        for actual, reference in zip(grads, gold):
+            torch.testing.assert_close(actual.cpu(), reference.to(dtype))

@@ -18,6 +18,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.ops.sum import sum_dim
@@ -227,47 +228,51 @@ def rms_norm_grad_dx_loop_kernel(
         tl.store(DX + cols * dx_stride_c, dx, mask=mask)
 
 
-@libentry()
-@triton.jit(do_not_specialize=["eps"])
-def rms_norm_grad_dx_kernel(
-    X,  # pointer to the input
-    DY,
-    INV_RMS,  # pointer to inverse rms
-    DX,  # pointer to the output
-    W,  # pointer to the weights
-    dx_stride_r,
-    dx_stride_c,
-    x_stride_r,  # how much to increase the pointer when moving by 1 row
-    x_stride_c,  # how much to increase the pointer when moving by 1 col
-    N,  # number of columns in X
-    eps,  # epsilon to avoid division by zero
-    BLOCK_SIZE: tl.constexpr,
-):
-    cdtype: tl.constexpr = (
-        tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
-    )
-    pid = tl.program_id(0).to(tl.int64)
-    DX += pid * dx_stride_r
-    X += pid * x_stride_r
-    DY += pid * x_stride_r
-    INV_RMS += pid
+_rms_saved = vtc.autodiff(
+    rms_norm_kernel.jit_function,
+    zeroed_grad_args=("in_ptr", "w_ptr"),
+    saved_output_args=("INV_RMS",),
+    fast_math=True,
+)
+_rms_combined = vtc.autodiff(
+    rms_norm_kernel.jit_function,
+    zeroed_grad_args=("in_ptr", "w_ptr"),
+    fast_math=True,
+)
 
-    mask = tl.arange(0, BLOCK_SIZE) < N
-    cols = tl.arange(0, BLOCK_SIZE).to(tl.int64)
-    x = tl.load(X + cols * x_stride_c, mask, other=0.0).to(cdtype)
-    inv_rms = tl.load(INV_RMS).to(cdtype)
-    dy = tl.load(DY + cols * x_stride_c, mask, other=0.0).to(cdtype)
-    w = tl.load(W + tl.arange(0, BLOCK_SIZE), mask=mask, other=0.0)
 
-    dy = dy * w
-
-    normalized_buf = x * inv_rms
-    row_sum_stats = tl.sum(normalized_buf * dy, axis=0)
-
-    norm_val = normalized_buf / N
-    dx = (dy - norm_val * row_sum_stats) * inv_rms
-
-    tl.store(DX + cols * dx_stride_c, dx, mask=mask)
+def _rms_row_vjp(dy, x, inv_rms, w, rows, cols, eps, reuse):
+    # The shared weight gradient needs a wide accumulator. Changes to
+    # strides or pointer dtypes require combined reverse, even though the
+    # forward returns a statistic. No additional forward output is saved.
+    # The original backward normalizes and accumulates in opmath
+    # precision. Evaluate the same JIT function at the widened point
+    # rather than round the intermediate cotangent of x_normed.
+    if x.dtype in (torch.float16, torch.bfloat16):
+        x, dy = x.float(), dy.float()
+        reuse = False
+    if w.dtype in (torch.float16, torch.bfloat16):
+        w = w.float()
+        reuse = False
+    dx = torch.zeros_like(x)
+    dw = torch.zeros_like(w)
+    reverse = _rms_saved if reuse else _rms_combined
+    stats = inv_rms if reuse else torch.empty_like(inv_rms)
+    with torch_device_fn.device(x.device):
+        reverse[(rows,)](
+            vtc.DuplicatedNoNeed.from_seed(dy),
+            vtc.Const(stats),
+            vtc.Duplicated(x, dx),
+            vtc.Duplicated(w, dw),
+            cols,
+            1,
+            cols,
+            1,
+            cols,
+            eps,
+            triton.next_power_of_2(cols),
+        )
+    return dx, dw
 
 
 @libentry()
@@ -384,25 +389,22 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
+    reuse = x.is_contiguous() and not x.is_neg()
     x = dense_norm_operand(x)
     dy = dense_norm_operand(dy)
     weight = dense_norm_operand(weight)
     inv_rms = dense_norm_operand(inv_rms)
-    dx = torch.empty_like(x)
     if M == 0 or N == 0:
-        return dx, fill_scalar_(torch.empty_like(weight), 0)
+        return torch.empty_like(x), fill_scalar_(torch.empty_like(weight), 0)
+    if N <= 4096:
+        dx, dw = _rms_row_vjp(dy, x, inv_rms, weight, M, N, eps, reuse)
+        return dx.to(x.dtype), dw.to(weight.dtype)
 
+    dx = torch.empty_like(x)
     with torch_device_fn.device(x.device):
-        if N <= 4096:
-            BLOCK_SIZE = triton.next_power_of_2(N)
-            rms_norm_grad_dx_kernel[M,](
-                x, dy, inv_rms, dx, weight, N, 1, N, 1, N, eps, BLOCK_SIZE
-            )
-        else:
-            BLOCK_SIZE = 1024
-            rms_norm_grad_dx_loop_kernel[M,](
-                x, dy, inv_rms, dx, weight, N, 1, N, 1, N, eps, BLOCK_SIZE
-            )
+        rms_norm_grad_dx_loop_kernel[M,](
+            x, dy, inv_rms, dx, weight, N, 1, N, 1, N, eps, 1024
+        )
 
     ROW_BLOCK_SIZE = 16
     COL_BLOCK_SIZE = 256
