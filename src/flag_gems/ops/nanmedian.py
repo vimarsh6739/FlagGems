@@ -28,7 +28,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.kernel_utils import copy_tensor
-from flag_gems.utils.limits import get_dtype_max, get_dtype_min
+from flag_gems.utils.limits import get_dtype_max
 from flag_gems.utils.shape_utils import c_contiguous_stride
 from flag_gems.utils.vtc import pack_operand
 
@@ -263,7 +263,13 @@ def _tie_backward(grad_out, values, indices, inp, input_shape, dim, keepdim):
 def _nanmedian_entry(inp, n):
     if n <= MAX_BLOCK_N and inp.dtype != torch.float64:
         return nanmedian_select_kernel
-
+    if (
+        MAX_BLOCK_N < n <= LONG_RADIX_REDUCTION_N
+        and IS_NVIDIA_BACKEND
+        and inp.is_cuda
+        and inp.dtype in RADIX_SELECT_DTYPES
+    ):
+        return nanmedian_radix_select_kernel
     return None
 
 
@@ -300,7 +306,24 @@ def _nanmedian_reverse(g, inp, dim, *, indices=None, value=None):
         reverse = vtc.autodiff(
             entry.jit_function, fast_math=True, zeroed_grad_args=("inp",)
         )
-        reverse[(m,)](*args, triton.next_power_of_2(n), inp.is_cuda, *options)
+        if entry is nanmedian_radix_select_kernel:
+            block = _radix_block_n(inp, n)
+            histogram = CUDA_SUPPORTS_MASKED_HISTOGRAM and n == triton.next_power_of_2(
+                n
+            )
+            bits = _radix_bits(inp, n) if histogram else RADIX_BITS
+            reverse[(m,)](
+                *args,
+                block,
+                bits,
+                inp.is_cuda,
+                histogram,
+                *options,
+                num_warps=4 if block <= 512 else 8,
+                num_stages=1,
+            )
+        else:
+            reverse[(m,)](*args, triton.next_power_of_2(n), inp.is_cuda, *options)
         if not global_reduce and dim != inp.ndim - 1:
             shape = (*inp.shape[:dim], *inp.shape[dim + 1 :], n)
             dx = pack_operand(dx.reshape(shape).movedim(-1, dim))
@@ -705,34 +728,76 @@ def nanmedian_radix_select_kernel(
     RADIX_BITS_: tl.constexpr,
     USE_ISNAN: tl.constexpr,
     USE_HISTOGRAM: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
+    GLOBAL_BLOCK: tl.constexpr = 0,
+    saved=None,
 ):
     pid = tle.program_id(0)
-    offsets = tl.arange(0, BLOCK_N)
-    dtype = inp.dtype.element_ty
-    nbits: tl.constexpr = dtype.primitive_bitwidth
-    utype = tl.dtype(f"uint{nbits}")
-    radix_size: tl.constexpr = 1 << RADIX_BITS_
-    radix_mask: tl.constexpr = radix_size - 1
-    radix_bins = tl.arange(0, radix_size)
+    if saved is not None:
+        value = tl.load(saved + pid)
+    elif REUSE_INDEX:
+        loc = tl.load(out_indices + pid)
+        value = tl.load(inp + pid * N + loc)
+    else:
+        offsets = tl.arange(0, BLOCK_N)
+        dtype = inp.dtype.element_ty
+        nbits: tl.constexpr = dtype.primitive_bitwidth
+        utype = tl.dtype(f"uint{nbits}")
+        radix_size: tl.constexpr = 1 << RADIX_BITS_
+        radix_mask: tl.constexpr = radix_size - 1
+        radix_bins = tl.arange(0, radix_size)
 
-    valid_count = tl.full((), 0, dtype=tl.int32)
-    for start in tl.range(0, N, BLOCK_N):
-        cols = start + offsets
-        mask = cols < N
-        vals = tl.load(inp + pid * N + cols, mask=mask, other=0.0)
-        if dtype.is_floating():
-            valid = mask & _is_not_nan(vals, USE_ISNAN)
-        else:
-            valid = mask
-        valid_count += tl.sum(valid.to(tl.int32), axis=0)
+        valid_count = tl.full((), 0, dtype=tl.int32)
+        for start in tl.range(0, N, BLOCK_N):
+            cols = start + offsets
+            mask = cols < N
+            vals = tl.load(inp + pid * N + cols, mask=mask, other=0.0)
+            if dtype.is_floating():
+                valid = mask & _is_not_nan(vals, USE_ISNAN)
+            else:
+                valid = mask
+            valid_count += tl.sum(valid.to(tl.int32), axis=0)
 
-    k_to_find = (valid_count + 1) // 2
-    desired = tl.full((), 0, dtype=utype)
-    desired_mask = tl.full((), 0, dtype=utype)
-    radix_mask_val = tl.full((), radix_mask, dtype=utype)
+        k_to_find = (valid_count + 1) // 2
+        desired = tl.full((), 0, dtype=utype)
+        desired_mask = tl.full((), 0, dtype=utype)
+        radix_mask_val = tl.full((), radix_mask, dtype=utype)
 
-    for digit_pos in tl.static_range(nbits - RADIX_BITS_, -1, -RADIX_BITS_):
-        counts = tl.zeros((radix_size,), dtype=tl.int32)
+        for digit_pos in tl.static_range(nbits - RADIX_BITS_, -1, -RADIX_BITS_):
+            counts = tl.zeros((radix_size,), dtype=tl.int32)
+            for start in tl.range(0, N, BLOCK_N):
+                cols = start + offsets
+                mask = cols < N
+                vals = tl.load(inp + pid * N + cols, mask=mask, other=0.0)
+                if dtype.is_floating():
+                    valid = mask & _is_not_nan(vals, USE_ISNAN)
+                else:
+                    valid = mask
+                keys = _to_order_key(vals, valid)
+                matches = (keys & desired_mask) == desired
+                digit = ((keys >> digit_pos) & radix_mask_val).to(tl.int32)
+                active = valid & matches
+                if USE_HISTOGRAM:
+                    counts += tl.histogram(digit, radix_size, active)
+                else:
+                    for radix_bin in tl.static_range(0, radix_size):
+                        bin_count = tl.sum(
+                            (active & (digit == radix_bin)).to(tl.int32), axis=0
+                        )
+                        counts += tl.where(radix_bins == radix_bin, bin_count, 0)
+
+            cumsum = tl.cumsum(counts, axis=0)
+            prev = cumsum - counts
+            take = (cumsum >= k_to_find) & (prev < k_to_find)
+            selected_bin = tl.min(tl.where(take, radix_bins, radix_size - 1), axis=0)
+            counts_before = tl.max(tl.where(take, prev, 0), axis=0)
+
+            selected_bin = selected_bin.to(utype)
+            desired = desired | (selected_bin << digit_pos)
+            desired_mask = desired_mask | (radix_mask_val << digit_pos)
+            k_to_find = k_to_find - counts_before
+
+        result_idx = tl.full((), N, dtype=tl.int32)
         for start in tl.range(0, N, BLOCK_N):
             cols = start + offsets
             mask = cols < N
@@ -742,57 +807,16 @@ def nanmedian_radix_select_kernel(
             else:
                 valid = mask
             keys = _to_order_key(vals, valid)
-            matches = (keys & desired_mask) == desired
-            digit = ((keys >> digit_pos) & radix_mask_val).to(tl.int32)
-            active = valid & matches
-            if USE_HISTOGRAM:
-                counts += tl.histogram(digit, radix_size, active)
-            else:
-                for radix_bin in tl.static_range(0, radix_size):
-                    bin_count = tl.sum(
-                        (active & (digit == radix_bin)).to(tl.int32), axis=0
-                    )
-                    counts += tl.where(radix_bins == radix_bin, bin_count, 0)
+            local_idx = tl.min(tl.where(valid & (keys == desired), cols, N), axis=0)
+            result_idx = tl.where(local_idx < result_idx, local_idx, result_idx)
 
-        cumsum = tl.cumsum(counts, axis=0)
-        prev = cumsum - counts
-        take = (cumsum >= k_to_find) & (prev < k_to_find)
-        selected_bin = tl.min(tl.where(take, radix_bins, radix_size - 1), axis=0)
-        counts_before = tl.max(tl.where(take, prev, 0), axis=0)
-
-        selected_bin = selected_bin.to(utype)
-        desired = desired | (selected_bin << digit_pos)
-        desired_mask = desired_mask | (radix_mask_val << digit_pos)
-        k_to_find = k_to_find - counts_before
-
-    result_idx = tl.full((), N, dtype=tl.int32)
-    for start in tl.range(0, N, BLOCK_N):
-        cols = start + offsets
-        mask = cols < N
-        vals = tl.load(inp + pid * N + cols, mask=mask, other=0.0)
         if dtype.is_floating():
-            valid = mask & _is_not_nan(vals, USE_ISNAN)
-        else:
-            valid = mask
-        keys = _to_order_key(vals, valid)
-        local_idx = tl.min(tl.where(valid & (keys == desired), cols, N), axis=0)
-        result_idx = tl.where(local_idx < result_idx, local_idx, result_idx)
-
-    if dtype.is_floating():
-        fallback_value = _get_finfo_val(dtype, return_max=False)
-    else:
-        fallback_value = get_dtype_min(dtype)
-    result_val = tl.load(
-        inp + pid * N + result_idx, mask=valid_count > 0, other=fallback_value
-    )
-
-    if dtype.is_floating():
-        all_nan = valid_count == 0
-        result_val = tl.where(all_nan, float("nan"), result_val)
-        result_idx = tl.where(all_nan, 0, result_idx)
-
-    tl.store(out_values + pid, result_val)
-    tl.store(out_indices + pid, result_idx)
+            result_idx = tl.where(valid_count == 0, 0, result_idx)
+        tl.store(out_indices + pid, result_idx)
+        value = tl.load(inp + pid * N + result_idx)
+    if GLOBAL_BLOCK:
+        value = _median_representative(inp + pid * N, value, N, GLOBAL_BLOCK)
+    tl.store(out_values + pid, value)
 
 
 @libentry()
@@ -1100,7 +1124,9 @@ def _nanmedian_kthvalue_fallback(inp, M, N):
         return NanMedian(values=values, indices=indices)
 
 
-def _launch_radix_select(inp, values, indices, M, N, *, use_histogram=False):
+def _launch_radix_select(
+    inp, values, indices, M, N, *, use_histogram=False, global_block=0
+):
     block_n = _radix_block_n(inp, N)
     num_warps = 4 if block_n <= 512 else 8
     with torch_device_fn.device(inp.device):
@@ -1114,6 +1140,7 @@ def _launch_radix_select(inp, values, indices, M, N, *, use_histogram=False):
             _radix_bits(inp, N) if use_histogram else RADIX_BITS,
             inp.is_cuda,
             use_histogram,
+            GLOBAL_BLOCK=global_block,
             num_warps=num_warps,
             num_stages=1,
         )
@@ -1199,7 +1226,13 @@ def _nanmedian_dim_impl(
             row_selector(inp, flat_values, flat_indices, M, N)
         elif use_radix_select:
             _launch_radix_select(
-                inp, flat_values, flat_indices, M, N, use_histogram=use_cuda_histogram
+                inp,
+                flat_values,
+                flat_indices,
+                M,
+                N,
+                use_histogram=use_cuda_histogram,
+                global_block=global_block,
             )
         else:
             block_n = triton.next_power_of_2(N)

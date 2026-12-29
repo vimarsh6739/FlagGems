@@ -482,7 +482,7 @@ def _restore_registrar_state():
 
 
 @pytest.mark.nanmedian_backward
-@pytest.mark.parametrize("n", [31])
+@pytest.mark.parametrize("n", [31, 137, 256])
 @pytest.mark.parametrize("axis", [None, 1, 2])
 def test_vtc_nanmedian(n, axis):
     from importlib import import_module
