@@ -360,3 +360,42 @@ def test_te_rmsnorm_bwd_vs_te(shape, dtype, zero_centered_gamma):
 
     utils.gems_assert_close(res_dx, te_dx, dtype)
     utils.gems_assert_close(res_dgamma, te_dgamma, dtype)
+
+
+@pytest.mark.parametrize("shape", [(2, 3, 97)])
+@pytest.mark.parametrize("centered", [False, True])
+def test_vtc_te_rmsnorm(shape, centered):
+    from flag_gems.ops.te_rmsnorm import te_rmsnorm_bwd_vtc, te_rmsnorm_fwd
+
+    torch.manual_seed(816)
+    x = torch.randn(*shape, device=flag_gems.device)
+    weight = torch.randn(shape[-1], device=x.device)
+    before = x.clone(), weight.clone()
+    seed = torch.randn_like(x)
+    old = seed.clone()
+    eps = 0.007
+    prealloc = torch.empty_like(x)
+    y, amax, rs = te_rmsnorm_fwd(
+        x, weight, eps, ln_out=prealloc, zero_centered_gamma=centered
+    )
+    assert y is prealloc and amax is None
+    s0 = rs.clone()
+    a, b = [t.cpu().double().requires_grad_() for t in before]
+    r = (a.square().mean(-1, keepdim=True) + eps).rsqrt()
+    z = a * r * (b + int(centered))
+    gold = torch.autograd.grad(z, (a, b), seed.cpu().double())
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=1e-5, atol=2e-6)
+    torch.testing.assert_close(rs.cpu(), r.flatten().float())
+    for g in (seed, torch.zeros_like(seed), seed):
+        grads = te_rmsnorm_bwd_vtc(
+            g, x, rs, weight, zero_centered_gamma=centered, eps=eps
+        )
+        for grad, want in zip(grads, gold):
+            if g is seed:
+                delta = grad.cpu().double() - want
+                assert delta.norm() <= 3e-6 * want.norm()
+                assert delta.abs().max() <= 1e-5 * want.abs().max()
+            else:
+                assert not torch.count_nonzero(grad)
+    assert torch.equal(seed, old) and torch.equal(rs, s0)
+    assert torch.equal(x, before[0]) and torch.equal(weight, before[1])

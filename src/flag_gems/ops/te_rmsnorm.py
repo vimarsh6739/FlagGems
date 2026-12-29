@@ -37,6 +37,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -632,3 +633,56 @@ def te_rmsnorm_bwd(
     dx = dx.view(*original_shape)
 
     return dx, dgamma
+
+
+def te_rmsnorm_bwd_vtc(
+    dz, x, rsigma, gamma, sm_margin=0, zero_centered_gamma=False, *, eps
+):
+    """Differentiate the original TE forward at its actual epsilon.
+
+    TE does not carry epsilon in its backward ABI. Keep the original
+    function and give this explicit entry the scalar from the forward.
+    VTC can use the statistic or recompute it from the same arguments.
+    """
+    n = gamma.numel()
+    rows = x.numel() // n
+    if not rows:
+        return torch.empty_like(x), torch.zeros_like(gamma)
+
+    def wide(t):
+        return t.float() if t.dtype in (torch.float16, torch.bfloat16) else t
+
+    point = wide(x.contiguous().view(-1, n))
+    scale = wide(gamma.contiguous())
+    seed = wide(dz.contiguous().view(-1, n))
+    dx, dw = torch.zeros_like(point), torch.zeros_like(scale)
+    if n <= 65536 // x.element_size():
+        kernel = rmsnorm_fwd_kernel
+        args = (n, 1, n, 1, n, eps, zero_centered_gamma, triton.next_power_of_2(n))
+    else:
+        raise NotImplementedError("Generated loop RMSNorm is not supported")
+    # Match the input/weight precision and row layout of the actual
+    # primal before providing its write-only result as a saved output.
+    reuse = (
+        x.is_contiguous()
+        and x.dtype == point.dtype
+        and gamma.dtype == scale.dtype
+        and dz.dtype == x.dtype
+        and x.dtype == rsigma.dtype
+    )
+    reverse = vtc.autodiff(
+        kernel.jit_function,
+        fast_math=True,
+        zeroed_grad_args=("in_ptr", "weight_ptr"),
+        saved_output_args=("rsigma_ptr",) if reuse else (),
+    )
+    stat = rsigma.contiguous() if reuse else torch.empty_like(rsigma)
+    with torch_device_fn.device(x.device):
+        reverse[(rows,)](
+            vtc.DuplicatedNoNeed.from_seed(seed),
+            vtc.Const(stat),
+            vtc.Duplicated(point, dx),
+            vtc.Duplicated(scale, dw),
+            *args,
+        )
+    return dx.to(x.dtype).view_as(x), dw.to(gamma.dtype)
