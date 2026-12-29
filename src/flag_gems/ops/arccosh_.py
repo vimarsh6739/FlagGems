@@ -364,3 +364,10 @@ def arccosh_(A):
         return A
     _launch_strided(A, spec)
     return A
+
+
+def rank_vjp(grad, x):
+    """Reverse the rank-generic fallback with a distinct output seed."""
+    from flag_gems.utils.vtc import pointwise_vjp
+
+    return pointwise_vjp(arccosh_func, grad, x)[0]
