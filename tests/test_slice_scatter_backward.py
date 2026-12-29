@@ -480,7 +480,9 @@ def test_output_inplace_mutation_then_backward(dtype, layout):
         utils.gems_assert_equal(a, utils.to_reference(b))
 
 
-@pytest.mark.parametrize("layout", ["dense", "expanded", "transpose", "offset"])
+@pytest.mark.parametrize(
+    "layout", ["dense", "expanded", "transpose", "offset", "irregular"]
+)
 @pytest.mark.parametrize("active", [(0,), (1,), (0, 1)])
 def test_vtc_slice_scatter(layout, active):
     from flag_gems.ops.slice_scatter import slice_scatter_vtc

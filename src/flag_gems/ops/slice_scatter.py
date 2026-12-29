@@ -23,6 +23,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 from flag_gems.utils.vtc_outer import product_launch
+from flag_gems.utils.vtc_stripe import reverse_stripe
 
 logger = logging.getLogger(__name__)
 
@@ -380,7 +381,11 @@ class _SliceScatterVTC(torch.autograd.Function):
         ctx.preserve = has_internal_overlapping(inp) != MemOverlap.Yes
         ctx.order = _storage_order(inp) if ctx.preserve else ()
         if ctx.order is None:
-            raise NotImplementedError("Expected a single slice kernel")
+            ctx.layout = (
+                y.untyped_storage().nbytes() // y.element_size(),
+                y.stride(),
+                y.storage_offset(),
+            )
         return y
 
     @staticmethod
@@ -389,7 +394,17 @@ class _SliceScatterVTC(torch.autograd.Function):
         needs = ctx.needs_input_grad[1:]
         src = grad.new_zeros(ctx.shape)
         with torch_device_fn.device(grad.device):
-
+            if ctx.order is None:
+                dx, ds = reverse_stripe(
+                    assign_kernel,
+                    _copy_storage,
+                    ctx.layout,
+                    (dim, start, step),
+                    src,
+                    grad,
+                    needs,
+                )
+                return None, dx, ds
             # Use the original logical slice with independent locations
             # for all entries, including expanded inputs and source views.
             point = grad.new_zeros(grad.shape)
