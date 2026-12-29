@@ -260,7 +260,10 @@ def test_addcdiv_backward_fused_kernel_count():
     ]
     backward = [(name, count) for name, count in launches if "addcdiv" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
-    assert sum(count for _, count in launches) == 1, launches
+    # One primal evaluation point and three fresh input shadows.
+    fills = [n for key, n in launches if "FillFunctor" in key or "Memset" in key]
+    assert sum(fills) == 4, launches
+    assert sum(count for _, count in launches) == 5, launches
 
 
 @pytest.mark.addcdiv_backward
@@ -280,3 +283,22 @@ def test_addcdiv_backward_fp64_denominator(magnitude):
     )
     torch.testing.assert_close(actual1, expected1, rtol=1e-14, atol=0)
     torch.testing.assert_close(actual2, expected2, rtol=1e-14, atol=0)
+
+
+@pytest.mark.addcdiv_backward
+def test_addcdiv_backward_opmath():
+    # Keep the separate test of ATen's layer-by-layer BF16 rounding.
+    # Here compare all three contributions with a single final rounding.
+    xs = (
+        torch.zeros((2, 3), device=flag_gems.device, dtype=torch.bfloat16),
+        torch.ones((2, 3), device=flag_gems.device, dtype=torch.bfloat16),
+        torch.full((2, 3), 0.703125, device=flag_gems.device, dtype=torch.bfloat16),
+    )
+    ref = tuple(x.cpu().double().requires_grad_() for x in xs)
+    seed = torch.full_like(xs[0], 1.5)
+    expected = torch.autograd.grad(
+        torch.addcdiv(*ref, value=0.5), ref, seed.cpu().double()
+    )
+    actual = flag_gems.addcdiv_backward(seed, *xs[1:], value=0.5)
+    for grad, oracle in zip(actual, expected):
+        torch.testing.assert_close(grad.cpu(), oracle.bfloat16(), rtol=0, atol=0)
