@@ -40,3 +40,29 @@ def test_special_log_softmax_large_n(dtype):
     ref_out = torch.special.log_softmax(ref_x, dim=1)
     res_out = flag_gems.special_log_softmax(x, dim=1)
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.special_log_softmax
+@pytest.mark.parametrize(
+    "shape,dim", [((5, 71), 1), ((3, 5, 7), 1), ((71,), 0), ((3, 0), 1)]
+)
+def test_vtc_special_log_softmax(shape, dim):
+    x = torch.randn(*shape, device=flag_gems.device)
+    if x.ndim == 2:
+        x = x.T.contiguous().T
+    x.requires_grad_()
+    before = x.clone()
+    point = x.detach().cpu().double().requires_grad_()
+    expected = torch.log_softmax(point, dim)
+    y = flag_gems.special_log_softmax(x, dim)
+    torch.testing.assert_close(y.cpu().double(), expected, rtol=4e-6, atol=1e-6)
+    g = torch.randn_like(x)
+    for seed in (g, torch.zeros_like(g), g, -g):
+        old = seed.clone()
+        (dx,) = torch.autograd.grad(y, x, seed, retain_graph=True)
+        (ref,) = torch.autograd.grad(
+            expected, point, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(dx.cpu().double(), ref, atol=1e-5, rtol=1e-5)
+        assert torch.equal(x, before)
+        assert torch.equal(seed, old)

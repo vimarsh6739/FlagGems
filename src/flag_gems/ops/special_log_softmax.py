@@ -34,18 +34,19 @@ def small_n_log_softmax_kernel(
     input_ptr,
     M,
     N,
-    stride_m,
+    K,
     BLOCK_N: tl.constexpr,
 ):
     """Kernel for small N (N <= 1024): single warp, single pass scan."""
     row_id = tl.program_id(0)
     col_offsets = tl.arange(0, BLOCK_N)
     mask = col_offsets < N
+    # A task is one (outer,inner) coordinate in a contiguous M x N x K
+    # view. The original row-stride shortcut only covered K == 1.
+    offset = (row_id // K) * N * K + row_id % K + col_offsets * K
 
     # Load the entire row in one go
-    row = tl.load(
-        input_ptr + row_id * stride_m + col_offsets, mask=mask, other=-float("inf")
-    ).to(tl.float32)
+    row = tl.load(input_ptr + offset, mask=mask, other=-float("inf")).to(tl.float32)
 
     # Single pass: compute max, then exp and sum
     row_max = tl.max(row, axis=0)
@@ -56,7 +57,7 @@ def small_n_log_softmax_kernel(
     out = row_shifted - log_sum
 
     # Store result
-    tl.store(output_ptr + row_id * stride_m + col_offsets, out, mask=mask)
+    tl.store(output_ptr + offset, out, mask=mask)
 
 
 @libentry()
@@ -108,7 +109,7 @@ def large_n_log_softmax_kernel(
         tl.store(output_ptr + offset, o, mask=mask)
 
 
-def special_log_softmax(self, dim, dtype=None):
+def _forward(self, dim, dtype, ctx=None):
     logger.debug("GEMS SPECIAL_LOG_SOFTMAX")
 
     assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
@@ -127,6 +128,8 @@ def special_log_softmax(self, dim, dtype=None):
 
     dtype = inp.dtype
     out = torch.empty_like(inp, dtype=dtype)
+    if not inp.numel():
+        return out
     K = inp.numel() // M // N
 
     # Dual-path: small N uses single-warp kernel, large N uses two-pass kernel
@@ -140,27 +143,58 @@ def special_log_softmax(self, dim, dtype=None):
             # Get the stride of dimension that's one step after the reduction dim
             # For contiguous tensor, this is inp.stride(dim - 1) when dim > 0
             # For dim=1, this is inp.stride(0) = shape[1]
-            row_stride = inp.stride(dim - 1) if dim > 0 else inp.stride(inp.ndim - 1)
-            small_n_log_softmax_kernel[grid](
-                out,
-                inp,
-                M,
-                N,
-                row_stride,
-                BLOCK_N=BLOCK_N,
-            )
+            fn = small_n_log_softmax_kernel
+            _, selected = fn[grid](out, inp, M, N, K, BLOCK_N=BLOCK_N)
+            meta = dict(selected)
+            meta["BLOCK_N"] = BLOCK_N
         else:
             # Large N: two-pass online softmax kernel with autotune
             grid = lambda meta: (
                 triton.cdiv(M, meta["BLOCK_M"]),
                 K,
             )
-            large_n_log_softmax_kernel[grid](
-                out,
-                inp,
-                M,
-                N,
-                K,
-            )
-
+            fn = large_n_log_softmax_kernel
+            _, meta = fn[grid](out, inp, M, N, K)
+            grid = grid(meta)
+        if ctx is not None:
+            ctx.launch = (fn.jit_function, grid, (M, N, K), meta)
     return out
+
+
+class _SpecialLogSoftmax(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, dim, dtype):
+        y = _forward(x, dim, dtype, ctx)
+        ctx.save_for_backward(x, y)
+        return y
+
+    @staticmethod
+    def backward(ctx, g):
+        import vtc
+
+        from flag_gems.utils.reduction_helpers import contiguous_cast
+        from flag_gems.utils.vtc_softmax import _pullback
+
+        x, y = ctx.saved_tensors
+        if not x.numel():
+            return torch.empty_like(x), None, None
+        fn, grid, dims, meta = ctx.launch
+        point = contiguous_cast(x.resolve_neg(), y.dtype)
+        seed = g.resolve_neg().contiguous()
+        if any(
+            seed.untyped_storage().data_ptr() == t.untyped_storage().data_ptr()
+            for t in (point, y)
+        ):
+            seed = seed.clone()
+        dx = torch.zeros_like(point)
+        with torch_device_fn.device(x.device):
+            _pullback(fn)[grid](
+                vtc.Duplicated(y, seed), vtc.Duplicated(point, dx), *dims, **meta
+            )
+        return contiguous_cast(dx, x.dtype), None, None
+
+
+def special_log_softmax(self, dim, dtype=None):
+    if self.requires_grad and torch.is_grad_enabled() and self.shape[dim] <= 1024:
+        return _SpecialLogSoftmax.apply(self, dim, dtype)
+    return _forward(self, dim, dtype)
