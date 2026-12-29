@@ -629,10 +629,12 @@ def _mean_dim_comm(ctx, inp, dim, keepdim, *, dtype, out=None):
             fill_scalar_(out, float("nan"))
             return out if keepdim else out.squeeze(dim=dim)
 
+        if ctx is not None:
+            ctx.axes = list(dim)
         inp = compress_dims(inp, dim)
         grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
         with torch_device_fn.device(inp.device):
-            mean_dim_kernel[grid](inp, out, M, N)
+            launch_reduction(ctx, mean_dim_kernel, grid, inp, out, M, N)
         if not keepdim:
             out = out.squeeze(dim=dim)
         return out
@@ -870,7 +872,6 @@ class _MeanDimFunction(torch.autograd.Function):
         ctx.input_dtype = inp.dtype
         ctx.launch = None
         ctx.full = dim is None or dim == [] or dim == () or inp.ndim == 0
-        ctx.dims = _normalize_mean_dims(dim, inp.ndim) if inp.ndim else []
         with torch.no_grad():
             return _mean_dim_comm(ctx, inp, dim, keepdim, dtype=dtype)
 
@@ -892,12 +893,7 @@ class _MeanDimFunction(torch.autograd.Function):
                 None,
                 None,
             )
-        if ctx.launch is not None:
-            return dim_reduction_vjp(ctx, grad_output), None, None, None
-        grad_input = _mean_backward(
-            grad_output, ctx.input_shape, ctx.input_dtype, ctx.dims
-        )
-        return grad_input, None, None, None
+        return dim_reduction_vjp(ctx, grad_output), None, None, None
 
 
 def mean_dim(inp, dim=None, keepdim=False, *, dtype=None):
