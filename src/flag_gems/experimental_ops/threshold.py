@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import unary_vjp
+
 
 @triton.jit
 def threshold_kernel(
@@ -112,3 +114,10 @@ def threshold_out(input: torch.Tensor, threshold, value, out: torch.Tensor):
     if y is not out:
         out.copy_(y)
     return out
+
+
+def primal_vjp(grad, x, threshold, value):
+    """Differentiate the contiguous CUDA specialization at x."""
+    return unary_vjp(
+        threshold_kernel, grad, x, *_coerce_scalars_for_dtype(x.dtype, threshold, value)
+    )
