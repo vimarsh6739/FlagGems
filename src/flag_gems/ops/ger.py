@@ -50,7 +50,6 @@ _FP8_DTYPES = (
 
 _BLOCK_M = 64
 _BLOCK_N = 64
-_BLOCK_R = 128
 
 
 @triton.jit
@@ -145,74 +144,6 @@ def _ger_complex64_kernel(
     tl.store(o_ptrs + 1, im, mask=mask)
 
 
-@triton.jit
-def _ger_bwd_a_c64(
-    g_ptr,
-    b_ptr,
-    o_ptr,
-    M,
-    N,
-    sgm,
-    sgn,
-    sb,
-    BLOCK_M: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-):
-    """dself[i] = sum_j g[i, j] * conj(vec2[j])  (complex64, float views)."""
-    pid = tl.program_id(0)
-    offs_m = pid * BLOCK_M + tl.arange(0, BLOCK_M)
-    mask_m = offs_m < M
-    acc_re = tl.zeros((BLOCK_M,), dtype=tl.float32)
-    acc_im = tl.zeros((BLOCK_M,), dtype=tl.float32)
-    for r0 in range(0, N, BLOCK_R):
-        offs_r = r0 + tl.arange(0, BLOCK_R)
-        mask_r = offs_r < N
-        base = offs_m[:, None] * sgm + offs_r[None, :] * sgn
-        mask = mask_m[:, None] & mask_r[None, :]
-        gr = tl.load(g_ptr + base, mask=mask, other=0.0)
-        gi = tl.load(g_ptr + base + 1, mask=mask, other=0.0)
-        br = tl.load(b_ptr + offs_r * sb, mask=mask_r, other=0.0)
-        bi = tl.load(b_ptr + offs_r * sb + 1, mask=mask_r, other=0.0)
-        acc_re += tl.sum(gr * br[None, :] + gi * bi[None, :], axis=1)
-        acc_im += tl.sum(gi * br[None, :] - gr * bi[None, :], axis=1)
-    tl.store(o_ptr + offs_m * 2, acc_re, mask=mask_m)
-    tl.store(o_ptr + offs_m * 2 + 1, acc_im, mask=mask_m)
-
-
-@triton.jit
-def _ger_bwd_b_c64(
-    g_ptr,
-    a_ptr,
-    o_ptr,
-    M,
-    N,
-    sgm,
-    sgn,
-    sa,
-    BLOCK_N: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-):
-    """dvec2[j] = sum_i g[i, j] * conj(self[i])  (complex64, float views)."""
-    pid = tl.program_id(0)
-    offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
-    mask_n = offs_n < N
-    acc_re = tl.zeros((BLOCK_N,), dtype=tl.float32)
-    acc_im = tl.zeros((BLOCK_N,), dtype=tl.float32)
-    for r0 in range(0, M, BLOCK_R):
-        offs_r = r0 + tl.arange(0, BLOCK_R)
-        mask_r = offs_r < M
-        base = offs_r[:, None] * sgm + offs_n[None, :] * sgn
-        mask = mask_r[:, None] & mask_n[None, :]
-        gr = tl.load(g_ptr + base, mask=mask, other=0.0)
-        gi = tl.load(g_ptr + base + 1, mask=mask, other=0.0)
-        ar = tl.load(a_ptr + offs_r * sa, mask=mask_r, other=0.0)
-        ai = tl.load(a_ptr + offs_r * sa + 1, mask=mask_r, other=0.0)
-        acc_re += tl.sum(gr * ar[:, None] + gi * ai[:, None], axis=0)
-        acc_im += tl.sum(gi * ar[:, None] - gr * ai[:, None], axis=0)
-    tl.store(o_ptr + offs_n * 2, acc_re, mask=mask_n)
-    tl.store(o_ptr + offs_n * 2 + 1, acc_im, mask=mask_n)
-
-
 def _forward_config(itemsize, M, N):
     """Shape-aware tile geometry for the real-dtype forward kernel.
 
@@ -233,10 +164,13 @@ def _launch(a, b, out, *, needs=None):
     N = b.shape[0]
     if out.is_complex():
         grid = (triton.cdiv(M, _BLOCK_M), triton.cdiv(N, _BLOCK_N))
-        av = torch.view_as_real(a)
-        bv = torch.view_as_real(b)
+        av = torch.view_as_real(a.resolve_conj())
+        bv = torch.view_as_real(b.resolve_conj())
         ov = torch.view_as_real(out)
-        _ger_complex64_kernel[grid](
+        result = product_launch(
+            _ger_complex64_kernel,
+            grid,
+            needs,
             av,
             bv,
             ov,
@@ -249,6 +183,10 @@ def _launch(a, b, out, *, needs=None):
             BLOCK_M=_BLOCK_M,
             BLOCK_N=_BLOCK_N,
         )
+        if needs is not None:
+            return tuple(
+                torch.view_as_complex(g) if g is not None else None for g in result
+            )
     else:
         bm, bn, nw = _forward_config(a.element_size(), M, N)
         no_mask = (M % bm == 0) and (N % bn == 0)
@@ -281,42 +219,6 @@ def _launch(a, b, out, *, needs=None):
     return out
 
 
-def _backward(a, b, grad_out, da, db):
-    M = a.shape[0]
-    N = b.shape[0]
-    if a.is_complex():
-        gv = torch.view_as_real(grad_out)
-        av = torch.view_as_real(a)
-        bv = torch.view_as_real(b)
-        dav = torch.view_as_real(da)
-        dbv = torch.view_as_real(db)
-        _ger_bwd_a_c64[(triton.cdiv(M, _BLOCK_M),)](
-            gv,
-            bv,
-            dav,
-            M,
-            N,
-            gv.stride(0),
-            gv.stride(1),
-            bv.stride(0),
-            BLOCK_M=_BLOCK_M,
-            BLOCK_R=_BLOCK_R,
-        )
-        _ger_bwd_b_c64[(triton.cdiv(N, _BLOCK_M),)](
-            gv,
-            av,
-            dbv,
-            M,
-            N,
-            gv.stride(0),
-            gv.stride(1),
-            av.stride(0),
-            BLOCK_N=_BLOCK_M,
-            BLOCK_R=_BLOCK_R,
-        )
-    return da, db
-
-
 class _Ger(torch.autograd.Function):
     @staticmethod
     def forward(ctx, a, b):
@@ -330,20 +232,15 @@ class _Ger(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         a, b = ctx.saved_tensors
-        if not a.is_complex():
-            dtype = torch.float64 if a.dtype == torch.float64 else torch.float32
-            grads = _launch(
-                a.contiguous().to(dtype),
-                b.contiguous().to(dtype),
-                grad_out.resolve_neg().contiguous().to(dtype),
-                needs=ctx.needs_input_grad,
-            )
-            return tuple(g.to(a.dtype) if g is not None else None for g in grads)
-        da = torch.empty(a.shape, dtype=a.dtype, device=a.device)
-        db = torch.empty(b.shape, dtype=b.dtype, device=b.device)
-        g = grad_out.contiguous()
-        _backward(a, b, g, da, db)
-        return da, db
+        # Match the primal's interleaved real and imaginary layout.
+        # Complex autograd uses the real inner product with the seed.
+        dtype = torch.float32 if a.dtype in (torch.float16, torch.bfloat16) else a.dtype
+        x, y, g = (
+            t.resolve_conj().resolve_neg().contiguous().to(dtype)
+            for t in (a, b, grad_out)
+        )
+        grads = _launch(x, y, g, needs=ctx.needs_input_grad)
+        return tuple(dx.to(a.dtype) if dx is not None else None for dx in grads)
 
 
 def run(self, vec2, out=None):

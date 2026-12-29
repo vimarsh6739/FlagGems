@@ -490,7 +490,7 @@ def test_ger_non_tensor_operand():
 
 
 @pytest.mark.ger
-@pytest.mark.parametrize("dtype", [torch.float32])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
 @pytest.mark.parametrize("needs", [(True, True), (True, False), (False, True)])
 def test_ger_vtc_strided(dtype, needs):
     a, b = (
