@@ -128,3 +128,14 @@ def test_erf_backward_dispatch():
         lib._destroy()
 
     utils.gems_assert_close(res_grad, ref_grad_in, torch.float32)
+
+
+@pytest.mark.erf_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_erf_backward_fp64(dtype):
+    x = torch.linspace(-5, 5, 32771, device=flag_gems.device).to(dtype)
+    dy = torch.linspace(-1, 2, x.numel(), device=x.device).to(dtype)
+    ref = x.cpu().double().requires_grad_()
+    (dx,) = torch.autograd.grad(torch.erf(ref), ref, dy.cpu().double())
+    actual = flag_gems.erf_backward(dy, x).cpu().double()
+    assert (actual - dx).norm() / dx.norm() < torch.finfo(dtype).eps
