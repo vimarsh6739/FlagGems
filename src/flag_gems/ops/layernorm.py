@@ -770,7 +770,7 @@ def _layer_norm_forward(input, normalized_shape, weight, bias, eps, ctx=None):
         elif N <= 4096:
             TILE_N = triton.next_power_of_2(N)
             grid = (M, 1, 1)
-            layer_norm_persistent_kernel[grid](
+            launch = layer_norm_persistent_kernel[grid](
                 input,
                 y,
                 weight,
@@ -782,6 +782,13 @@ def _layer_norm_forward(input, normalized_shape, weight, bias, eps, ctx=None):
                 eps,
                 TILE_N,
             )
+            if ctx is not None:
+                ctx.launch = (
+                    layer_norm_persistent_kernel.jit_function,
+                    grid,
+                    (M, N, eps, TILE_N),
+                    launch[1],
+                )
         else:
             grid = (M, 1, 1)
             layer_norm_loop_kernel[grid](

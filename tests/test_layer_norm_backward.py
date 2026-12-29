@@ -795,7 +795,7 @@ def test_gcu300_backward_operand_layout(dtype, layout):
     utils.gems_assert_equal(device.cpu(), host)
 
 
-@pytest.mark.parametrize("shape", [(13, 73)])
+@pytest.mark.parametrize("shape", [(13, 73), (7, 513)])
 @pytest.mark.parametrize(
     "mask",
     [(True, True, True), (True, False, False), (False, True, True), (True, None, None)],
