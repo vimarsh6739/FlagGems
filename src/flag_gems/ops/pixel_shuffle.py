@@ -22,6 +22,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc_linear import linear_vjp
 
 
 @triton.jit
@@ -158,6 +159,31 @@ def make_pixel_plan(inp, factor, unshuffle):
     return backward
 
 
+def _shuffle_vjp(grad, shape, r):
+    # The logical input's gradient has independent coordinates even
+    # if the original view was expanded. The permutation is linear.
+    point = grad.new_zeros(shape)
+    if not point.numel():
+        return point
+    cout, hout, wout = grad.shape[-3:]
+    grid = (triton.cdiv(point.numel(), 1024),)
+    q = point.stride(-4) if len(shape) >= 4 else 0
+    return linear_vjp(
+        pixel_shuffle_kernel,
+        grid,
+        grad,
+        point,
+        point.numel(),
+        cout,
+        r,
+        hout,
+        wout,
+        q,
+        *point.stride()[-3:],
+        BLOCK_SIZE=1024,
+    )
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -277,11 +303,16 @@ class PixelShuffleFunction(torch.autograd.Function):
     def forward(ctx, input, upscale_factor):
         r = int(upscale_factor)
         output_shape = _output_shape(input, r)
-        ctx.pixel_plan = make_pixel_plan(input, r, False)
+        ctx.pixel_plan = make_pixel_plan(input, r, False) if input.ndim > 4 else None
+        ctx.shape, ctx.factor = tuple(input.shape), r
         output = torch.empty(output_shape, device=input.device, dtype=input.dtype)
         return _launch_shuffle(input, output, r)
 
     @staticmethod
     def backward(ctx, grad_output):
-        grad_input = ctx.pixel_plan(grad_output)
+        grad_input = (
+            ctx.pixel_plan(grad_output)
+            if ctx.pixel_plan
+            else _shuffle_vjp(grad_output, ctx.shape, ctx.factor)
+        )
         return (grad_input, None)

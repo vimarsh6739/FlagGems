@@ -446,3 +446,20 @@ def test_pixel_shuffle_input_mutation():
         x.add_(1)
     grad = torch.autograd.grad(y.sum(), x)[0]
     utils.gems_assert_equal(grad, utils.to_reference(torch.ones_like(x)))
+
+
+@pytest.mark.pixel_shuffle_backward
+@pytest.mark.parametrize("shape", [(12, 7, 9), (2, 12, 7, 9)])
+def test_pixel_shuffle_vtc_permutation(shape):
+    x = torch.randn(shape, device=flag_gems.device).transpose(-2, -1).requires_grad_()
+    a = x.detach().cpu().double().requires_grad_()
+    y = flag_gems.pixel_shuffle(x, 2)
+    gold = torch.nn.functional.pixel_shuffle(a, 2)
+    torch.testing.assert_close(y.cpu(), gold.float())
+    dy = torch.randn((*y.shape, 2), device=x.device)[..., 1]
+    before = dy.clone()
+    for g in (dy, torch.zeros_like(dy), dy):
+        (actual,) = torch.autograd.grad(y, x, g, retain_graph=True)
+        (expected,) = torch.autograd.grad(gold, a, g.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(actual.cpu(), expected.float())
+    assert torch.equal(before, dy)
