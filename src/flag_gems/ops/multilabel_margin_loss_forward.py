@@ -1089,6 +1089,22 @@ def _fused_row_vjp(seed, x, target, membership):
     return pack_operand(dx, x.dtype)
 
 
+def _rows_vjp(seed, rows, divisor, dtype):
+    point = seed.new_zeros(rows, dtype=dtype)
+    grad = torch.zeros_like(point)
+    fn = _reduce_rows_kernel.jit_function
+    reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("row_loss_ptr",))
+    reverse[(1,)](
+        vtc.Duplicated(point, grad),
+        vtc.DuplicatedNoNeed.from_seed(pack_operand(seed, dtype)),
+        rows,
+        float(divisor),
+        ACC_FP64=dtype == torch.float64,
+        BLOCK=256,
+    )
+    return grad
+
+
 def multilabel_margin_loss_forward_backward(
     grad_output: torch.Tensor,
     input: torch.Tensor,
@@ -1134,14 +1150,15 @@ def multilabel_margin_loss_forward_backward(
             "multilabel_margin_loss_forward_backward: expected one grad per row"
         )
 
-    if n_classes <= _FUSED_CLASS_LIMIT and (reduction == 0 or input.ndim <= 1):
+    if n_classes <= _FUSED_CLASS_LIMIT:
         with torch_device_fn.device(input.device):
-            return _fused_row_vjp(
-                grad_output.expand(rows) if grad_output.ndim == 0 else grad_output,
-                input,
-                target,
-                is_target,
-            )
+            seed = grad_output.resolve_neg()
+            dtype = torch.float64 if input.dtype == torch.float64 else torch.float32
+            if reduction and input.ndim > 1:
+                seed = _rows_vjp(seed, rows, rows if reduction == 1 else 1, dtype)
+            elif seed.ndim == 0:
+                seed = seed.expand(rows)
+            return _fused_row_vjp(seed, input, target, is_target)
     grad_input = torch.empty_like(input, memory_format=torch.preserve_format)
     xrs, xcs = _backward_strides(input)
     trs, tcs = _backward_strides(target)

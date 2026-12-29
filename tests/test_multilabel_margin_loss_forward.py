@@ -494,7 +494,7 @@ def test_multilabel_margin_loss_forward_backward_dtypes(dtype):
     flag_gems.vendor_name != "nvidia",
     reason="ProfilerActivity.CUDA is only available on NVIDIA hardware",
 )
-def test_multilabel_margin_loss_forward_backward_single_kernel():
+def test_multilabel_margin_loss_forward_backward_chain():
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
             "torch.profiler reports device_time_total == 0 for every GCU event, "
@@ -519,13 +519,11 @@ def test_multilabel_margin_loss_forward_backward_single_kernel():
         for event in prof.key_averages()
         if event.device_time_total > 0
     ]
-    backward = [
-        (name, count)
-        for name, count in launches
-        if "multilabel_margin_loss_forward_backward_kernel" in name
-    ]
-    assert len(backward) == 1 and backward[0][1] == 1, launches
-    assert sum(count for _, count in launches) == 1, launches
+    for name in ("revdiffe_reduce_rows_kernel", "revdiffe_fused_row_loss_kernel"):
+        assert sum(count for key, count in launches if name in key) == 1, launches
+    assert not any(
+        "multilabel_margin_loss_forward_backward_kernel" in key for key, _ in launches
+    )
 
 
 @pytest.mark.multilabel_margin_loss_forward
@@ -555,3 +553,15 @@ def test_vtc_row_loss(n):
         torch.testing.assert_close(got.cpu(), want.float(), rtol=3e-6, atol=1e-6)
         assert torch.equal(g, before)
         assert torch.equal(mask, saved)
+
+
+@pytest.mark.multilabel_margin_loss_forward
+@pytest.mark.parametrize("rows", [73, 517])
+def test_vtc_row_fold(rows):
+    from flag_gems.ops.multilabel_margin_loss_forward import _rows_vjp
+
+    seed = torch.tensor(-0.3125, device=flag_gems.device)
+    x = torch.randn(rows, dtype=torch.float64, requires_grad=True)
+    (want,) = torch.autograd.grad(x.mean(), x, seed.cpu().double())
+    got = _rows_vjp(seed, rows, rows, torch.float32)
+    torch.testing.assert_close(got.cpu(), want.float(), rtol=3e-6, atol=1e-8)
