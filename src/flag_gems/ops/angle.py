@@ -78,21 +78,19 @@ def angle_backward_kernel(
 
 
 def angle_backward(grad_output, inp):
-    """Compute the angle adjoint with one tiled Triton kernel."""
+    """Use the real VTC path or the separate complex angle schema."""
     logger.debug("GEMS ANGLE_BACKWARD")
     is_complex = inp.dtype in (torch.complex32, torch.complex64)
-    grad_input = torch.empty_like(inp)
-    if is_complex:
-        inp_real = inp.real
-        inp_imag = inp.imag
-        out_real = grad_input.real
-        out_imag = grad_input.imag
-    else:
-        inp_real = inp
-        inp_imag = inp
-        out_real = grad_input
-        out_imag = grad_input
+    if not is_complex:
+        from flag_gems.utils.vtc import pointwise_vjp
 
+        return pointwise_vjp(angle_float_and_int, grad_output, inp)[0]
+    # The separate complex angle_func uses an external atan2 call.
+    grad_input = torch.empty_like(inp)
+    inp_real = inp.real
+    inp_imag = inp.imag
+    out_real = grad_input.real
+    out_imag = grad_input.imag
     n_elements = inp.numel()
     # 256 elements balance occupancy and launch count for this pointwise adjoint.
     block_size = 256
@@ -105,10 +103,10 @@ def angle_backward(grad_output, inp):
             out_real,
             out_imag,
             n_elements,
-            SHAPE=tuple(inp.shape),
-            GRAD_STRIDES=tuple(grad_output.stride()),
-            INPUT_STRIDES=tuple(inp_real.stride()),
-            OUTPUT_STRIDES=tuple(out_real.stride()),
+            SHAPE=tl.constexpr(tuple(inp.shape)),
+            GRAD_STRIDES=tl.constexpr(tuple(grad_output.stride())),
+            INPUT_STRIDES=tl.constexpr(tuple(inp_real.stride())),
+            OUTPUT_STRIDES=tl.constexpr(tuple(out_real.stride())),
             IS_COMPLEX=is_complex,
             IS_COMPLEX_HALF=inp.dtype == torch.complex32,
             BLOCK_SIZE=block_size,

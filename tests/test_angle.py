@@ -238,3 +238,20 @@ def test_angle_backward_single_kernel():
     backward = [(name, count) for name, count in launches if "angle" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+def test_vtc_angle_real():
+    torch.manual_seed(93)
+    x = torch.randn(39, 17, device=flag_gems.device, requires_grad=True)
+    a = x.detach().cpu().double().requires_grad_()
+    y = flag_gems.angle(x)
+    z = torch.angle(a)
+    torch.testing.assert_close(z.float(), y.cpu())
+    seed = torch.randn(*x.shape, 2, device=x.device)[..., 0]
+    before = seed.clone()
+    for g in (seed, torch.zeros_like(seed), seed):
+        got = torch.autograd.grad(y, x, g, retain_graph=True)[0]
+        ref = torch.autograd.grad(z, a, g.cpu().double(), retain_graph=True)[0]
+        torch.testing.assert_close(got.cpu(), ref.float(), rtol=0, atol=0)
+    assert torch.equal(seed, before)
+    assert torch.equal(x.cpu(), a.detach().float())
