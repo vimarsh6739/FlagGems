@@ -34,6 +34,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_linear import linear_vjp
+
 logger = logging.getLogger(__name__)
 
 _SUPPORTED = frozenset(
@@ -283,21 +285,31 @@ def _launch_strided(src, dst, numel):
     )
 
 
-def _negate(src, dst):
+def _flat(kernel, grid, src, dst, *args, reverse=False, **opts):
+    if reverse:
+        return linear_vjp(kernel, grid, dst, src, *args, **opts)
+    kernel[grid](src, dst, *args, **opts)
+    return dst
+
+
+def _negate(src, dst, *, reverse=False, strided=False):
     """Run the negate kernel from ``src`` into the pre-allocated ``dst``."""
     numel = src.numel()
     if numel == 0:
         return dst
-    if src.is_contiguous() and dst.is_contiguous():
+    if not strided and src.is_contiguous() and dst.is_contiguous():
         block, warps = _flat_launch(src.dtype)
         even = numel % block == 0
         grid = ((numel + block - 1) // block,)
-        _neg_flat_kernel[grid](
+        return _flat(
+            _neg_flat_kernel,
+            grid,
             src,
             dst,
             numel,
             IS_FLOAT=1 if src.dtype.is_floating_point else 0,
             EVEN=1 if even else 0,
+            reverse=reverse,
             WIDE=1 if numel >= _WIDE_LIMIT else 0,
             BLOCK=block,
             num_warps=warps,
@@ -308,21 +320,25 @@ def _negate(src, dst):
 
 
 class _NegViewCopy(torch.autograd.Function):
-    """Autograd bridge so the materialized copy keeps the reference gradient.
-
-    ``d(-x)/dx == -grad_out``; both directions run the kernels above, never a
-    framework op.
-    """
+    """Pull back the linear map at zero without retaining any inputs."""
 
     @staticmethod
     def forward(ctx, x):
+        ctx.strided = not x.is_contiguous()
         out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
         return _negate(x, out)
 
     @staticmethod
     def backward(ctx, grad_out):
-        out = torch.empty(grad_out.shape, dtype=grad_out.dtype, device=grad_out.device)
-        return _negate(grad_out, out)
+        if ctx.strided:
+            out = torch.empty(
+                grad_out.shape, dtype=grad_out.dtype, device=grad_out.device
+            )
+            return _negate(grad_out, out)
+        point = grad_out.new_zeros(grad_out.shape)
+        if not point.numel():
+            return point
+        return _negate(point, grad_out.resolve_neg().contiguous(), reverse=True)
 
 
 def _neg_view_copy(self: torch.Tensor, *, out: torch.Tensor = None) -> torch.Tensor:

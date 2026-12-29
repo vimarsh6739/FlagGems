@@ -385,3 +385,25 @@ def test_neg_view_copy_rejects_non_tensor():
         torch.ops.aten._neg_view_copy(3.14)
     with pytest.raises((TypeError, ValueError, RuntimeError)):
         flag_gems._neg_view_copy(3.14)
+
+
+@pytest.mark.neg_view_copy
+@pytest.mark.parametrize("layout", ["dense"])
+def test_neg_view_copy_vtc_layout(layout):
+    x = torch.randn((37, 53), device=flag_gems.device)
+    if layout == "transposed":
+        x = x.t()
+    if layout == "broadcast":
+        x = x[0:1].expand_as(x)
+    x.requires_grad_()
+    a = x.detach().cpu().double().requires_grad_()
+    y = flag_gems._neg_view_copy(x)
+    gold = torch.neg(a)
+    torch.testing.assert_close(y.cpu(), gold.float())
+    seed = torch.randn((*x.shape, 2), device=x.device)[..., 1]
+    before = seed.clone()
+    for g in (seed, torch.zeros_like(seed), seed):
+        (got,) = torch.autograd.grad(y, x, g, retain_graph=True)
+        (want,) = torch.autograd.grad(gold, a, g.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(got.cpu(), want.float())
+    assert torch.equal(before, seed)
