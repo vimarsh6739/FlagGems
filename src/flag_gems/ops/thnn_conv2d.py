@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils.dot_precision import dot_input_precision
+from flag_gems.utils.vtc_conv import conv_launch, conv_operand, conv_results
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +44,7 @@ def _thnn_conv2d_igemm(
     SW,
     PH,
     PW,
-    K_TOTAL,
+    K_TOTAL: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     MODE: tl.constexpr,  # 0 = fp16/bf16 native dot, 1 = fp32, 2 = fp64
     PRECISION: tl.constexpr,
@@ -197,6 +198,44 @@ def _thnn_conv2d_direct64(
     tl.store(out_ptr + out_off, acc.to(out_ptr.dtype.element_ty), mask=out_ok)
 
 
+class _ThnnConv(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w, b, out, fn, grid, sizes, meta):
+        ctx.save_for_backward(x, w, b)
+        ctx.params = fn, grid, sizes, meta
+        fn[grid](x, w, b if b is not None else x, out, *sizes, **meta)
+        return out
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, w, b = ctx.saved_tensors
+        fn, grid, sizes, meta = ctx.params
+        dtype = x.dtype
+        points = [conv_operand(t, dtype) for t in (x, w, b, dy)]
+        if meta.get("MODE") == 0:
+            # Reverse uses opmath operands. Avoid a default TF32 dot
+            # on data promoted from half or bfloat16.
+            meta = dict(meta, MODE=1)
+        # A joint reverse with a 64-wide contracting tile requests
+        # 147456 bytes of shared memory on sm_120. Retain the output
+        # grid and split only the reduction, with no pipelined buffers.
+        if meta.get("BLOCK_K", 0) >= 64:
+            meta = dict(meta, BLOCK_K=32, num_stages=1)
+        values = conv_launch(
+            fn, grid, ctx.needs_input_grad[:3], *points, *sizes, **meta
+        )
+        return *conv_results(values, dtype), None, None, None, None, None
+
+
+def _launch(fn, grid, x, w, b, out, *sizes, **meta):
+    if torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad for t in (x, w, b)
+    ):
+        return _ThnnConv.apply(x, w, b, out, fn, grid, sizes, meta)
+    fn[grid](x, w, b if b is not None else x, out, *sizes, **meta)
+    return out
+
+
 def thnn_conv2d(self, weight, kernel_size, bias=None, stride=1, padding=0):
     logger.debug("GEMS THNN_CONV2D")
     x = self
@@ -312,7 +351,6 @@ def thnn_conv2d(self, weight, kernel_size, bias=None, stride=1, padding=0):
         BLOCK_K = min(1 << (K_total - 1).bit_length(), 64)
 
     grid = (triton.cdiv(total_pix, BLOCK_M), triton.cdiv(C_out, BLOCK_N))
-    bias_ptr = bias if bias is not None else x
 
     use_i64 = max(N * C_in * H * W, C_out * K_total, N * C_out * H_out * W_out) >= 2**31
     if x.device.type == "npu":
@@ -322,10 +360,12 @@ def thnn_conv2d(self, weight, kernel_size, bias=None, stride=1, padding=0):
             "tf32" if MODE == 1 and K_total >= 256 else "tf32x3"
         )
 
-    _thnn_conv2d_igemm[grid](
+    return _launch(
+        _thnn_conv2d_igemm,
+        grid,
         x,
         weight,
-        bias_ptr,
+        bias,
         out,
         N,
         C_in,
@@ -350,4 +390,3 @@ def thnn_conv2d(self, weight, kernel_size, bias=None, stride=1, padding=0):
         BLOCK_K=BLOCK_K,
         num_warps=num_warps,
     )
-    return out

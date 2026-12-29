@@ -375,3 +375,67 @@ def test_thnn_conv2d_rejects_cin_mismatch():
 
     with pytest.raises(RuntimeError):
         flag_gems.thnn_conv2d(inp, weight, (3, 3), None, [1, 1], [1, 1])
+
+
+@pytest.mark.thnn_conv2d
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("active", [(0,), (1,), (2,), (0, 1), (0, 1, 2)])
+def test_vtc_thnn_conv2d(dtype, active):
+    torch.manual_seed(42)
+    x = torch.randn(2, 5, 7, 11, device=flag_gems.device, dtype=dtype).transpose(-1, -2)
+    w = torch.randn(7, 5, 2, 3, device=x.device, dtype=dtype).transpose(-1, -2)
+    b = None if active == (0, 1) else torch.randn(14, device=x.device, dtype=dtype)[::2]
+    inputs = (x, w, b)
+    args = [inputs[i].requires_grad_() for i in active]
+    ref = [
+        t.detach().cpu().double().requires_grad_() if t is not None else None
+        for t in inputs
+    ]
+    st, pad = (2, 1), (1, 0)
+    out = flag_gems.thnn_conv2d(x, w, (3, 2), b, st, pad)
+    expected = torch.nn.functional.conv2d(*ref, st, pad)
+
+    def check(value, target):
+        tol = {
+            torch.float16: 2e-3,
+            torch.bfloat16: 8e-3,
+            torch.float32: 3e-6,
+            torch.float64: 1e-11,
+        }[dtype]
+        delta = value.cpu().double() - target
+        assert delta.norm() <= tol * target.norm()
+        assert delta.abs().max() <= 3 * tol * target.abs().max()
+
+    check(out, expected)
+    g = torch.randn_like(out)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        prev = seed.clone()
+        got = torch.autograd.grad(out, args, seed, retain_graph=True)
+        want = torch.autograd.grad(
+            expected, [ref[i] for i in active], seed.cpu().double(), retain_graph=True
+        )
+        for y, z in zip(got, want):
+            check(y, z)
+        assert torch.equal(seed, prev)
+        for y, z in zip(inputs, ref):
+            if y is not None:
+                assert torch.equal(y.cpu().double(), z)
+
+
+@pytest.mark.thnn_conv2d
+def test_vtc_thnn_multi_tile():
+    x = torch.randn(2, 16, 16, 16, device=flag_gems.device, requires_grad=True)
+    w = torch.randn(16, 16, 3, 2, device=x.device, requires_grad=True)
+    b = torch.randn(16, device=x.device, requires_grad=True)
+    args = (x, w, b)
+    points = [t.detach().cpu().double().requires_grad_() for t in args]
+    st, pad = (2, 1), (1, 0)
+    actual = flag_gems.thnn_conv2d(x, w, (3, 2), b, st, pad)
+    expected = torch.nn.functional.conv2d(*points, st, pad)
+    g = torch.randn_like(actual)
+    got = torch.autograd.grad(actual, args, g)
+    want = torch.autograd.grad(expected, points, g.cpu().double())
+    for r, e in zip((actual, *got), (expected, *want)):
+        delta = r.cpu().double() - e
+        assert delta.norm() <= 3e-6 * e.norm()
+        assert delta.abs().max() <= 1e-5 * e.abs().max()
