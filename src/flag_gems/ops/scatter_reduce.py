@@ -3247,6 +3247,8 @@ def _scatter_linear_reverse(x, index, src, grad, dim, reduce, nx, ns):
             entry = scatter_reduce_sum_kernel.jit_function
         elif x.ndim == 2 and reduce == "mean":
             entry = scatter_reduce_mean_2d_kernel.jit_function
+        elif x.ndim != 2 and reduce == "mean":
+            entry = scatter_reduce_mean_kernel.jit_function
         else:
             raise NotImplementedError(reduce)
         if x.ndim == 2:
@@ -3451,7 +3453,7 @@ def scatter_reduce_vtc(inp, dim, index, src, reduce, *, include_self=True):
             route is None
             and include_self
             and 1 <= inp.ndim <= 5
-            and (reduce == "sum" or (reduce == "mean" and inp.ndim == 2))
+            and (reduce in ("sum", "mean"))
         ):
             route = "linear"
         if not (
