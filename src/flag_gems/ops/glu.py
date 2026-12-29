@@ -445,3 +445,30 @@ def glu_backward(grad_output, self, dim=-1):
     )
     primal.wrapper(a, b, out0=seed, _entry=entry)
     return grad
+
+
+@lru_cache(None)
+def _forward_ad(kernel):
+    return vtc.fwddiff(kernel, fast_math=True)
+
+
+def _joint_jvp(fn, primals, tangents, outputs, dout):
+    kernel = fn.materialize(primals[0].ndim)
+    bindings = tuple(
+        vtc.Duplicated(x, dx) for x, dx in zip(primals + outputs, tangents + dout)
+    )
+    entry = _BoundEntry(_forward_ad(kernel.jit_function), bindings)
+    destinations = {f"out{i}": out for i, out in enumerate(outputs)}
+    kernel.wrapper(*primals, **destinations, _entry=entry)
+
+
+def glu_with_jvp(x, dx, dim=-1):
+    """Compute GLU and its tangent together, without a saved GLU input."""
+    assert x.shape == dx.shape and x.dtype == dx.dtype and x.shape[dim] % 2 == 0
+    ab = x.contiguous().chunk(2, dim=dim)
+    dab = dx.contiguous().chunk(2, dim=dim)
+    out = torch.empty_like(ab[0], memory_format=torch.contiguous_format)
+    tangent = torch.empty_like(out)
+    if x.numel():
+        _joint_jvp(glu_kernel, ab, dab, (out,), (tangent,))
+    return out, tangent

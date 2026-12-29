@@ -116,3 +116,22 @@ def test_glu_jvp_non_contiguous(dtype):
     res_out = flag_gems.glu_jvp(res_glu, x, dx, 2)
     atol = 1e-2 if dtype in (torch.float16, torch.bfloat16) else 1e-4
     utils.gems_assert_close(res_out, ref_out, dtype, atol=atol)
+
+
+@pytest.mark.glu_jvp
+@pytest.mark.parametrize("dim", [0, 1, -1])
+def test_joint_glu_jvp(dim):
+    from flag_gems.ops.glu import glu_with_jvp
+
+    x = torch.randn(14, 22, 6, device=flag_gems.device).transpose(0, 2)
+    dx = torch.randn_like(x)
+    original = x.clone(), dx.clone()
+    ref = torch.func.jvp(
+        lambda z: torch.nn.functional.glu(z, dim),
+        (x.cpu().double(),),
+        (dx.cpu().double(),),
+    )
+    for actual, expected in zip(glu_with_jvp(x, dx, dim), ref):
+        torch.testing.assert_close(actual.cpu(), expected.float(), rtol=3e-6, atol=5e-7)
+    for before, after in zip(original, (x, dx)):
+        torch.testing.assert_close(before, after, atol=0, rtol=0)
