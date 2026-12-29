@@ -20,6 +20,7 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc_linear import linear_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -480,6 +481,13 @@ def _wide_exact_row_warps(N: int):
     return 4
 
 
+def _apply_tril(ctx, kernel, grid, point, out, *sizes, **opts):
+    kernel[grid](point, out, *sizes, **opts)
+    if ctx is not None:
+        # The linear map depends only on the selected launch geometry.
+        ctx.plan = (kernel, grid, sizes, opts)
+
+
 def _launch_tile(
     input: torch.Tensor,
     out: torch.Tensor,
@@ -548,6 +556,8 @@ def _launch_rows(
     block_n: int = 64,
     num_warps: int = 4,
     num_stages: int = 2,
+    *,
+    ctx=None,
 ):
     M, N = input.shape[-2:]
     total = input.numel()
@@ -557,7 +567,10 @@ def _launch_rows(
     batch = total // (M * N)
     grid = (triton.cdiv(M, block_m), batch)
     with torch_device_fn.device(input.device):
-        _tril_rows_kernel[grid](
+        _apply_tril(
+            ctx,
+            _tril_rows_kernel,
+            grid,
             input,
             out,
             int(diagonal),
@@ -806,7 +819,7 @@ def _launch_tril_strided_out(
     return out
 
 
-def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int):
+def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int, *, ctx=None):
     if _BOOL_AS_UINT8 and input.dtype == torch.bool:
         _launch_tril(input.view(torch.uint8), out.view(torch.uint8), diagonal)
         return out
@@ -863,6 +876,7 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int):
             block_m=2,
             block_n=64,
             num_warps=1,
+            ctx=ctx,
         )
     if N >= 2048:
         return _launch_flat(
@@ -889,6 +903,7 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int):
             block_m=8,
             block_n=512,
             num_warps=1,
+            ctx=ctx,
         )
     if N >= 512:
         return _launch_tile(
@@ -907,6 +922,7 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int):
             block_m=8,
             block_n=256,
             num_warps=2,
+            ctx=ctx,
         )
     return _launch_rows(
         input_to_use,
@@ -915,6 +931,7 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int):
         block_m=8,
         block_n=512,
         num_warps=1,
+        ctx=ctx,
     )
 
 
@@ -925,17 +942,22 @@ class TrilFunction(torch.autograd.Function):
     cannot be registered as its own dispatcher entry. The FlagGems backward is
     reached by owning the differentiable path here: the ``_FULL_CONFIG`` entry
     for ``tril`` also installs an Autograd fallthrough, so this wrapper runs
-    instead of ATen's ``TrilBackward0`` and its ``backward`` dispatches to the
-    Triton ``tril_backward`` kernel.
+    instead of ATen's ``TrilBackward0``. Use the matching primal launch
+    in reverse. Keep the standalone strided backward API independent.
     """
 
     @staticmethod
     def forward(ctx, input, diagonal):
         ctx.diagonal = diagonal
-        return _tril_impl(input, diagonal)
+        ctx.plan = None
+        return _launch_tril(input, _empty_contiguous_like(input), diagonal, ctx=ctx)
 
     @staticmethod
     def backward(ctx, grad_output):
+        point = grad_output.new_zeros(grad_output.shape)
+        if ctx.plan is not None:
+            kernel, grid, sizes, opts = ctx.plan
+            return linear_vjp(kernel, grid, grad_output, point, *sizes, **opts), None
         from flag_gems.ops.tril_backward import tril_backward
 
         return tril_backward(grad_output, None, ctx.diagonal), None

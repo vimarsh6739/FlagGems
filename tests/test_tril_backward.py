@@ -136,17 +136,14 @@ def test_tril_backward_forward_only_override(monkeypatch):
 @pytest.mark.tril_backward
 def test_tril_backward_wired_into_autograd():
     """All backends must differentiate tril. The generic path uses TrilFunction."""
-    tb = sys.modules["flag_gems.ops.tril_backward"]
+    from triton.compiler.compiler import CompiledKernel
+
     launches = []
+    real = CompiledKernel.launch_metadata
 
-    class _Spy:
-        # Triton exposes the kernel as ``kernel[grid](...)``; count and delegate.
-        def __getitem__(self, grid):
-            def run(*args, **kwargs):
-                launches.append(grid)
-                return real[grid](*args, **kwargs)
-
-            return run
+    def observe(kernel, grid, stream, *args):
+        launches.append(kernel.name)
+        return real(kernel, grid, stream, *args)
 
     x = torch.randn((32, 48), dtype=torch.float32, device=flag_gems.device)
     grad = torch.randn_like(x)
@@ -155,9 +152,7 @@ def test_tril_backward_wired_into_autograd():
         torch.tril(ref_x, 1), (ref_x,), (utils.to_reference(grad),)
     )
 
-    real = tb._tril_backward_kernel
-    tb._tril_backward_kernel = _Spy()
-    try:
+    with patch.object(CompiledKernel, "launch_metadata", observe):
         lib = torch.library.Library("aten", "IMPL")
         try:
             flag_gems.only_enable(lib=lib, include=["tril"])
@@ -168,11 +163,10 @@ def test_tril_backward_wired_into_autograd():
             (dx,) = torch.autograd.grad(out, (inp,), (grad,))
         finally:
             lib._destroy()
-    finally:
-        tb._tril_backward_kernel = real
 
     if flag_gems.tril is flag_gems.ops.tril:
-        assert launches, "tril_backward Triton kernel was never launched"
+        assert launches.count("revdiffe_tril_rows_kernel") == 1, launches
+        assert "_tril_backward_kernel" not in launches
     assert dx.dtype == torch.float32
     assert dx.shape == x.shape
     assert dx.device == x.device
@@ -183,16 +177,14 @@ def test_tril_backward_wired_into_autograd():
 @pytest.mark.parametrize("diagonal", [-3, -1, 0, 2, 5])
 def test_tril_backward_wired_into_autograd_diagonal(diagonal):
     """The wired backward must see the forward's ``diagonal`` argument."""
-    tb = sys.modules["flag_gems.ops.tril_backward"]
+    from triton.compiler.compiler import CompiledKernel
+
     launches = []
+    real = CompiledKernel.launch_metadata
 
-    class _Spy:
-        def __getitem__(self, grid):
-            def run(*args, **kwargs):
-                launches.append(grid)
-                return real[grid](*args, **kwargs)
-
-            return run
+    def observe(kernel, grid, stream, *args):
+        launches.append(kernel.name)
+        return real(kernel, grid, stream, *args)
 
     x = torch.randn((11, 13), dtype=torch.float32, device=flag_gems.device)
     grad = torch.randn_like(x)
@@ -201,9 +193,7 @@ def test_tril_backward_wired_into_autograd_diagonal(diagonal):
         torch.tril(ref_x, diagonal), (ref_x,), (utils.to_reference(grad),)
     )
 
-    real = tb._tril_backward_kernel
-    tb._tril_backward_kernel = _Spy()
-    try:
+    with patch.object(CompiledKernel, "launch_metadata", observe):
         lib = torch.library.Library("aten", "IMPL")
         try:
             flag_gems.only_enable(lib=lib, include=["tril"])
@@ -212,11 +202,10 @@ def test_tril_backward_wired_into_autograd_diagonal(diagonal):
             (dx,) = torch.autograd.grad(out, (inp,), (grad,))
         finally:
             lib._destroy()
-    finally:
-        tb._tril_backward_kernel = real
 
     if flag_gems.tril is flag_gems.ops.tril:
-        assert launches, "tril_backward Triton kernel was never launched"
+        assert launches.count("revdiffe_tril_rows_kernel") == 1, launches
+        assert "_tril_backward_kernel" not in launches
     utils.gems_assert_close(dx, ref_dx, torch.float32)
 
 
@@ -311,3 +300,22 @@ def test_tril_backward_capped_grid(monkeypatch, shape):
     grid = launch.call_args.kwargs["grid"]
     assert grid({"BLOCK_M": 32, "BLOCK_N": 32}) == (5,)
     utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.tril_backward
+@pytest.mark.parametrize("shape,diagonal", [((17, 43), 3)])
+def test_tril_vtc_variants(shape, diagonal):
+    x = torch.randn(shape, device=flag_gems.device, requires_grad=True)
+    ref = x.detach().cpu().double().requires_grad_()
+    result = flag_gems.tril(x, diagonal)
+    gold = torch.tril(ref, diagonal)
+    torch.testing.assert_close(result.cpu(), gold.float(), atol=0, rtol=0)
+    seed = torch.randn_like(result)
+    before = seed.clone()
+    for dy in (seed, torch.zeros_like(seed), seed):
+        (got,) = torch.autograd.grad(result, x, dy, retain_graph=True)
+        (expected,) = torch.autograd.grad(
+            gold, ref, dy.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(got.cpu(), expected.float(), atol=0, rtol=0)
+        assert torch.equal(before, seed)
