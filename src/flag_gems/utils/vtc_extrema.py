@@ -98,3 +98,82 @@ def row_vjp(fn, inp, dim, outputs, seeds, launch):
         )
         reverse[grid](vtc.Duplicated(x, dx), *_saved(outputs, seeds), rows, n, **meta)
     return dx.permute([order.index(d) for d in range(inp.ndim)])
+
+
+@triton.jit
+def partial_extremum(values, mask, neutral, LARGEST: tl.constexpr):
+    # Propagate a NaN through the whole partial before reducing it.
+    precision: tl.constexpr = tl.float64 if values.dtype == tl.float64 else tl.float32
+    values = values.to(precision)
+    bad = tl.sum((values != values).to(tl.int32), 0) > 0
+    values = values * tl.where(bad, float("nan"), 1.0)
+    peak = tl.max(values, 0) if LARGEST else tl.min(values, 0)
+    count = tl.sum((mask & (values == peak)).to(tl.int32), 0)
+    # When every valid value equals the padding, the average over
+    # actual inputs gives the same value and excludes the padded lanes.
+    valid = tl.sum(mask.to(tl.float32), 0)
+    average = tl.sum(tl.where(mask, values, 0.0), 0) / valid
+    return tl.where(peak == neutral, average, peak), count
+
+
+@triton.jit
+def merge_extrema(values, counts_ptr, offset, mask, LARGEST: tl.constexpr):
+    # Combine tied partial extrema by multiplicity. An unweighted mean
+    # of tiles would favor those with fewer winners.
+    peak = tl.max(values, 0) if LARGEST else tl.min(values, 0)
+    nan = tl.sum((values != values).to(tl.int32), 0) > 0
+    counts = tl.load(counts_ptr + offset, mask, other=0).to(tl.float64)
+    selected = mask & ((values == peak) | nan)
+    scale = _sum_scale(peak)
+    total = tl.sum(tl.where(selected, values, 0.0).to(tl.float64) * scale * counts, 0)
+    weight = tl.sum(tl.where(selected, counts, 0.0), 0)
+    return total / tl.where(nan, float("nan"), weight) / scale
+
+
+def partial_storage(inp, groups, num_outputs):
+    dtype = torch.float32 if inp.dtype in (torch.float16, torch.bfloat16) else inp.dtype
+    partials = [inp.new_empty((groups,), dtype=dtype) for _ in range(num_outputs)]
+    counts = [inp.new_empty((groups,), dtype=torch.int32) for _ in range(num_outputs)]
+    return partials, counts
+
+
+def full_vjp(first, last, inp, outputs, seeds, *flags):
+    x = inp.resolve_neg().contiguous()
+    n = x.numel()
+    dx = torch.zeros_like(x)
+    if not n:
+        return dx
+    block = triton.next_power_of_2(math.ceil(math.sqrt(n)))
+    groups = triton.cdiv(n, block)
+    width = triton.next_power_of_2(groups)
+    num = len(outputs)
+    mid, counts = partial_storage(x, groups, num)
+    dmid = [torch.zeros_like(v) for v in mid]
+    with torch_device_fn.device(x.device):
+        # Recompute primal partials. No intermediate crosses the
+        # boundary between forward and backward.
+        first[(groups, 1)](x, *mid, n, block, *flags, *counts)
+        middle = _saved(mid, dmid)
+        passive = [vtc.Const(t) for t in counts]
+        fold = last.jit_function
+        tile = first.jit_function
+        rev_fold = vtc.autodiff(
+            fold,
+            fast_math=True,
+            zeroed_grad_args=tuple(fold.arg_names[:num]),
+            saved_output_args=tuple(fold.arg_names[num : 2 * num]),
+        )
+        rev_fold[(1, 1)](
+            *middle, *_saved(outputs, seeds), groups, width, *flags, *passive
+        )
+        rev_tile = vtc.autodiff(
+            tile,
+            fast_math=True,
+            zeroed_grad_args=("inp",),
+            saved_output_args=tuple(tile.arg_names[1 : 1 + num])
+            + tuple(tile.arg_names[-num:]),
+        )
+        rev_tile[(groups, 1)](
+            vtc.Duplicated(x, dx), *middle, n, block, *flags, *passive
+        )
+    return dx

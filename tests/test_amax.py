@@ -272,3 +272,30 @@ def test_vtc_axis_amax(axis):
         torch.testing.assert_close(got.cpu(), want.float(), equal_nan=True)
     for v, u in zip((x, y, seed), saved):
         torch.testing.assert_close(v, u, equal_nan=True, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("mode", ["ties", "nan", "infinite", "padding"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_vtc_full_amax(mode, dtype):
+    torch.manual_seed(23)
+    x = torch.randn(19, 23, device=flag_gems.device, dtype=dtype)
+    x[0, 0:2] = 17.0
+    x[-1, -1] = 17.0
+    if mode == "nan":
+        x[2, 1] = float("nan")
+    elif mode == "infinite":
+        x[0, 0] = float("inf")
+        x[-1, -1] = float("inf")
+    elif mode == "padding":
+        x.fill_(float("-inf"))
+    x = x.t().requires_grad_()
+    a = x.detach().cpu().double().requires_grad_()
+    y = flag_gems.amax(x)
+    z = torch.amax(a)
+    torch.testing.assert_close(y.cpu(), z.to(dtype), equal_nan=True)
+    for value in (-1.5, 0.0, 2.0):
+        g = torch.full_like(y, value)
+        dx = torch.autograd.grad(y, x, g, retain_graph=True)[0]
+        ref = torch.autograd.grad(z, a, g.cpu().double(), retain_graph=True)[0]
+        torch.testing.assert_close(dx.cpu(), ref.to(dtype), equal_nan=True)
+        assert g.item() == value
