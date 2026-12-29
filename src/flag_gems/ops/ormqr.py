@@ -131,6 +131,12 @@ def _reflector_vjp(a, tau, other, grad, left, transpose, needs, selected=False):
                     BLOCK_M=triton.next_power_of_2(m), BLOCK_N=triton.next_power_of_2(n)
                 ),
             )
+        elif (m > 128 or n > 128) and left:
+            fn, grid, opts = (
+                _householder_apply_left_kernel,
+                (triton.cdiv(n, 128), batch),
+                dict(BLOCK_N=128, BLOCK_M_INNER=128),
+            )
         if fn is not None:
             return _inplace_vjp(
                 fn.jit_function, grid, opts, x, a, tau, bound, g, da, dt, need_c, order
@@ -350,7 +356,7 @@ def _householder_apply_left_kernel(
     C_ptr,
     input_ptr,
     tau_ptr,
-    M,
+    M: tl.constexpr,
     N,
     i,
     stride_cb,
@@ -375,13 +381,13 @@ def _householder_apply_left_kernel(
 
     col_offs = col_tile_id * BLOCK_N + tl.arange(0, BLOCK_N)
     col_mask = col_offs < N
-    active_rows = M - i
+    active_rows = tl.minimum(M - i, M)
 
     tau_val = tl.load(tau_ptr + bid * stride_tb + i)
 
     # Phase 1: Compute w = v^T @ C[i:, col_tile] by looping over row chunks
     # w has shape (BLOCK_N,) -- one dot product result per column
-    w = tl.zeros([BLOCK_N], dtype=tl.float32)
+    w = tl.zeros([BLOCK_N], dtype=C_ptr.dtype.element_ty)
 
     for m_start in range(0, active_rows, BLOCK_M_INNER):
         m_offs = m_start + tl.arange(0, BLOCK_M_INNER)
@@ -406,7 +412,11 @@ def _householder_apply_left_kernel(
         )
 
         # Accumulate w += v_chunk^T @ c_chunk (reduce over rows)
-        w += tl.sum(v_chunk.to(tl.float32)[:, None] * c_chunk.to(tl.float32), axis=0)
+        w += tl.sum(
+            v_chunk.to(C_ptr.dtype.element_ty)[:, None]
+            * c_chunk.to(C_ptr.dtype.element_ty),
+            axis=0,
+        )
 
     # Phase 2: Update C[i:, col_tile] -= tau * v * w^T
     for m_start in range(0, active_rows, BLOCK_M_INNER):

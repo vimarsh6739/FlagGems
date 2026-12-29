@@ -528,6 +528,7 @@ def test_backward_private_buffer_does_not_mutate_caller(
         pytest.param(True, False, True, id="replay"),
         pytest.param(True, False, False, id="left"),
         pytest.param(False, False, False, id="right"),
+        pytest.param(True, True, False, id="tile_left"),
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
