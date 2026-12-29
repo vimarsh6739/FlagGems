@@ -1354,7 +1354,11 @@ def _launch_mul_vjp(grid, x, y, grad, seed, shape, runtime_meta, dense):
             sizes = (n, shape[1], *a, *b, *c)
 
         else:
-            raise NotImplementedError("This real layout has no mul_primal_vjp yet")
+            a, b, c = _real_layout(shape, x, y, seed)
+            params["NDIM"] = len(shape)
+
+            fn = mul_generic_nd_kernel
+            params.update(SHAPE=shape, A_STRIDE=a, B_STRIDE=b, OUT_STRIDE=c)
 
     kernel = fn.jit_function
     names = tuple(name for name, g in zip(kernel.arg_names, shadows) if g is not None)

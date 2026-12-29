@@ -1361,7 +1361,12 @@ def test_train_heads(hopper_device):
 
 @pytest.mark.mul_backward
 @pytest.mark.parametrize(
-    "shapes", [((67, 73), (67, 73), False, False), ((67, 1), (1, 73), False, False)]
+    "shapes",
+    [
+        ((67, 73), (67, 73), False, False),
+        ((67, 1), (1, 73), False, False),
+        ((7, 5, 13), (1, 5, 1), False, False),
+    ],
 )
 @pytest.mark.parametrize("mask", [(True, True), (True, False), (False, True)])
 def test_mul_vtc(monkeypatch, shapes, mask):
