@@ -268,3 +268,33 @@ def test_slow_conv2d_backward_float64_exact():
         utils.gems_assert_close(
             got, expected, torch.float64, reduce_dim=kernel_size[0], atol=1e-12
         )
+
+
+def test_vtc_conv2d_out_buffers():
+    device = flag_gems.device
+    x = torch.randn(2, 3, 8, 9, device=device)
+    w = torch.randn(5, 3, 2, 3, device=device)
+    g = torch.randn(2, 5, 7, 7, device=device)
+    args = (x, w, g.new_zeros(5))
+    x64, w64, b64 = [t.cpu().double().requires_grad_() for t in args]
+    ref = torch.nn.functional.conv2d(x64, w64, b64)
+    expected = torch.autograd.grad(ref, (x64, w64, b64), g.cpu().double())
+    dst = [torch.full_like(t, float("nan")) for t in args]
+    for scale in (1.0, 0.0, -1.0):
+        result = flag_gems._slow_conv2d_backward(
+            scale * g,
+            x,
+            w,
+            (2, 3),
+            (1, 1),
+            (0, 0),
+            (True, True, True),
+            out0=dst[0],
+            out1=dst[1],
+            out2=dst[2],
+        )
+        for actual, place, want in zip(result, dst, expected):
+            assert actual is place
+            torch.testing.assert_close(
+                actual.cpu().double(), scale * want, rtol=1e-5, atol=1e-5
+            )
