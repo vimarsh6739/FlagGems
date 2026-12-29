@@ -729,3 +729,10 @@ def softmax_backward(grad_output, output, dim, input_dtype):
     return softmax_backward_out(
         grad_output, output, dim, input_dtype, grad_input=in_grad
     )
+
+
+def softmax_inner_vjp(grad_output, x, output, dim=-1):
+    """VTC pullback of softmax_kernel_inner with its actual logits and result."""
+    from flag_gems.utils.vtc_softmax import softmax_vjp
+
+    return softmax_vjp(softmax_kernel_inner, grad_output, x, output, dim, inner=True)

@@ -419,3 +419,23 @@ def test_split_grid_limit():
     result = flag_gems.softmax_backward(grad, out, 0, out.dtype)
     for r, g, x in zip(result.split(2**22), grad.split(2**22), out.split(2**22)):
         assert torch.equal(r, g * x)
+
+
+@pytest.mark.softmax
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_softmax_inner_vjp(dtype):
+    from flag_gems.ops.softmax import softmax_inner_vjp
+
+    x = torch.randn((11, 73), dtype=dtype, device=flag_gems.device)
+    x[0].zero_()
+    x[1, 0] = float("-inf")
+    y = flag_gems.softmax(x, 1)
+    before = y.clone()
+    dy = torch.randn_like(y)
+    ref = x.cpu().double().requires_grad_()
+    oracle = torch.softmax(ref, 1)
+    for g in (dy, torch.zeros_like(dy), dy):
+        gold = torch.autograd.grad(oracle, ref, g.cpu().double(), retain_graph=True)[0]
+        grad = softmax_inner_vjp(g, x, y, 1)
+        torch.testing.assert_close(grad.cpu(), gold.to(dtype))
+        torch.testing.assert_close(before, y, rtol=0, atol=0)
