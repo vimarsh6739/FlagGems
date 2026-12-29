@@ -496,6 +496,8 @@ def _launch_tile(
     block_n: int = 32,
     num_warps: int = 4,
     num_stages: int = 2,
+    *,
+    ctx=None,
 ):
     M, N = input.shape[-2:]
     total = input.numel()
@@ -505,7 +507,10 @@ def _launch_tile(
     batch = total // (M * N)
     grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n), batch)
     with torch_device_fn.device(input.device):
-        _tril_tile_kernel[grid](
+        _apply_tril(
+            ctx,
+            _tril_tile_kernel,
+            grid,
             input,
             out,
             int(diagonal),
@@ -878,6 +883,7 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int, *, ctx=N
             block_m=16,
             block_n=64,
             num_warps=2,
+            ctx=ctx,
         )
     if M <= 64 and N <= 64:
         return _launch_rows(
@@ -907,6 +913,7 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int, *, ctx=N
                 block_m=16,
                 block_n=64,
                 num_warps=4,
+                ctx=ctx,
             )
         return _launch_rows(
             input_to_use,
@@ -925,6 +932,7 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int, *, ctx=N
             block_m=64,
             block_n=64,
             num_warps=4,
+            ctx=ctx,
         )
     if M == 256 and N == 256:
         return _launch_rows(
