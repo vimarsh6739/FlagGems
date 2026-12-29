@@ -241,6 +241,7 @@ def _sparse_lookup_gather_kernel(
     STEPS: tl.constexpr,
     BLOCK_I: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    WIDTH: tl.constexpr = 0,
 ):
     """Gather self's value rows into the mask positions via key lookup.
 
@@ -254,22 +255,28 @@ def _sparse_lookup_gather_kernel(
     offs_i = pid * BLOCK_I + tl.arange(0, BLOCK_I)
     mask_i = offs_i < nnz_m
 
-    key = tl.zeros([BLOCK_I], dtype=tl.int64)
-    for k in tl.static_range(P):
-        sk = _pick(k, s0, s1, s2, s3, s4, s5, s6, s7)
-        ck = tl.load(mask_idx_ptr + k * nnz_m + offs_i, mask=mask_i, other=0).to(
-            tl.int64
-        )
-        key += ck * sk
+    if WIDTH:
+        # This is the exact lookup result saved by the original
+        # autograd node, including the missing-coordinate sentinel.
+        j = tl.load(hit_ptr + offs_i, mask=mask_i, other=-1)
+        hit = mask_i & (j >= 0)
+    else:
+        key = tl.zeros([BLOCK_I], dtype=tl.int64)
+        for k in tl.static_range(P):
+            sk = _pick(k, s0, s1, s2, s3, s4, s5, s6, s7)
+            ck = tl.load(mask_idx_ptr + k * nnz_m + offs_i, mask=mask_i, other=0).to(
+                tl.int64
+            )
+            key += ck * sk
 
-    lo = _bsearch(key, sorted_keys_ptr, nnz_s, STEPS)
-    hit = mask_i & (lo < nnz_s)
-    key_at = tl.load(sorted_keys_ptr + lo, mask=hit, other=-1)
-    hit = hit & (key_at == key)
-    j = lo.to(tl.int64)
-    tl.store(hit_ptr + offs_i, tl.where(hit, j, -1), mask=mask_i)
+        lo = _bsearch(key, sorted_keys_ptr, nnz_s, STEPS)
+        hit = mask_i & (lo < nnz_s)
+        key_at = tl.load(sorted_keys_ptr + lo, mask=hit, other=-1)
+        hit = hit & (key_at == key)
+        j = lo.to(tl.int64)
+        tl.store(hit_ptr + offs_i, tl.where(hit, j, -1), mask=mask_i)
 
-    for od in range(0, D, BLOCK_D):
+    for od in range(0, WIDTH if WIDTH else D, BLOCK_D):
         offs_d = od + tl.arange(0, BLOCK_D)
         mask_d = offs_d < D
         m2 = hit[:, None] & mask_d[None, :]
@@ -278,30 +285,38 @@ def _sparse_lookup_gather_kernel(
         tl.store(out_ptr + offs_i[:, None] * D + offs_d[None, :], v, mask=m2)
 
 
-@triton.jit
-def _sparse_lookup_scatter_kernel(
-    hit_ptr,
-    grad_values_ptr,
-    grad_c_ptr,
-    nnz_m,
-    D,
-    BLOCK_I: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-):
-    """Sum the incoming value gradient per coalesced stored position."""
-    pid = tl.program_id(0)
-    offs_i = pid * BLOCK_I + tl.arange(0, BLOCK_I)
-    mask_i = offs_i < nnz_m
-    j = tl.load(hit_ptr + offs_i, mask=mask_i, other=-1)
-    hit = mask_i & (j >= 0)
-    for od in range(0, D, BLOCK_D):
-        offs_d = od + tl.arange(0, BLOCK_D)
-        mask_d = offs_d < D
-        m2 = hit[:, None] & mask_d[None, :]
-        g = tl.load(
-            grad_values_ptr + offs_i[:, None] * D + offs_d[None, :], mask=m2, other=0.0
+def _lookup_vjp(grad_values, hit, keys, indices):
+    rows = int(keys.numel())
+    count = int(hit.numel())
+    trailing = tuple(grad_values.shape[1:])
+    block = 1
+    for d in trailing:
+        block *= int(d)
+    dx = grad_values.new_zeros((rows,) + trailing)
+    if rows and count and block:
+        reverse = vtc.autodiff(
+            _sparse_lookup_gather_kernel,
+            fast_math=True,
+            zeroed_grad_args=("self_vals_ptr",),
         )
-        tl.atomic_add(grad_c_ptr + j[:, None] * D + offs_d[None, :], g, mask=m2)
+        reverse[(triton.cdiv(count, _BLOCK_I),)](
+            vtc.Const(keys),
+            vtc.Duplicated(torch.zeros_like(dx), dx),
+            vtc.Const(indices),
+            vtc.DuplicatedNoNeed.from_seed(grad_values.contiguous()),
+            vtc.Const(hit),
+            rows,
+            count,
+            block,
+            *_axis_args([]),
+            P=indices.shape[0],
+            STEPS=0,
+            BLOCK_I=_BLOCK_I,
+            BLOCK_D=_BLOCK_D,
+            WIDTH=block,
+            num_warps=_NUM_WARPS,
+        )
+    return dx
 
 
 class _SparseMaskGatherSparse(torch.autograd.Function):
@@ -409,27 +424,7 @@ class _SparseMaskGatherSparse(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_values):
         indices, hit, keys = ctx.saved_tensors
-        nnz_m = int(indices.shape[1]) if indices.dim() == 2 else 0
-        nnz_s = int(ctx.self_idx.shape[1]) if ctx.self_idx.dim() == 2 else 0
-        nnz_c = int(keys.shape[0])
-        dense_sizes = tuple(int(d) for d in grad_values.shape[1:])
-        block = 1
-        for d in dense_sizes:
-            block *= d
-        grad_c = torch.zeros(
-            (nnz_c,) + dense_sizes, dtype=grad_values.dtype, device=grad_values.device
-        )
-        if nnz_m > 0 and nnz_s > 0 and nnz_c > 0:
-            _sparse_lookup_scatter_kernel[(triton.cdiv(nnz_m, _BLOCK_I),)](
-                hit,
-                grad_values.contiguous(),
-                grad_c,
-                nnz_m,
-                block,
-                BLOCK_I=_BLOCK_I,
-                BLOCK_D=_BLOCK_D,
-                num_warps=_NUM_WARPS,
-            )
+        grad_c = _lookup_vjp(grad_values, hit, keys, indices)
         grad_self = torch.sparse_coo_tensor(
             ctx.grad_indices,
             grad_c,

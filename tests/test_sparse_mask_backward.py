@@ -213,3 +213,28 @@ def test_vtc_sparse_mask_payload(dense_sizes):
         assert torch.equal(x, before)
         assert torch.equal(indices, saved)
         assert torch.equal(seed, old)
+
+
+@pytest.mark.sparse_mask_backward
+def test_vtc_sparse_mask_lookup():
+    from flag_gems.ops.sparse_mask import _SparseMaskGatherSparse
+
+    indices = torch.tensor([[0, 1, 2], [1, 2, 3]], device=flag_gems.device)
+    mask = torch.tensor([[1, 0, 1, 1], [2, 2, 2, 1]], device=indices.device)
+    values = torch.randn(3, 17, device=indices.device, requires_grad=True)
+    before = values.detach().clone()
+    x = torch.sparse_coo_tensor(indices, values, (3, 4, 17), is_coalesced=True)
+    y = _SparseMaskGatherSparse.apply(x, mask, x.shape, 2, (17,))
+    r = values.detach().cpu().double().requires_grad_()
+    z = torch.sparse_coo_tensor(
+        indices.cpu(), r, x.shape, is_coalesced=True
+    ).to_dense()[tuple(mask.cpu())]
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=0, atol=0)
+    g = torch.randn_like(y)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        (got,) = torch.autograd.grad(y, values, seed, retain_graph=True)
+        (want,) = torch.autograd.grad(z, r, seed.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(got.cpu(), want.float(), rtol=3e-6, atol=2e-6)
+        assert torch.equal(values, before)
+        assert torch.equal(seed, old)
