@@ -154,3 +154,28 @@ def test_vtc_permute(dtype):
         lambda g, t: (primal_vjp(g, t, axes),),
         x,
     )
+
+
+@pytest.mark.rms_norm
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_rmsnorm(dtype):
+    from flag_gems.experimental_ops.rmsnorm import primal_vjp, rmsnorm
+
+    for cols in (73, 4099):
+        x = _rand(dtype, 17, cols)
+        x[0].zero_()
+        w = torch.randn_like(x[0])
+
+        def backward(g, t, v):
+            dx, dw = primal_vjp(g, t, v, 0.002, needs)
+            assert (dx is not None, dw is not None) == needs
+            return dx, dw
+
+        for needs in ((True, True), (True, False), (False, True)):
+            _check(
+                lambda t, v: rmsnorm(t, v, 0.002),
+                lambda t, v: F.rms_norm(t, (cols,), v, 0.002),
+                backward,
+                x,
+                w,
+            )

@@ -21,6 +21,9 @@
 import torch
 import triton
 import triton.language as tl
+import vtc
+
+from flag_gems.runtime import torch_device_fn
 
 
 @triton.jit
@@ -37,29 +40,25 @@ def rmsnorm_kernel(
     row_start = pid * N
 
     # First pass: compute sum of squares across the row
-    col_start = 0
     acc = tl.zeros([1], dtype=tl.float32)
-    while col_start < N:
+    for col_start in range(0, N, BLOCK_SIZE):
         offs = col_start + tl.arange(0, BLOCK_SIZE)
         mask = offs < N
         x = tl.load(input_ptr + row_start + offs, mask=mask, other=0.0)
         x = x.to(tl.float32)
         acc += tl.sum(x * x, axis=0)
-        col_start += BLOCK_SIZE
 
     mean_sq = acc / N
     inv_rms = 1.0 / tl.sqrt(mean_sq + eps)
 
     # Second pass: normalize and scale
-    col_start = 0
-    while col_start < N:
+    for col_start in range(0, N, BLOCK_SIZE):
         offs = col_start + tl.arange(0, BLOCK_SIZE)
         mask = offs < N
         x = tl.load(input_ptr + row_start + offs, mask=mask, other=0.0).to(tl.float32)
         w = tl.load(weight_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         y = x * inv_rms * w
         tl.store(output_ptr + row_start + offs, y, mask=mask)
-        col_start += BLOCK_SIZE
 
 
 def rmsnorm(input_tensor: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6):
@@ -81,12 +80,7 @@ def rmsnorm(input_tensor: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6)
     w_c = w.contiguous()
 
     # Choose a reasonable BLOCK_SIZE (power-of-two up to 4096)
-    def next_pow2(v: int) -> int:
-        return 1 if v <= 1 else 1 << ((v - 1).bit_length())
-
-    BLOCK_SIZE = min(4096, max(128, next_pow2(N)))
-    num_warps = 4 if BLOCK_SIZE <= 1024 else 8
-
+    BLOCK_SIZE, num_warps = _rms_meta(N)
     grid = lambda meta: (M,)
 
     rmsnorm_kernel[grid](
@@ -100,3 +94,53 @@ def rmsnorm(input_tensor: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6)
         num_warps=num_warps,
     )
     return out
+
+
+def _rms_meta(n):
+    block = min(4096, max(128, triton.next_power_of_2(n)))
+    return block, 4 if block <= 1024 else 8
+
+
+def primal_vjp(grad, x, weight, eps=1e-6, needs=(True, True)):
+    """Differentiate both row loops without adding a statistics output."""
+    n = x.shape[-1]
+    if (
+        not x.is_cuda
+        or x.device != grad.device
+        or weight.device != x.device
+        or grad.shape != x.shape
+        or weight.numel() != n
+        or not n
+    ):
+        raise ValueError("Expected a matching point, weight and cotangent")
+    if not any(needs):
+        return None, None
+    rows = x.numel() // n
+    point = x.resolve_neg().float().contiguous().view(rows, n)
+    w = weight.resolve_neg().float().contiguous()
+    seed = grad.resolve_neg().float().contiguous().view(rows, n)
+    dx = torch.zeros_like(point) if needs[0] else None
+    dw = torch.zeros_like(w) if needs[1] else None
+    if rows:
+        block, warps = _rms_meta(n)
+        zeroed = tuple(
+            name for name, on in zip(("input_ptr", "weight_ptr"), needs) if on
+        )
+        with torch_device_fn.device(x.device):
+            reverse = vtc.autodiff(
+                rmsnorm_kernel, fast_math=True, zeroed_grad_args=zeroed
+            )
+            reverse[(rows,)](
+                vtc.Duplicated(point, dx) if needs[0] else vtc.Const(point),
+                vtc.Duplicated(w, dw) if needs[1] else vtc.Const(w),
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                rows,
+                n,
+                eps,
+                BLOCK_SIZE=block,
+                num_warps=warps,
+            )
+    return (
+        dx.view_as(x).to(x.dtype) if needs[0] else None,
+        dw.to(weight.dtype) if needs[1] else None,
+    )
