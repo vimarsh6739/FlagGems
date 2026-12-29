@@ -405,7 +405,7 @@ def test_pdist_backward_torch_dispatch(p):
     utils.gems_assert_close(dx, ref_dx, torch.float32)
 
 
-@pytest.mark.parametrize("power", [2.0])
+@pytest.mark.parametrize("power", [2.0, 1.0])
 def test_vtc_pdist(power):
     torch.manual_seed(305)
     x = torch.randn(9, 79, device=flag_gems.device)
@@ -430,7 +430,7 @@ def test_vtc_pdist(power):
         assert torch.equal(v, v0)
 
 
-@pytest.mark.parametrize("power", [2.0])
+@pytest.mark.parametrize("power", [2.0, 1.0])
 def test_vtc_pdist_feature_tail(power):
     torch.manual_seed(231)
     x = torch.randn(4, 1047, device=flag_gems.device, requires_grad=True)

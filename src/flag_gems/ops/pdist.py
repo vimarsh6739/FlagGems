@@ -102,22 +102,21 @@ def _pdist_forward_p1_kernel(
     x_ptr,
     out_ptr,
     N,
-    M,
+    M: tl.constexpr,
     stride_x,
     stride_out,
     BLOCK_M: tl.constexpr,
+    SEARCH_STEPS: tl.constexpr = 32,
 ):
     """Forward kernel for p=1 (Manhattan distance) case."""
     pid = tle.program_id(0)
 
-    num_pairs = N * (N - 1) // 2
-
-    if pid >= num_pairs:
-        return
+    # The launch is exactly the number of unordered pairs.
 
     lo = 0
     hi = N - 1
-    while lo < hi:
+    # The upper-bound search stays at its fixed point once lo == hi.
+    for _ in range(SEARCH_STEPS):
         mid = (lo + hi) // 2
         pairs_before_mid = mid * N - (mid * (mid + 1)) // 2
         if pairs_before_mid <= pid:
@@ -129,25 +128,25 @@ def _pdist_forward_p1_kernel(
     pairs_before_i = i * N - (i * (i + 1)) // 2
     j = pid - pairs_before_i + i + 1
 
-    if i >= N or j >= N:
-        return
-
     i_offset = i * stride_x
     j_offset = j * stride_x
 
-    m_offsets = tl.arange(0, BLOCK_M)
-    m_mask = m_offsets < M
+    dist = tl.full((), 0.0, tl.float32)
+    for start in range(0, M, BLOCK_M):
+        m_offsets = start + tl.arange(0, BLOCK_M)
+        m_mask = m_offsets < M
 
-    xi_vals = tl.load(x_ptr + i_offset + m_offsets, mask=m_mask, other=0.0).to(
-        tl.float32
-    )
-    xj_vals = tl.load(x_ptr + j_offset + m_offsets, mask=m_mask, other=0.0).to(
-        tl.float32
-    )
+        xi_vals = tl.load(x_ptr + i_offset + m_offsets, mask=m_mask, other=0.0).to(
+            tl.float32
+        )
+        xj_vals = tl.load(x_ptr + j_offset + m_offsets, mask=m_mask, other=0.0).to(
+            tl.float32
+        )
 
-    # Compute Manhattan distance: sum(|xi - xj|)
-    diff = tl.abs(xi_vals - xj_vals)
-    dist = tl.sum(diff, axis=0)
+        # Compute Manhattan distance: sum(|xi - xj|)
+        delta = xi_vals - xj_vals
+        diff = tl.where(delta == 0.0, 0.0, tl.abs(delta))
+        dist += tl.sum(diff, axis=0)
 
     out_idx = pid * stride_out
     tl.store(out_ptr + out_idx, dist.to(out_ptr.dtype.element_ty))
@@ -328,6 +327,7 @@ def pdist(x, p=2.0):
                 x.stride(0),
                 out.stride(0),
                 BLOCK_M=BLOCK_M,
+                SEARCH_STEPS=N.bit_length(),
             )
         elif math.isinf(p):
             _pdist_forward_inf_kernel[(num_pairs,)](
@@ -498,6 +498,8 @@ def pdist_backward(grad_output, x, p, pdist_out):
         return torch.zeros((N, M), dtype=x.dtype, device=x.device)
     if p == 2.0:
         fn = _pdist_forward_p2_kernel
+    elif p == 1.0:
+        fn = _pdist_forward_p1_kernel
     else:
         fn = None
     if fn is not None:
