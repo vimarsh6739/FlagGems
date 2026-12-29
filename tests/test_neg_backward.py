@@ -836,3 +836,20 @@ def test_neg_nan_payloads_and_signaling_bits(dtype, offset):
     torch.neg_(reference_values)
     assert flag_gems.neg_(values) is values
     utils.gems_assert_equal(backing, utils.to_reference(reference_backing))
+
+
+@pytest.mark.neg_backward
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+def test_neg_vtc_finite(dtype):
+    from flag_gems.ops.neg import neg_primal_vjp
+
+    x = torch.randn((33, 17), device=flag_gems.device, dtype=dtype)
+    a = x.cpu().double().requires_grad_()
+    y = torch.neg(a)
+    torch.testing.assert_close(flag_gems.neg(x).cpu(), y.to(dtype))
+    g = torch.randn_like(x)
+    for grad in (g, torch.zeros_like(g), g):
+        (ref,) = torch.autograd.grad(y, a, grad.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(neg_primal_vjp(grad).cpu(), ref.to(dtype))

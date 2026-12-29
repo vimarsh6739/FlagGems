@@ -25,6 +25,7 @@ from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.codegen_config_utils import get_codegen_config
+from flag_gems.utils.vtc import pointwise_vjp
 
 _NVIDIA_NAN_SEMANTICS = tl.constexpr(runtime_device.vendor_name == "nvidia")
 _MTHREADS_BF16_NEG = tl.constexpr(runtime_device.vendor_name == "mthreads")
@@ -173,7 +174,21 @@ _NEG_CODEGEN_CONFIG = replace(get_codegen_config(), prefer_block_pointer=False)
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")], config=_NEG_CODEGEN_CONFIG)
 @triton.jit
 def neg_func(x):
+    if _NVIDIA_NAN_SEMANTICS and (
+        x.dtype == tl.float32
+        or x.dtype == tl.float16
+        or x.dtype == tl.bfloat16
+        or x.dtype == tl.float64
+    ):
+        # Express the differentiable part as a multiplication while
+        # using native addition to quiet NaNs on the exceptional lanes.
+        return tl.where(x == x, x * (-1.0), x + x).to(x.dtype)
     return _negative_value(x)
+
+
+def neg_primal_vjp(seed):
+    """Numerical VJP. The independent ATen node also specifies NaN bits."""
+    return pointwise_vjp(neg_func, seed.resolve_neg(), seed.new_zeros(seed.shape))[0]
 
 
 try:
