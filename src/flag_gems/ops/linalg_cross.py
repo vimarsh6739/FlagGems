@@ -862,11 +862,11 @@ def _launch_linalg_cross_kernel(input, other, output, dim, layout=None, *, needs
                     output_component,
                     outer1_size,
                 ) = layout
-                if needs is not None:
-                    raise NotImplementedError(
-                        "Unintegrated complex_strided specialization"
-                    )
-                _linalg_cross_complex_strided_kernel[grid](
+                return _cross_launch(
+                    _linalg_cross_complex_strided_kernel,
+                    grid,
+                    needs,
+                    True,
                     input_real,
                     other_real,
                     output_real,
