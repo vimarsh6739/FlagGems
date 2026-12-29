@@ -198,28 +198,15 @@ def dot_kernel_fp32(
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offset < n_elements
 
-    inp = tl.load(inp_ptr + inp_stride * offset, mask=mask)
-    other = tl.load(other_ptr + other_stride * offset, mask=mask)
+    inp = tl.load(inp_ptr + inp_stride * offset, mask=mask, other=0.0)
+    other = tl.load(other_ptr + other_stride * offset, mask=mask, other=0.0)
 
     out = tl.sum(inp * other)
     tl.atomic_add(out_ptr, out)
 
 
 class VdotFunction(torch.autograd.Function):
-    """Autograd node for ``torch.vdot(self, other)``.
-
-    ``vdot`` conjugates its first operand, so its partials are *not* the
-    symmetric pair a plain dot product would give:
-
-        grad_self  = conj(grad_output) * other
-        grad_other = grad_output * self
-
-    These were checked against native Autograd rather than inferred. There is no
-    ``aten::vdot_backward`` schema, so the formula lives in
-    ``flag_gems.ops.vdot_backward`` and runs as Triton kernels. The
-    ``("vdot", ..., Autograd fallthrough)`` entry in ``_FULL_CONFIG`` is what
-    makes ``torch.vdot`` reach this node instead of ATen's.
-    """
+    """Differentiate the same contraction and reduction selected by vdot_impl."""
 
     @staticmethod
     def forward(ctx, self, other):
@@ -231,7 +218,7 @@ class VdotFunction(torch.autograd.Function):
         self_t, other = ctx.saved_tensors
         from flag_gems.ops.vdot_backward import vdot_backward
 
-        return vdot_backward(grad_output, self_t, other)
+        return vdot_backward(grad_output, self_t, other, _needs=ctx.needs_input_grad)
 
 
 def vdot(input: Tensor, other: Tensor):
@@ -258,7 +245,10 @@ def vdot_impl(input: Tensor, other: Tensor):
         input.size() == other.size()
     ), f"Input tensors must have the same size. Got {input.size()} and {other.size()}."
 
-    inp = input
+    if input.numel() == 0:
+        return input.new_zeros(())
+    inp = input.resolve_neg()
+    other = other.resolve_neg()
     inp_stride = inp.stride()[0]
     other_stride = other.stride()[0]
 

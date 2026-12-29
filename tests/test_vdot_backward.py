@@ -314,3 +314,41 @@ def test_vdot_backward_keeps_cpu_autograd():
     finally:
         lib._destroy()
         flag_gems.current_work_registrar = previous_registrar
+
+
+@pytest.mark.parametrize("dtype", [torch.float32])
+@pytest.mark.parametrize("needs", [(True, True), (True, False), (False, True)])
+def test_vtc_vdot(dtype, needs):
+    torch.manual_seed(274)
+    values = [
+        torch.randn(515, 3, device=flag_gems.device, dtype=dtype)[:, 1] for _ in needs
+    ]
+    if values[0].is_complex():
+        values[0] = values[0].conj()
+    xs = [x.requires_grad_(flag) for x, flag in zip(values, needs)]
+    refdtype = torch.complex128 if xs[0].is_complex() else torch.float64
+    points = [x.detach().cpu().to(refdtype).requires_grad_(x.requires_grad) for x in xs]
+    y = flag_gems.vdot(*xs)
+    z = torch.vdot(*points)
+    torch.testing.assert_close(
+        y.cpu(),
+        z.to(y.dtype),
+        atol=2e-2 if dtype == torch.float16 else 1e-5,
+        rtol=2e-3 if dtype == torch.float16 else 4e-6,
+    )
+    seed = torch.randn((), device=y.device, dtype=y.dtype)
+    old = [v.clone() for v in (*xs, y, seed)]
+    for g in (seed, torch.zeros_like(seed), seed):
+        got = torch.autograd.grad(
+            y, [x for x in xs if x.requires_grad], g, retain_graph=True
+        )
+        want = torch.autograd.grad(
+            z,
+            [x for x in points if x.requires_grad],
+            g.cpu().to(refdtype),
+            retain_graph=True,
+        )
+        for ga, gb in zip(got, want):
+            torch.testing.assert_close(ga.cpu(), gb.to(ga.dtype))
+    for v, u in zip((*xs, y, seed), old):
+        assert torch.equal(v, u)
