@@ -27,6 +27,7 @@ from flag_gems.utils import dim_compress, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.codegen_config_utils import get_codegen_config
 from flag_gems.utils.limits import get_dtype_max, get_dtype_min
+from flag_gems.utils.vtc_extrema import equal_extremum, row_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -352,9 +353,22 @@ def aminmax_backward(
     max_output,
     dim=None,
     keepdim=False,
+    *,
+    _launch=None,
 ):
     """Fuse the tie-aware amin and amax input gradients into one launch."""
     logger.debug("GEMS AMINMAX_BACKWARD")
+    if not inp.numel():
+        return torch.empty_like(inp)
+    if dim is not None and inp.ndim:
+        return row_vjp(
+            aminmax_kernel,
+            inp,
+            dim,
+            (min_output, max_output),
+            (grad_min, grad_max),
+            _launch,
+        )
     if dim is None or inp.ndim == 0:
         reduce_dims = tuple(range(inp.ndim))
     elif isinstance(dim, int):
@@ -439,7 +453,7 @@ def aminmax_backward(
 class AminmaxFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, dim, keepdim):
-        min_output, max_output = _aminmax_impl(inp, dim=dim, keepdim=keepdim)
+        min_output, max_output = _aminmax_impl(inp, dim=dim, keepdim=keepdim, ctx=ctx)
         ctx.save_for_backward(inp, min_output, max_output)
         ctx.dim = dim
         ctx.keepdim = keepdim
@@ -457,6 +471,7 @@ class AminmaxFunction(torch.autograd.Function):
                 max_output,
                 ctx.dim,
                 ctx.keepdim,
+                _launch=getattr(ctx, "launch", None),
             ),
             None,
             None,
@@ -523,7 +538,7 @@ def aminmax_kernel(
     min_out,
     max_out,
     M,
-    N,
+    N: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -542,20 +557,31 @@ def aminmax_kernel(
     acc_type = tl.float32 if dtype is tl.bfloat16 else dtype
     _min = tl.full([BLOCK_M, BLOCK_N], value=max_value, dtype=acc_type)
     _max = tl.full([BLOCK_M, BLOCK_N], value=min_value, dtype=acc_type)
+    has_nan = tl.full((BLOCK_M,), False, tl.int1)
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
         mask = row_mask & col_mask
         a = tl.load(inp + cols, mask=mask, other=min_value)
+        if dtype.is_floating():
+            has_nan |= tl.sum((a != a).to(tl.int32), 1) > 0
         _min = tl.where(mask, tl.minimum(_min, a), _min)
         _max = tl.where(mask, tl.maximum(_max, a), _max)
     min_result = tl.min(_min, axis=1)[:, None]
     max_result = tl.max(_max, axis=1)[:, None]
+    if dtype.is_floating():
+        min_result = equal_extremum(
+            inp, row_mask, min_result, has_nan, N, BLOCK_M, BLOCK_N
+        )
+        max_result = equal_extremum(
+            inp, row_mask, max_result, has_nan, N, BLOCK_M, BLOCK_N
+        )
     tl.store(min_out, min_result, row_mask)
     tl.store(max_out, max_result, row_mask)
 
 
-def _aminmax_impl(inp, dim=None, keepdim=False, *, out=None):
+def _aminmax_impl(inp, dim=None, keepdim=False, *, out=None, ctx=None):
+    inp = inp.resolve_neg()
     if dim is None:
         M = inp.numel()
         if M == 0:
@@ -623,7 +649,9 @@ def _aminmax_impl(inp, dim=None, keepdim=False, *, out=None):
 
         grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
         with torch_device_fn.device(inp.device):
-            aminmax_kernel[grid](inp, min_out, max_out, M, N)
+            _, meta = aminmax_kernel[grid](inp, min_out, max_out, M, N)
+            if ctx is not None:
+                ctx.launch = (aminmax_kernel.jit_function, grid(meta), (), meta)
         if not keepdim:
             min_out = min_out.squeeze(dim=dim)
             max_out = max_out.squeeze(dim=dim)

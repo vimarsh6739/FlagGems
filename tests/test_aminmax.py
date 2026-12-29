@@ -1136,6 +1136,46 @@ def test_aminmax_backward_single_kernel(tmp_path):
             if event.device_time_total > 0
         ]
 
-    backward = [(name, count) for name, count in launches if "aminmax" in name]
+    backward = [
+        (name, count) for name, count in launches if "revdiffeaminmax_kernel" in name
+    ]
     assert len(backward) == 1 and backward[0][1] == 1, launches
-    assert sum(count for _, count in launches) == 1, launches
+    fills = [n for name, n in launches if "FillFunctor" in name or "Memset" in name]
+    assert sum(fills) == 1, launches
+    assert sum(count for _, count in launches) == 2, launches
+
+
+@pytest.mark.parametrize("kind", ["axis"])
+@pytest.mark.parametrize("mode", ["ties", "nonfinite", "nan", "flat"])
+def test_vtc_both_extrema(kind, mode):
+    torch.manual_seed(913)
+    x = torch.randn(37, 131, device=flag_gems.device)
+    x[0, :2] = 32.0
+    x[-1, -1] = 32.0
+    x[-1, :2] = -32.0
+    x[0, -1] = -32.0
+    if mode == "nonfinite":
+        x[0] = float("-inf")
+        x[1] = float("inf")
+    elif mode == "nan":
+        x[2, 1] = float("nan")
+    elif mode == "flat":
+        x.zero_()
+    x = x.t().requires_grad_()
+    a = x.detach().cpu().double().requires_grad_()
+    dim = 1 if kind == "axis" else None
+    y = flag_gems._aminmax(x) if kind == "legacy" else flag_gems.aminmax(x, dim)
+    expected = (a.amin(dim), a.amax(dim))
+    torch.testing.assert_close(
+        tuple(v.cpu() for v in y), tuple(v.float() for v in expected), equal_nan=True
+    )
+    seeds = [torch.randn(*v.shape, 2, device=x.device)[..., 1] for v in y]
+    saved = [v.clone() for v in (x, *y, *seeds)]
+    for gs in (seeds, [torch.zeros_like(g) for g in seeds], seeds):
+        want = torch.autograd.grad(
+            expected, a, [g.cpu().double() for g in gs], retain_graph=True
+        )[0]
+        got = torch.autograd.grad(y, x, gs, retain_graph=True)[0]
+        torch.testing.assert_close(got.cpu(), want.float(), equal_nan=True)
+    for v, u in zip((x, *y, *seeds), saved):
+        torch.testing.assert_close(v, u, equal_nan=True, rtol=0.0, atol=0.0)
