@@ -18,6 +18,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -193,12 +194,12 @@ class NestedTensorFromMaskFunction(torch.autograd.Function):
     is scattered back to rows ``0..lengths[n]`` of ``t[n]`` and every padding
     row is zero. The backward kernel below performs that scatter directly from
     the packed buffer, so it never materializes the nested gradient as a padded
-    tensor and never launches a separate zero-fill.
+    tensor and leaves the remaining padding zero.
     """
 
     @staticmethod
     def forward(ctx, t, mask, mask_check, out_metadata):
-        nested = _nested_tensor_from_mask(t.detach(), mask, mask_check)
+        nested = _compact(t.detach(), mask, mask_check, ctx)
         sizes = nested._nested_tensor_size()
         strides = nested._nested_tensor_strides()
         storage_offsets = nested._nested_tensor_storage_offsets()
@@ -208,30 +209,31 @@ class NestedTensorFromMaskFunction(torch.autograd.Function):
 
         # Keep device-side copies of the two index tensors the backward kernel
         # reads, so no host-to-device copy happens inside the timed backward.
-        ctx.save_for_backward(
-            sizes[:, 0].contiguous().to(t.device),
-            storage_offsets.contiguous().to(t.device),
-        )
-        N, L, D = t.shape
-        ctx.dense_shape = (N, L, D)
-        span = L * D
-        block = 1024 if span >= 1024 else 1 << (span - 1).bit_length()
-        num_tiles = (span + block - 1) // block
-        ctx.launch = (
-            (N * num_tiles,),
-            num_tiles,
-            block,
-            span % block != 0,
-            N * span == 0,
-        )
+        ctx.dense_shape = tuple(t.shape)
         return nested.values()
 
     @staticmethod
     def backward(ctx, grad_values):
-        lengths, storage_offsets = ctx.saved_tensors
-        grad_t = _nested_tensor_from_mask_dense_grad(
-            grad_values, lengths, storage_offsets, ctx.dense_shape, ctx.launch
-        )
+        lengths, offsets = ctx.saved_tensors
+        n, length, d = ctx.dense_shape
+        grad_t = grad_values.new_zeros(ctx.dense_shape)
+        if grad_values.numel():
+            block = max(1, min(triton.next_power_of_2(length * d), 1024))
+            reverse = vtc.autodiff(
+                _nested_tensor_from_mask_compact_kernel.jit_function,
+                fast_math=True,
+                zeroed_grad_args=("t",),
+            )
+            with torch_device_fn.device(grad_t.device):
+                reverse[(n,)](
+                    vtc.Duplicated(torch.zeros_like(grad_t), grad_t),
+                    vtc.Const(lengths),
+                    vtc.Const(offsets),
+                    vtc.DuplicatedNoNeed.from_seed(grad_values.resolve_neg()),
+                    d,
+                    length,
+                    block,
+                )
         return grad_t, None, None, None
 
 
@@ -248,6 +250,10 @@ def _nested_tensor_from_mask(t, mask, mask_check=True):
     logger.debug("GEMS _NESTED_TENSOR_FROM_MASK")
     if t.requires_grad and torch.is_grad_enabled():
         return _nested_tensor_from_mask_autograd(t, mask, mask_check)
+    return _compact(t, mask, mask_check, None)
+
+
+def _compact(t, mask, mask_check, ctx):
     assert t.dim() == 3, "Input should be a 3D tensor, N * L * D"
     assert mask.dim() == 2, "Padding mask should be 2D"
     assert mask.dtype == torch.bool, "Expected mask to be a bool tensor"
@@ -310,6 +316,10 @@ def _nested_tensor_from_mask(t, mask, mask_check=True):
     #    offset is the cumulative ``lengths * D``. ``_nested_view_from_buffer``
     #    requires the size/strides/offsets metadata on CPU, so build it from the
     #    already-synced ``lengths``/``offsets`` on CPU.
+    if ctx is not None:
+        # Reuse the original row offsets directly. The manual gather used
+        # element offsets converted from the nested view's CPU metadata.
+        ctx.save_for_backward(lengths, offsets)
     lengths_cpu = lengths.to("cpu")
     offsets_cpu = offsets.to("cpu")
 

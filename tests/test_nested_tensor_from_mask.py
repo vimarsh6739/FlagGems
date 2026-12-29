@@ -393,3 +393,38 @@ def test_nested_tensor_from_mask_backward_large_tile_count():
         res_grad[0, :3], utils.to_reference(values.reshape(3, D)), dtype
     )
     assert torch.count_nonzero(res_grad[0, 3:]) == 0
+
+
+def test_vtc_nested_mask():
+    lengths = [0, 7, 41, 28]
+    shape = (4, 41, 37)
+    mask = (torch.arange(41)[None, :] < torch.tensor(lengths)[:, None]).to(
+        flag_gems.device
+    )
+
+    def packed(x):
+        return flag_gems._nested_tensor_from_mask(x, mask).values()
+
+    def oracle(a):
+        return torch.cat([a[i, :n].reshape(-1) for i, n in enumerate(lengths)])
+
+    torch.manual_seed(559)
+    x = torch.randn(shape, device=flag_gems.device, requires_grad=True)
+    old = x.detach().clone()
+    a = x.detach().cpu().double().requires_grad_()
+    z = oracle(a)
+    y = packed(x)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=0, atol=0)
+    seed = torch.randn((*y.shape, 2), device=x.device)[..., 1]
+    before = seed.clone()
+    want = torch.autograd.grad(z, a, seed.cpu().double())[0]
+    for g in (seed, torch.zeros_like(seed), seed):
+        got = torch.autograd.grad(y, x, g, retain_graph=True)[0]
+        torch.testing.assert_close(
+            got.cpu(),
+            want.float() if g is seed else torch.zeros_like(old.cpu()),
+            rtol=0,
+            atol=0,
+        )
+    assert torch.equal(seed, before)
+    assert torch.equal(x, old)
