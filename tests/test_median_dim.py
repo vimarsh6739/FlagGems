@@ -277,6 +277,7 @@ def test_median_dim_named_dim_preserves_names(keepdim):
         ("fp32_strided_key_select", torch.float32, 1, 73),
         ("f16_key_select", torch.float16, 2, 73),
         ("f16_strided_key_select", torch.float16, 1, 73),
+        ("fp64_key_select", torch.float64, 2, 73),
     ],
 )
 def test_vtc_median_saved_position(kind, dtype, dim, n):

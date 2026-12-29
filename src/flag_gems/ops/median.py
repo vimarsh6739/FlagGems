@@ -803,45 +803,54 @@ def median_fp64_key_select_kernel(
     indices,
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
+    GLOBAL: tl.constexpr = False,
+    saved=None,
 ):
     row = tl.program_id(0)
-    cols = tl.arange(0, BLOCK)
-    valid = cols < WIDTH
     base = row_data + row * WIDTH
-    data = tl.load(base + cols, mask=valid, other=0.0)
+    if saved is not None:
+        value = tl.load(saved + row)
+    elif REUSE_INDEX:
+        first_match = tl.load(indices + row)
+        value = tl.load(base + first_match)
+    else:
+        cols = tl.arange(0, BLOCK)
+        valid = cols < WIDTH
+        data = tl.load(base + cols, mask=valid, other=0.0)
 
-    nan_mask = valid & (data != data)
-    nan_i64 = nan_mask.to(tl.int64)
-    has_nan = tl.max(nan_i64, axis=0) != 0
-    first_nan = tl.argmax(nan_i64, axis=0)
-    nan_value = tl.load(base + first_nan, mask=has_nan, other=0.0)
+        nan_mask = valid & (data != data)
+        nan_i64 = nan_mask.to(tl.int64)
+        has_nan = tl.max(nan_i64, axis=0) != 0
+        first_nan = tl.argmax(nan_i64, axis=0)
 
-    keys = _fp64_order_key(data)
-    finite = valid & ~nan_mask
-    key_min_fill = tl.full((), 0xFFFFFFFFFFFFFFFF, dtype=tl.uint64)
-    key_max_fill = tl.full((), 0, dtype=tl.uint64)
-    row_min = tl.min(tl.where(finite, keys, key_min_fill), axis=0)
-    row_max = tl.max(tl.where(finite, keys, key_max_fill), axis=0)
+        keys = _fp64_order_key(data)
+        finite = valid & ~nan_mask
+        key_min_fill = tl.full((), 0xFFFFFFFFFFFFFFFF, dtype=tl.uint64)
+        key_max_fill = tl.full((), 0, dtype=tl.uint64)
+        row_min = tl.min(tl.where(finite, keys, key_min_fill), axis=0)
+        row_max = tl.max(tl.where(finite, keys, key_max_fill), axis=0)
 
-    lo = row_min
-    hi = row_max
-    rank = (WIDTH - 1) // 2
-    for _ in tl.static_range(0, 64):
-        mid = lo + ((hi - lo) >> 1)
-        le_count = tl.sum((finite & (keys <= mid)).to(tl.int32), axis=0)
-        take_left = le_count > rank
-        hi = tl.where(take_left, mid, hi)
-        lo = tl.where(take_left, lo, mid + 1)
+        lo = row_min
+        hi = row_max
+        rank = (WIDTH - 1) // 2
+        for _ in tl.static_range(0, 64):
+            mid = lo + ((hi - lo) >> 1)
+            le_count = tl.sum((finite & (keys <= mid)).to(tl.int32), axis=0)
+            take_left = le_count > rank
+            hi = tl.where(take_left, mid, hi)
+            lo = tl.where(take_left, lo, mid + 1)
 
-    selected_key = lo
-    key_match = finite & (keys == selected_key)
-    selected_key_first = tl.argmax(key_match.to(tl.int32), axis=0)
-    selected_value = tl.load(base + selected_key_first)
+        selected_key = lo
+        key_match = finite & (keys == selected_key)
+        selected_key_first = tl.argmax(key_match.to(tl.int32), axis=0)
 
-    selected_value = tl.where(has_nan, nan_value, selected_value)
-    first_match = tl.where(has_nan, first_nan, selected_key_first)
-    tl.store(values + row, selected_value)
-    tl.store(indices + row, first_match.to(tl.int64))
+        first_match = tl.where(has_nan, first_nan, selected_key_first)
+        tl.store(indices + row, first_match.to(tl.int64))
+        value = tl.load(base + first_match)
+    if GLOBAL:
+        value = _median_representative(base, value, WIDTH, BLOCK)
+    tl.store(values + row, value)
 
 
 @libentry()
@@ -1394,6 +1403,7 @@ def _median_fp64_key_select(row_data, output_shape):
             indices.reshape(rows),
             WIDTH=width,
             BLOCK=block,
+            GLOBAL=not output_shape,
             num_warps=num_warps,
         )
     return values, indices
@@ -1590,6 +1600,8 @@ def _median_entry(x, dim):
         return median_fp32_key_select_kernel
     if _use_f16_key_select(x.dtype, width):
         return median_f16_key_select_kernel
+    if _use_fp64_key_select(x.dtype, width):
+        return median_fp64_key_select_kernel
     if _use_lastdim_sort(x.dtype, width) and width > _DIRECT_REDUCTION_LIMIT:
         return median_lastdim_sort_kernel
     return median_small_dim_kernel
@@ -1660,6 +1672,8 @@ def _global_median_entry(x):
         return median_fp32_key_select_kernel
     if _use_f16_key_select(x.dtype, n):
         return median_f16_key_select_kernel
+    if _use_fp64_key_select(x.dtype, n):
+        return median_fp64_key_select_kernel
 
     raise NotImplementedError("Expected a single-program floating median")
 
