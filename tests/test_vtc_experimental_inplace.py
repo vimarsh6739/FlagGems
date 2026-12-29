@@ -95,3 +95,9 @@ def test_vtc_cosh_inplace(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_neg_inplace(dtype):
     _check("neg", dtype)
+
+
+@pytest.mark.rad2deg
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_rad2deg_inplace(dtype):
+    _check("rad2deg", dtype)

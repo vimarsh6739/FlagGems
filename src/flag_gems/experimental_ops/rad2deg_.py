@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import overwrite_vjp
+
 
 @triton.jit
 def rad2deg__kernel(x_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
@@ -61,3 +63,8 @@ def rad2deg_(*args, **kwargs):
         original.copy_(x)
         return original
     return x
+
+
+def inplace_vjp(grad, x):
+    """Differentiate the overwritten vector from its original point."""
+    return overwrite_vjp(rad2deg__kernel, grad, x)
