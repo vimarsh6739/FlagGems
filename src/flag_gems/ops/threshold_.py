@@ -37,3 +37,10 @@ def threshold_func(x, threshold, value):
 def threshold_(A, threshold, value):
     logger.debug("GEMS THRESHOLD_")
     return threshold_func(A, threshold, value, out0=A)
+
+
+def inplace_vjp(grad, x, threshold, value):
+    """Use disjoint bindings for the generated input and output pointers."""
+    from flag_gems.utils.vtc import pointwise_vjp
+
+    return pointwise_vjp(threshold_func, grad, x, threshold, value)[0]
