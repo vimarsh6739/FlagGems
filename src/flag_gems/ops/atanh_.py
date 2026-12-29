@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc_experimental import overwrite_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -77,3 +78,14 @@ def atanh_(*args, **kwargs):
     with torch_device_fn.device(x.device):
         atanh_kernel_[grid](x, n_elements, BLOCK_SIZE=1024, COMPUTE_IN_FP32=use_fp32)
     return x
+
+
+def inplace_vjp(grad, x):
+    """Replay the overwritten vector from its pre-mutation point."""
+    return overwrite_vjp(
+        atanh_kernel_,
+        grad,
+        x,
+        COMPUTE_IN_FP32=x.dtype in (torch.float16, torch.bfloat16),
+        allow_double=True,
+    )
