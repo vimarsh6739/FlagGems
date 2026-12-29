@@ -17,40 +17,15 @@ import logging
 
 import torch
 import triton
-import triton.language as tl
+import vtc
 
+from flag_gems.ops.hardshrink import _hardshrink_kernel
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
 
-@triton.jit
-def hardshrink_backward_kernel(
-    grad_out_ptr,
-    self_ptr,
-    out_ptr,
-    n_elements,
-    lambd,
-    BLOCK_SIZE: tl.constexpr,
-):
-    pid = tl.program_id(axis=0)
-    block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-
-    grad_out = tl.load(grad_out_ptr + offsets, mask=mask, other=0)
-    x = tl.load(self_ptr + offsets, mask=mask, other=0)
-
-    x32 = x.to(tl.float32)
-    go32 = grad_out.to(tl.float32)
-
-    # ATen semantics: grad = 0 where |self| <= lambd, grad_out elsewhere.
-    # This (negated) form keeps the gradient at NaN / +-inf inputs, matching ATen.
-    zero = tl.zeros(go32.shape, dtype=tl.float32)
-    out32 = tl.where(tl.abs(x32) <= lambd, zero, go32)
-
-    res = out32.to(grad_out.dtype)
-    tl.store(out_ptr + offsets, res, mask=mask)
+_reverse = vtc.autodiff(_hardshrink_kernel, fast_math=True, zeroed_grad_args=("x_ptr",))
 
 
 def _check_supported_dtype(t: torch.Tensor):
@@ -71,17 +46,17 @@ def _launch_hardshrink_backward_kernel(
         return
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     with torch_device_fn.device(out.device):
-        hardshrink_backward_kernel[grid](
-            grad_out,
-            self_t,
-            out,
+        # The out variant may alias the point or the seed.
+        dx = torch.zeros_like(self_t)
+        _reverse[grid](
+            vtc.Duplicated(self_t, dx),
+            vtc.DuplicatedNoNeed.from_seed(grad_out),
             n_elements,
             float(lambd),
-            # Simple 1D masked elementwise kernel; 1024 keeps blocks warp-aligned
-            # and saturates memory bandwidth without grid-size overhead.
             BLOCK_SIZE=1024,
             num_warps=4,
         )
+        out.copy_(dx)
 
 
 def hardshrink_backward(grad_out: torch.Tensor, self_t: torch.Tensor, lambd=0.5):

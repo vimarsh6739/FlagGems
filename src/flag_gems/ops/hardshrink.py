@@ -33,9 +33,9 @@ def _hardshrink_kernel(x_ptr, out_ptr, n_elements, lambd, BLOCK_SIZE: tl.constex
     mask = offsets < n_elements
 
     x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
-    # hardshrink(x) = x if |x| > lambd else 0
-    keep = (x > lambd) | (x < -lambd)
-    y = tl.where(keep, x, 0.0)
+    # The closed interval also gives the ATen convention at NaN.
+    inside = (x <= lambd) & (x >= -lambd)
+    y = tl.where(inside, 0.0, x)
     tl.store(out_ptr + offsets, y, mask=mask)
 
 

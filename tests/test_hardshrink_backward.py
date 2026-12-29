@@ -89,3 +89,14 @@ def test_hardshrink_backward_special_values():
     res_out = flag_gems.hardshrink_backward(grad_output, inp, 0.5)
 
     utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
+
+
+@pytest.mark.hardshrink_backward
+def test_hardshrink_vjp_boundary():
+    x = torch.tensor([float("nan"), -0.5, 0.5, 0, 1, -2], device=flag_gems.device)
+    dy = torch.arange(1.0, 7.0, device=x.device)
+    ref = x.cpu().double().requires_grad_()
+    y = torch.nn.functional.hardshrink(ref)
+    gold = torch.autograd.grad(y, ref, dy.cpu().double())[0]
+    torch.testing.assert_close(flag_gems.hardshrink(x).cpu(), y.float(), equal_nan=True)
+    torch.testing.assert_close(flag_gems.hardshrink_backward(dy, x).cpu(), gold.float())
