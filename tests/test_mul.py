@@ -1424,3 +1424,22 @@ def test_mul_vtc_scalar():
     torch.testing.assert_close(mul(x, -0.625).cpu(), z.float())
     (ref,) = torch.autograd.grad(z, a, dy.cpu().double())
     torch.testing.assert_close(mul_scalar_primal_vjp(dy, x, -0.625).cpu(), ref.float())
+
+
+@pytest.mark.mul_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_mul_vtc_low_precision_reductions(dtype):
+    from flag_gems.ops.mul import mul_backward
+
+    # Round repeated products before summing the broadcast dimensions.
+    x = torch.randn(7, 13, 41, dtype=dtype, device=flag_gems.device, requires_grad=True)
+    y = torch.randn(1, 13, 1, dtype=dtype, device=flag_gems.device, requires_grad=True)
+    g = torch.randn_like(x)
+    out = x * y
+    before = g.clone()
+    for dy in (g, torch.zeros_like(g), g):
+        ref = torch.autograd.grad(out, (x, y), dy, retain_graph=True)
+        got = mul_backward(dy, x, y)
+        for value, want in zip(got, ref):
+            torch.testing.assert_close(value, want)
+    assert torch.equal(before, g)

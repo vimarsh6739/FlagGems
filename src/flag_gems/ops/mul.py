@@ -1113,7 +1113,11 @@ def mul_primal_vjp(
             return None
         if not t.is_complex() and g.is_complex():
             g = g.real
-        return g.sum_to_size(t.shape).to(t.dtype)
+        if g.shape != t.shape:
+            from flag_gems.ops.sum_to_size import sum_to_size
+
+            g = sum_to_size(g, t.shape)
+        return g.to(t.dtype)
 
     return tuple(restore(g, t) for g, t in zip(grad, (input, other)))
 
