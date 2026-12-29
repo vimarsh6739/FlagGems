@@ -317,7 +317,25 @@ def masked_fill_vjp(grad, inp, mask, value, *, value_grad=False):
         if value_grad:
             raise NotImplementedError("Only input activity for complex fills")
         if isinstance(value, torch.Tensor):
-            raise NotImplementedError("Expected a host scalar")
+            if (
+                value.dtype != inp.dtype
+                or value.device != inp.device
+                or value.ndim != 0
+            ):
+                raise TypeError("Expected a matching complex device scalar")
+            parts = torch.view_as_real(value.resolve_conj().resolve_neg())
+            return complex_input_vjp(
+                masked_fill_complex_tensor_kernel,
+                grad,
+                mask,
+                parts[0],
+                parts[1],
+                True,
+                False,
+                False,
+                False,
+                False,
+            )
         fill = complex(value)
         a, bits = _scalar_payload(fill.real, inp.real.dtype)
         b, _ = _scalar_payload(fill.imag, inp.real.dtype)

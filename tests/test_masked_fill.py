@@ -416,7 +416,9 @@ def test_masked_fill_complex_aliasing_device_scalar_is_snapshotted(value_view):
     utils.gems_assert_equal(actual_base, expected_base)
 
 
-@pytest.mark.parametrize("cplx,tensor", [(False, False), (False, True), (True, False)])
+@pytest.mark.parametrize(
+    "cplx,tensor", [(False, False), (False, True), (True, False), (True, True)]
+)
 def test_vtc_masked_fill(cplx, tensor):
     from flag_gems.ops.masked_fill import masked_fill, masked_fill_vjp
 
