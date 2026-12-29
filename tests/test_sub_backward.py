@@ -331,7 +331,7 @@ def test_sub_backward_cpu_isolation_while_enabled(monkeypatch):
 
 
 @pytest.mark.sub_backward
-@pytest.mark.parametrize("kind", ["rr", "sr"])
+@pytest.mark.parametrize("kind", ["rr", "sr", "rs"])
 @pytest.mark.parametrize("activity", ["both", "only"])
 def test_vtc_sub(kind, activity):
     torch.manual_seed(488)
@@ -391,5 +391,10 @@ def test_vtc_sub(kind, activity):
         )
         for t, r in zip(actual, want):
             check(t, r)
+        if kind == "rs":
+            from flag_gems.ops.sub import sub_scalar_value_and_vjp
 
+            y, dx = sub_scalar_value_and_vjp(args[0], args[1], a, seed)
+            check(y, target)
+            check(dx, want[0])
     assert all(torch.equal(v, w) for v, w in zip(tensors, before))

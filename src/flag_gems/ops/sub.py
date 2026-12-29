@@ -16,6 +16,7 @@ import logging
 
 import torch
 import triton
+import vtc
 
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.arithmetic_contracts import (
@@ -23,7 +24,7 @@ from flag_gems.utils.arithmetic_contracts import (
     validate_alpha,
 )
 from flag_gems.utils.pointwise_dynamic import ComplexMode
-from flag_gems.utils.vtc import pointwise_vjp
+from flag_gems.utils.vtc import _BoundEntry, _reverse, pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +156,42 @@ def _reduce_to_shape(grad, shape):
     return grad.reshape(shape)
 
 
+def sub_scalar_value_and_vjp(x, other, alpha, seed):
+    """Joint primal and VJP for the real tensor-minus-scalar form.
+
+    Its handwritten pullback returns a view of the incoming cotangent.
+    Include the primal to give both sides a measurable GPU step.
+    """
+    if (
+        x.is_complex()
+        or x.shape != seed.shape
+        or x.dtype != seed.dtype
+        or x.device != seed.device
+        or torch.is_tensor(other)
+    ):
+        raise ValueError(
+            "Expected matching real input and cotangent and a scalar other"
+        )
+    point = x.resolve_neg().contiguous().view(-1)
+    dx = torch.zeros_like(point)
+    out = torch.empty_like(point)
+    if point.numel():
+        grad = seed.resolve_neg().clone(memory_format=torch.contiguous_format).view(-1)
+        p = sub_func_tensor_scalar.materialize(1)
+        reverse = _reverse(p.jit_function, (0,), False)
+        entry = _BoundEntry(
+            reverse,
+            (
+                vtc.Duplicated(point, dx),
+                vtc.Const(other),
+                vtc.Const(alpha),
+                vtc.Duplicated(out, grad),
+            ),
+        )
+        p.wrapper(point, other, alpha, out0=out, _entry=entry)
+    return out.view(x.shape), dx.view(x.shape)
+
+
 class _Sub(torch.autograd.Function):
     """Subtraction with native ATen gradient semantics for every operand form."""
 
@@ -187,14 +224,15 @@ class _Sub(torch.autograd.Function):
             elif ctx.b_is_tensor:
                 fn = sub_func_scalar_tensor
                 args = (0.0, point())
+
             else:
-                fn = None
-            if fn is not None:
-                # The Jacobian only depends on alpha. Autograd reduces
-                # the elementwise gradients to the original shapes.
-                grads = pointwise_vjp(fn, seed, *args, ctx.alpha, active=active)
-                result = dict(zip(active, grads))
-                return result.get(0), result.get(1), None
+                fn = sub_func_tensor_scalar
+                args = (point(), 0.0)
+            # The Jacobian only depends on alpha. Autograd reduces
+            # the elementwise gradients to the original shapes.
+            grads = pointwise_vjp(fn, seed, *args, ctx.alpha, active=active)
+            result = dict(zip(active, grads))
+            return result.get(0), result.get(1), None
         grad_A = grad_B = None
         if ctx.a_is_tensor and ctx.needs_input_grad[0]:
             grad_A = _reduce_to_shape(grad_output, ctx.a_shape).to(ctx.a_dtype)
