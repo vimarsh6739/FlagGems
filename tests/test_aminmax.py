@@ -1145,7 +1145,7 @@ def test_aminmax_backward_single_kernel(tmp_path):
     assert sum(count for _, count in launches) == 2, launches
 
 
-@pytest.mark.parametrize("kind", ["axis"])
+@pytest.mark.parametrize("kind", ["axis", "full"])
 @pytest.mark.parametrize("mode", ["ties", "nonfinite", "nan", "flat"])
 def test_vtc_both_extrema(kind, mode):
     torch.manual_seed(913)
