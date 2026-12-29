@@ -228,9 +228,13 @@ def test_amax_backward_single_kernel():
         for event in prof.key_averages()
         if event.device_time_total > 0
     ]
-    backward = [(name, count) for name, count in launches if "amax" in name]
+    backward = [
+        (name, count) for name, count in launches if "revdiffeamax_kernel" in name
+    ]
     assert len(backward) == 1 and backward[0][1] == 1, launches
-    assert sum(count for _, count in launches) == 1, launches
+    fills = [n for name, n in launches if "FillFunctor" in name or "Memset" in name]
+    assert sum(fills) == 1, launches
+    assert sum(count for _, count in launches) == 2, launches
 
 
 @pytest.mark.amax_backward
@@ -243,3 +247,28 @@ def test_amax_backward_contiguous_permutation():
     dx = torch.autograd.grad(got, x, torch.ones_like(got))[0]
     dx_ref = torch.autograd.grad(expected, ref, torch.ones_like(expected))[0]
     utils.gems_assert_equal(dx, dx_ref)
+
+
+@pytest.mark.parametrize("axis", [(1,), (0, 2)])
+def test_vtc_axis_amax(axis):
+    torch.manual_seed(723)
+    x = torch.randn(7, 37, 131, device=flag_gems.device)
+    x[0, 0, :] = 100.0
+    x[0, 3, :] = 100.0
+    x[0, 29, :] = 100.0
+    x[1, :, 0] = float("-inf")
+    x[2, :, 1] = float("inf")
+    x[4, 13, 2] = float("nan")
+    x = x.transpose(0, 2).requires_grad_()
+    a = x.detach().cpu().double().requires_grad_()
+    y = flag_gems.amax(x, axis, False)
+    z = torch.amax(a, axis)
+    torch.testing.assert_close(y.cpu(), z.float(), equal_nan=True)
+    seed = torch.randn(*y.shape, 2, device=x.device)[..., 1]
+    saved = [v.clone() for v in (x, y, seed)]
+    for g in (seed, torch.zeros_like(seed), seed):
+        got = torch.autograd.grad(y, x, g, retain_graph=True)[0]
+        want = torch.autograd.grad(z, a, g.cpu().double(), retain_graph=True)[0]
+        torch.testing.assert_close(got.cpu(), want.float(), equal_nan=True)
+    for v, u in zip((x, y, seed), saved):
+        torch.testing.assert_close(v, u, equal_nan=True, rtol=0.0, atol=0.0)

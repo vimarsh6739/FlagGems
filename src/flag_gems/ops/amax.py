@@ -25,6 +25,8 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.limits import get_dtype_min
+from flag_gems.utils.vtc_extrema import equal_extremum, row_vjp
+from flag_gems.utils.vtc_reduce import launch_reduction
 
 logger = logging.getLogger(__name__)
 
@@ -33,9 +35,9 @@ logger = logging.getLogger(__name__)
 def _logical_offset(linear, shapes: tl.constexpr, strides: tl.constexpr):
     offset = linear * 0
     for axis in tl.static_range(len(shapes) - 1, -1, -1):
-        coordinate = linear % shapes.value[axis]
-        linear = linear // shapes.value[axis]
-        offset += coordinate * strides.value[axis]
+        coordinate = linear % shapes[axis]
+        linear = linear // shapes[axis]
+        offset += coordinate * strides[axis]
     return offset
 
 
@@ -112,9 +114,11 @@ def _contiguous_strides(shape):
     return tuple(strides)
 
 
-def amax_backward(grad_output, inp, output, dim=None, keepdim=False):
+def amax_backward(grad_output, inp, output, dim=None, keepdim=False, *, _launch=None):
     """Compute the tie-aware amax input gradient in one Triton launch."""
     logger.debug("GEMS AMAX_BACKWARD")
+    if dim is not None and (isinstance(dim, int) or len(dim)):
+        return row_vjp(amax_kernel, inp, dim, (output,), (grad_output,), _launch)
     if dim is None or (not isinstance(dim, int) and len(dim) == 0):
         reduce_dims = tuple(range(inp.ndim))
     elif isinstance(dim, int):
@@ -172,7 +176,7 @@ def amax_backward(grad_output, inp, output, dim=None, keepdim=False):
 class AmaxFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, dim, keepdim):
-        output = _amax_impl(inp, dim=dim, keepdim=keepdim)
+        output = _amax_impl(inp, dim=dim, keepdim=keepdim, ctx=ctx)
         ctx.save_for_backward(inp, output)
         ctx.dim = dim
         ctx.keepdim = keepdim
@@ -182,7 +186,14 @@ class AmaxFunction(torch.autograd.Function):
     def backward(ctx, grad_output):
         inp, output = ctx.saved_tensors
         return (
-            amax_backward(grad_output, inp, output, ctx.dim, ctx.keepdim),
+            amax_backward(
+                grad_output,
+                inp,
+                output,
+                ctx.dim,
+                ctx.keepdim,
+                _launch=getattr(ctx, "launch", None),
+            ),
             None,
             None,
         )
@@ -230,7 +241,7 @@ def amax_kernel(
     inp,
     out,
     M,
-    N,
+    N: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -246,17 +257,24 @@ def amax_kernel(
 
     acc_type = tl.float32 if dtype is tl.bfloat16 else dtype
     _all = tl.full([BLOCK_M, BLOCK_N], value=min_value, dtype=acc_type)
+    has_nan = tl.full((BLOCK_M,), False, tl.int1)
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
-        mask = row_mask and col_mask
+        mask = row_mask & col_mask
         a = tl.load(inp + cols, mask, other=min_value)
+        if dtype.is_floating():
+            has_nan |= tl.sum((a != a).to(tl.int32), axis=1) > 0
         _all = tl.maximum(_all, a)
     all = tl.max(_all, axis=1)[:, None]
-    tl.store(out, all, row_mask)
+    if dtype.is_floating():
+        result = equal_extremum(inp, row_mask, all, has_nan, N, BLOCK_M, BLOCK_N)
+        tl.store(out, result, row_mask)
+    else:
+        tl.store(out, all, row_mask)
 
 
-def _amax_impl(inp, dim=None, keepdim=False):
+def _amax_impl(inp, dim=None, keepdim=False, ctx=None):
     if dim is None or len(dim) == 0:
         M = inp.numel()
         block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
@@ -290,7 +308,7 @@ def _amax_impl(inp, dim=None, keepdim=False):
 
         shape = list(inp.shape)
         dim = [d % inp.ndim for d in dim]
-        inp = dim_compress(inp, dim)
+        inp = dim_compress(inp.resolve_neg(), dim)
         N = 1
         for i in dim:
             N *= shape[i]
@@ -301,7 +319,7 @@ def _amax_impl(inp, dim=None, keepdim=False):
 
         grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
         with torch_device_fn.device(inp.device):
-            amax_kernel[grid](inp, out, M, N)
+            launch_reduction(ctx, amax_kernel, grid, inp, out, M, N)
         if not keepdim:
             out = out.squeeze(dim=dim)
         return out
