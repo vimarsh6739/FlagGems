@@ -474,7 +474,7 @@ def nansum_dim_kernel_non_inner(
     output_ptr,
     input_ptr,
     M,
-    N,
+    N: tl.constexpr,
     K,
     TILE_N: tl.constexpr,
     TILE_K: tl.constexpr,
@@ -659,8 +659,16 @@ def nansum_dim(inp, dim=None, keepdim=False, *, dtype=None, _ctx=None):
         with torch_device_fn.device(inp.device):
             if K > 1:
                 grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
-                nansum_dim_kernel_non_inner[grid](
-                    out, inp, M, N, K, WIDE_INDEX=inp.numel() > _INT32_MAX
+                launch_reduction(
+                    _ctx,
+                    nansum_dim_kernel_non_inner,
+                    grid,
+                    out,
+                    inp,
+                    M,
+                    N,
+                    K,
+                    WIDE_INDEX=inp.numel() > _INT32_MAX,
                 )
             else:
                 grid = lambda meta: (triton.cdiv(M, meta["TILE_M"]), 1, 1)
