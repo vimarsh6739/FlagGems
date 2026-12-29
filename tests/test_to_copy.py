@@ -136,8 +136,13 @@ def test_to_copy_backward_fused_kernel_count(dtype):
         for event in prof.key_averages()
         if event.device_time_total > 0
     ]
-    backward = [(name, count) for name, count in launches if "to_copy_backward" in name]
+    backward = [
+        (name, count)
+        for name, count in launches
+        if "revdiffe_to_copy_func_kernel_rank_1" in name
+    ]
     assert len(backward) == 1 and backward[0][1] == 1, launches
+    assert all("to_copy_backward" not in name for name, _ in launches)
 
 
 @pytest.mark.to_copy
@@ -368,3 +373,30 @@ def test_to_copy_backward_negative_view():
     loss = (z.conj() - 1j).abs().square().mean()
     (actual,) = torch.autograd.grad(loss, inp)
     torch.testing.assert_close(actual, torch.full_like(inp, 4))
+
+
+@pytest.mark.parametrize(
+    "src,dst",
+    [
+        (torch.float32, torch.float16),
+        (torch.float16, torch.float32),
+        (torch.float32, torch.float64),
+    ],
+)
+def test_vtc_copy_cast(src, dst):
+    from flag_gems.ops.to import to_copy
+
+    torch.manual_seed(901)
+    x = torch.randn(17, 103, device=flag_gems.device, dtype=src).t()
+    old = x.clone()
+    y = to_copy(x.requires_grad_(), dtype=dst)
+    ref = old.cpu().double().requires_grad_()
+    z = ref.to(dst)
+    torch.testing.assert_close(y.cpu(), z, rtol=0, atol=0)
+    seed = torch.randn(17, 103, device=x.device, dtype=dst).t()
+    original = seed.clone()
+    for g in (seed, torch.zeros_like(seed), seed):
+        (dx,) = torch.autograd.grad(y, x, g, retain_graph=True)
+        (want,) = torch.autograd.grad(z, ref, g.cpu(), retain_graph=True)
+        torch.testing.assert_close(dx.cpu(), want.to(src), rtol=0, atol=0)
+    assert torch.equal(x, old) and torch.equal(seed, original)

@@ -18,10 +18,10 @@ from typing import Optional
 
 import torch
 import triton
-import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry, pointwise_dynamic
+from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -74,25 +74,6 @@ def _allocate_preserve_format(x: torch.Tensor, empty_kwargs: dict) -> torch.Tens
     return torch.empty_like(x, memory_format=torch.preserve_format, **empty_kwargs)
 
 
-@libentry()
-@triton.jit
-def _to_copy_backward_kernel(
-    grad_output_ptr,
-    grad_input_ptr,
-    n_elements,
-    BLOCK_SIZE: tl.constexpr,
-    LARGE: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    if LARGE:
-        pid = pid.to(tl.int64)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-
-    grad_output = tl.load(grad_output_ptr + offsets, mask=mask, other=0.0)
-    tl.store(grad_input_ptr + offsets, grad_output, mask=mask)
-
-
 def to_copy_backward(grad_output: torch.Tensor, input_dtype: torch.dtype):
     """Cast ``grad_output`` back to the dtype of the original ``_to_copy`` input."""
     logger.debug("GEMS TO_COPY_BACKWARD")
@@ -105,29 +86,12 @@ def to_copy_backward(grad_output: torch.Tensor, input_dtype: torch.dtype):
     if grad_output.dtype == input_dtype:
         return grad_output
 
-    grad_output = grad_output.resolve_neg().contiguous()
-    grad_input = torch.empty_like(
-        grad_output,
-        dtype=input_dtype,
-        memory_format=torch.contiguous_format,
-    )
-    n_elements = grad_output.numel()
-    if n_elements == 0:
-        return grad_input
-
-    # This memory-bound cast uses a wide tile to amortize launch overhead while
-    # retaining enough blocks to saturate large NVIDIA GPUs.
-    block_size = 1024
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    # Floating copy/cast is linear. No input is retained by the
+    # forward. Replay the rank-one generated kernel at a zero point of
+    # the source dtype with the original result dtype as the seed.
+    point = grad_output.new_zeros(grad_output.shape, dtype=input_dtype)
     with torch_device_fn.device(grad_output.device):
-        _to_copy_backward_kernel[grid](
-            grad_output.reshape(-1),
-            grad_input.reshape(-1),
-            n_elements,
-            BLOCK_SIZE=block_size,
-            LARGE=n_elements > 2147483647,
-        )
-    return grad_input
+        return pointwise_vjp(_to_copy_func, grad_output.resolve_neg(), point)[0]
 
 
 def _to_copy_same_device(x, target_dtype, target_device, target_memory_format):
