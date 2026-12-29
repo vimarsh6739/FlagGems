@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import binary_vjp
+
 
 @triton.jit
 def xlogy_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
@@ -30,8 +32,10 @@ def xlogy_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     x_f32 = x.to(tl.float32)
     y_f32 = y.to(tl.float32)
 
-    # result = where(x == 0, 0, x * log(y))
-    res = tl.where(x_f32 == 0.0, 0.0, x_f32 * tl.log(y_f32))
+    # On positive finite lanes the product is already zero at x=0
+    # and keeps its dependence on x. Preserve all exceptional branches.
+    regular = (y_f32 > 0.0) & (y_f32 < float("inf"))
+    res = tl.where((x_f32 == 0.0) & ~regular, 0.0, x_f32 * tl.log(y_f32))
 
     tl.store(out_ptr + offsets, res, mask=mask)
 
@@ -135,3 +139,8 @@ def xlogy_OutScalar_Self(self, other: torch.Tensor, out: torch.Tensor):
 
 def xlogy_OutScalar_Other(self: torch.Tensor, other, out: torch.Tensor):
     return _launch_xlogy(self, other, out=out)
+
+
+def primal_vjp(grad, x, y, needs=(True, True)):
+    """Reverse the dense positive-logarithm specialization."""
+    return binary_vjp(xlogy_kernel, grad, x, y, needs, dtype=torch.result_type(x, y))

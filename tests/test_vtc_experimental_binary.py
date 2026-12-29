@@ -121,3 +121,14 @@ def test_vtc_logaddexp2(dtype):
 @pytest.mark.logaddexp2
 def test_vtc_logaddexp2_broadcast():
     _check("logaddexp2", torch.float32, broadcast=True)
+
+
+@pytest.mark.xlogy
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_xlogy(dtype):
+    _check("xlogy", dtype)
+
+
+@pytest.mark.xlogy
+def test_vtc_xlogy_broadcast():
+    _check("xlogy", torch.float32, broadcast=True)
