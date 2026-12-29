@@ -18,6 +18,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -50,6 +51,7 @@ def var_mean_welford_kernel(
     N,
     correction,
     BLOCK_N: tl.constexpr,
+    STATIC_N: tl.constexpr = 0,
 ):
     # One row per program to avoid autotune correctness issues on some backends.
     cdtype: tl.constexpr = (
@@ -61,7 +63,7 @@ def var_mean_welford_kernel(
     Mean = Mean + pid
 
     _sum = tl.zeros([BLOCK_N], dtype=cdtype)
-    for off in range(0, N, BLOCK_N):
+    for off in range(0, STATIC_N if STATIC_N else N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)
         mask = cols < N
         x = tl.load(X + cols, mask, other=0.0).to(cdtype)
@@ -69,7 +71,7 @@ def var_mean_welford_kernel(
     mean = tl.sum(_sum) / N
 
     _acc = tl.zeros([BLOCK_N], dtype=cdtype)
-    for off in range(0, N, BLOCK_N):
+    for off in range(0, STATIC_N if STATIC_N else N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)
         mask = cols < N
         x = tl.load(X + cols, mask, other=0.0).to(cdtype)
@@ -249,3 +251,45 @@ def _var_mean_forward(x, dim, *, correction, keepdim):
         else:
             var_mean_welford_kernel[(M,)](x, var, mean, M, N, correction, BLOCK_N=block)
     return var, mean
+
+
+def var_mean_primal_vjp(
+    grad_var, grad_mean, x, dim=None, correction=1.0, keepdim=False
+):
+    """Differentiate the row reduction without saving its two-pass mean."""
+    dims = normalize_dims(x, dim)
+    n = math.prod(x.shape[d] for d in dims)
+    c = 1.0 if correction is None else float(correction)
+    if n <= c:
+        raise NotImplementedError(
+            "Degenerate degrees of freedom have a separate ATen contract"
+        )
+    shape = tuple(
+        1 if d in dims else k for d, k in enumerate(x.shape) if keepdim or d not in dims
+    )
+    if grad_var.shape != shape or grad_mean.shape != shape:
+        raise ValueError("Cotangent and reduction shapes must match")
+    if not x.numel():
+        return torch.zeros_like(x)
+    if len(dims) == x.ndim:
+        raise NotImplementedError("Expected at least one unreduced dimension")
+
+    order = [d for d in range(x.ndim) if d not in dims] + list(dims)
+    point = x.permute(order).contiguous()
+    dx = torch.zeros_like(point)
+    m = x.numel() // n
+    reverse = vtc.autodiff(
+        var_mean_welford_kernel.jit_function, fast_math=True, zeroed_grad_args=("X",)
+    )
+    with torch_device_fn.device(x.device):
+        reverse[(m,)](
+            vtc.Duplicated(point, dx),
+            vtc.DuplicatedNoNeed.from_seed(grad_var.resolve_neg()),
+            vtc.DuplicatedNoNeed.from_seed(grad_mean.resolve_neg()),
+            m,
+            n,
+            c,
+            1024,
+            n,
+        )
+    return dx.permute([order.index(d) for d in range(x.ndim)])

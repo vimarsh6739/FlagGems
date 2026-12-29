@@ -362,3 +362,35 @@ def test_var_mean_host_rejects_unsupported_dtype(dtype, error, message):
         with pytest.raises(RuntimeError) as native:
             torch.var_mean(source)
         assert str(caught.value) == str(native.value)
+
+
+@pytest.mark.parametrize(
+    "dim",
+    [
+        1,
+        (0, 2),
+    ],
+)
+def test_vtc_var_mean(dim):
+    from flag_gems.ops.var_mean import var_mean, var_mean_primal_vjp
+
+    torch.manual_seed(1236)
+    x = torch.randn((7, 73, 11), device=flag_gems.device)
+    x[0] = 0.75
+    before = x.clone()
+    actual = var_mean(x, dim, correction=0.5)
+    a = x.cpu().double().requires_grad_()
+    ref = torch.var_mean(a, dim=dim, correction=0.5)
+    for y, v in zip(actual, ref):
+        torch.testing.assert_close(y.cpu(), v.float(), rtol=4e-6, atol=1e-6)
+    gs = tuple(torch.randn_like(y) for y in actual)
+    old = tuple(g.clone() for g in gs)
+    zeros = tuple(torch.zeros_like(g) for g in gs)
+    for seeds in (gs, zeros, (gs[0], zeros[1]), (zeros[0], gs[1]), gs):
+        got = var_mean_primal_vjp(*seeds, x, dim, 0.5)
+        (want,) = torch.autograd.grad(
+            ref, a, tuple(g.cpu().double() for g in seeds), retain_graph=True
+        )
+        torch.testing.assert_close(got.cpu(), want.float(), rtol=1e-5, atol=2e-6)
+        assert torch.equal(x, before)
+        assert all(torch.equal(g, b) for g, b in zip(gs, old))
