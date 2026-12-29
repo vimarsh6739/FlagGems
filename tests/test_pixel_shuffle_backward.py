@@ -449,7 +449,7 @@ def test_pixel_shuffle_input_mutation():
 
 
 @pytest.mark.pixel_shuffle_backward
-@pytest.mark.parametrize("shape", [(12, 7, 9), (2, 12, 7, 9)])
+@pytest.mark.parametrize("shape", [(12, 7, 9), (2, 12, 7, 9), (2, 3, 12, 7, 9)])
 def test_pixel_shuffle_vtc_permutation(shape):
     x = torch.randn(shape, device=flag_gems.device).transpose(-2, -1).requires_grad_()
     a = x.detach().cpu().double().requires_grad_()
