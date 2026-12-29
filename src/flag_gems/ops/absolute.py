@@ -34,6 +34,9 @@ def _absolute_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     zero = x * 0
     is_neg = x < zero
     y = tl.where(is_neg, -x, x)
+    if x.dtype.is_floating():
+        # Keep the original sign of zero but use the constant slope there.
+        y = tl.where(x == 0, zero, y)
     tl.store(out_ptr + offsets, y, mask=mask)
 
 
@@ -84,3 +87,9 @@ def absolute_(input: torch.Tensor):
     if x.data_ptr() != input.data_ptr():
         input.copy_(x)
     return input
+
+
+def primal_vjp(grad, x):
+    from flag_gems.utils.vtc_experimental import unary_vjp
+
+    return unary_vjp(_absolute_kernel, grad, x)

@@ -63,3 +63,11 @@ def test_vtc_negative():
     x = sample(23, 53)
     y = m.negative(x)
     check((x,), y, torch.neg, lambda g: m.primal_vjp(g, x))
+
+
+@pytest.mark.absolute
+def test_vtc_absolute():
+    m = import_module("flag_gems.ops.absolute")
+    x = sample(23, 53)
+    y = m.absolute(x)
+    check((x,), y, torch.abs, lambda g: m.primal_vjp(g, x))
