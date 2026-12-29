@@ -18,8 +18,10 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.where_backward import _operand_meta, _where_backward_from_meta
+from flag_gems.ops.sum_to_size import sum_to_size
+from flag_gems.ops.where_backward import _operand_meta
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -83,14 +85,23 @@ def where_self_out(condition, self, other, out=None):
     return out
 
 
+def where_primal_vjp(seed, condition, active):
+    """Differentiate the selected data operands. Only the mask is needed."""
+    if condition.ndim == 0 and condition.device != seed.device:
+        condition = condition.to(seed.device)
+    a = seed.new_zeros(seed.shape)
+    b = seed.new_zeros(seed.shape)
+    return pointwise_vjp(where_inner, seed, condition, a, b, active=active)
+
+
 class WhereFunction(torch.autograd.Function):
     """Autograd node for ``torch.where(condition, self, other)``.
 
     ATen implements this backward as ``WhereBackward0``: both gradients are the
     upstream gradient masked by the condition and then *reduced* back to each
     operand's own shape, because all three operands broadcast. There is no
-    ``aten::where_backward`` schema, so the formula lives in
-    ``flag_gems.ops.where_backward`` and runs as Triton kernels. The
+    ``aten::where_backward`` schema. The generated VJP is followed by
+    a reduction over each broadcast operand. The
     ``("where.self", ..., Autograd fallthrough)`` entry in ``_FULL_CONFIG`` is
     what makes ``torch.where`` reach this node instead of ATen's.
     """
@@ -106,9 +117,14 @@ class WhereFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         (condition,) = ctx.saved_tensors
-        grad_self, grad_other = _where_backward_from_meta(
-            grad_output, condition, ctx.self_meta, ctx.other_meta
-        )
+        active = tuple(i for i in (1, 2) if ctx.needs_input_grad[i])
+        grads = [None, None]
+        for i, g in zip(active, where_primal_vjp(grad_output, condition, active)):
+            shape, dtype, device = (ctx.self_meta, ctx.other_meta)[i - 1]
+            if g.shape != shape:
+                g = sum_to_size(g, shape)
+            grads[i - 1] = g.to(device=device, dtype=dtype)
+        grad_self, grad_other = grads
         return None, grad_self, grad_other
 
 

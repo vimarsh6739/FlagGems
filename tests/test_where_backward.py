@@ -477,3 +477,39 @@ def test_where_backward_transposed_operand_values(dtype):
     utils.gems_assert_equal(res_self, torch.where(ref_cond, ref_grad, ref_zero))
     utils.gems_assert_equal(res_other, torch.where(ref_cond, ref_zero, ref_grad))
     assert res_other.is_contiguous(), res_other.stride()
+
+
+@pytest.mark.where_backward
+@pytest.mark.parametrize("active", [(0,), (1,), (0, 1)])
+def test_where_self_vtc_activity(active):
+    xs = [torch.randn((17, 33), device=flag_gems.device) for _ in range(2)]
+    for i in active:
+        xs[i].requires_grad_()
+    points = [x.detach().cpu().double().requires_grad_(x.requires_grad) for x in xs]
+    mask = torch.rand_like(xs[0]) > 0.4
+    out = flag_gems.where_self(mask, *xs)
+    gold = torch.where(mask.cpu(), *points)
+    torch.testing.assert_close(out.cpu(), gold.float())
+    seed = torch.randn_like(out)
+    before = seed.clone()
+    for dy in (seed, torch.zeros_like(seed), seed):
+        grads = torch.autograd.grad(out, [xs[i] for i in active], dy, retain_graph=True)
+        refs = torch.autograd.grad(
+            gold, [points[i] for i in active], dy.cpu().double(), retain_graph=True
+        )
+        for a, b in zip(grads, refs):
+            torch.testing.assert_close(a.cpu(), b.float())
+        assert torch.equal(before, seed)
+
+
+@pytest.mark.where_backward
+def test_where_backward_vtc_cpu_scalar_condition():
+    x = torch.randn((3, 4), device=flag_gems.device, requires_grad=True)
+    y = torch.randn_like(x, requires_grad=True)
+    mask = torch.tensor(False)
+    out = flag_gems.where_self(mask, x, y)
+    dy = torch.randn_like(out)
+    torch.testing.assert_close(
+        torch.autograd.grad(out, (x, y), dy),
+        torch.autograd.grad(torch.where(mask.to(x.device), x, y), (x, y), dy),
+    )
