@@ -398,3 +398,35 @@ def test_max_unpool2d_backward_zero_spatial_output():
     assert grad.shape == pooled.shape
     assert grad.dtype == pooled.dtype
     utils.gems_assert_equal(grad, torch.zeros_like(pooled).cpu())
+
+
+@pytest.mark.parametrize("shape", [(4, 29, 23), (3, 7, 34, 42)])
+def test_vtc_max_unpool2d(shape):
+    from flag_gems.ops.max_unpool2d import max_unpool2d
+
+    torch.manual_seed(547)
+    values, indices = torch.nn.functional.max_pool2d(
+        torch.randn(shape), 2, 2, return_indices=True
+    )
+    ref = values.double().requires_grad_()
+    z = torch.nn.functional.max_unpool2d(ref, indices, 2, 2, output_size=shape[-2:])
+    x = values.to(flag_gems.device).requires_grad_()
+    idx = indices.to(x.device)
+    y = max_unpool2d(x, idx, shape[-2:])
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=0, atol=0)
+    seed = torch.randn(*reversed(z.shape), device=x.device).permute(
+        *reversed(range(z.ndim))
+    )
+    before = seed.clone()
+    want = torch.autograd.grad(z, ref, seed.cpu().double())[0]
+    for g in (seed, torch.zeros_like(seed), seed):
+        got = torch.autograd.grad(y, x, g, retain_graph=True)[0]
+        torch.testing.assert_close(
+            got.cpu(),
+            want.float() if g is seed else torch.zeros_like(values),
+            rtol=0,
+            atol=0,
+        )
+    assert torch.equal(seed, before)
+    assert torch.equal(idx.cpu(), indices)
+    assert torch.equal(x.cpu(), values)

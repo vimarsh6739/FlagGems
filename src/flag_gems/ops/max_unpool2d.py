@@ -18,8 +18,10 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -111,13 +113,17 @@ def max_unpool2d(pooled: torch.Tensor, indices: torch.Tensor, output_size: list)
     logger.debug("GEMS MAX_UNPOOL2D")
     if torch.is_grad_enabled() and pooled.requires_grad:
         return MaxUnpool2dFunction.apply(pooled, indices, output_size)
+    return _forward(pooled, indices, output_size, None)
+
+
+def _forward(pooled, indices, output_size, ctx):
     if indices.shape != pooled.shape:
         raise RuntimeError(
             "max_unpool2d expects indices and pooled input to have the same shape"
         )
     if pooled.ndim == 3:
-        return max_unpool2d(
-            pooled.unsqueeze(0), indices.unsqueeze(0), output_size
+        return _forward(
+            pooled.unsqueeze(0), indices.unsqueeze(0), output_size, ctx
         ).squeeze(0)
 
     pooled = pooled.contiguous()
@@ -136,7 +142,7 @@ def max_unpool2d(pooled: torch.Tensor, indices: torch.Tensor, output_size: list)
         triton.cdiv(pooled_h, meta["BLOCK_H"]) * triton.cdiv(pooled_w, meta["BLOCK_W"]),
     )
 
-    max_unpool2d_kernel[grid](
+    _, selected = max_unpool2d_kernel[grid](
         pooled,
         indices,
         output,
@@ -156,6 +162,8 @@ def max_unpool2d(pooled: torch.Tensor, indices: torch.Tensor, output_size: list)
         out_w,
     )
 
+    if ctx is not None:
+        ctx.launch = (grid(selected), selected)
     return output
 
 
@@ -164,7 +172,8 @@ class MaxUnpool2dFunction(torch.autograd.Function):
     def forward(ctx, pooled, indices, output_size):
         logger.debug("GEMS MAX_UNPOOL2D FORWARD")
 
-        output = max_unpool2d(pooled, indices, output_size)
+        ctx.launch = None
+        output = _forward(pooled, indices, output_size, ctx)
         ctx.save_for_backward(indices)
         ctx.input_shape = pooled.shape
 
@@ -175,12 +184,34 @@ class MaxUnpool2dFunction(torch.autograd.Function):
         logger.debug("GEMS MAX_UNPOOL2D BACKWARD")
 
         (indices,) = ctx.saved_tensors
-        grad_pooled = None
-        if ctx.needs_input_grad[0]:
-            grad_pooled = _max_unpool2d_backward_impl(
-                grad_output, indices, ctx.input_shape
+        # Index selection is passive. The scatter is linear, so evaluate
+        # it at a zero point without retaining the pooled values.
+        indices = indices.contiguous()
+        if indices.ndim == 3:
+            indices = indices.unsqueeze(0)
+            grad_output = grad_output.unsqueeze(0)
+        x = grad_output.new_zeros(indices.shape)
+        dx = torch.zeros_like(x)
+        if ctx.launch is not None and x.numel():
+            grid, meta = ctx.launch
+            seed = grad_output.resolve_neg().contiguous()
+            reverse = vtc.autodiff(
+                max_unpool2d_kernel.jit_function,
+                fast_math=True,
+                zeroed_grad_args=("pooled_ptr",),
             )
-        return grad_pooled, None, None
+            with torch_device_fn.device(x.device):
+                reverse[grid](
+                    vtc.Duplicated(x, dx),
+                    vtc.Const(indices),
+                    vtc.DuplicatedNoNeed.from_seed(seed),
+                    *x.stride(),
+                    *seed.stride(),
+                    *x.shape,
+                    *grad_output.shape[-2:],
+                    **meta,
+                )
+        return dx.view(ctx.input_shape), None, None
 
 
 _BACKWARD_BLOCK = 256
