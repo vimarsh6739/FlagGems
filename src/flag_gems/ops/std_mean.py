@@ -516,7 +516,7 @@ def _std_mean_strided_kernel(
     inp,
     out_std,
     out_mean,
-    N,
+    N: tl.constexpr,
     denominator,
     denominator_low_bits,
     denominator_high_bits,
@@ -2336,7 +2336,32 @@ def _reverse_moments(x, dims, n, denom, saved):
                 True,
             )
     else:
-        raise NotImplementedError("Expected a single reduced axis")
+        if complex_input:
+            raise NotImplementedError("Expected a real input")
+        kernel = _std_mean_strided_kernel
+        batch = [d for d in range(x.ndim) if d not in dims]
+        if max(len(batch), len(dims)) > _MAX_STRIDED_NDIM:
+            raise NotImplementedError("Expected at most eight dimensions per group")
+
+        def metadata(axes):
+            return _fixed_strided_metadata(
+                tuple(x.shape[d] for d in axes), tuple(compact.stride(d) for d in axes)
+            )
+
+        return _moment_reverse(
+            kernel,
+            (m,),
+            point,
+            saved,
+            n,
+            *denom,
+            not can_use_int32_index(x),
+            *metadata(batch),
+            len(batch),
+            *metadata(dims),
+            len(dims),
+            block,
+        )
     if complex_input:
         raise NotImplementedError("Expected a real input")
     kernel = _std_mean_row_kernel
