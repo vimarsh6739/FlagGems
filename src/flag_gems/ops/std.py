@@ -94,7 +94,7 @@ def _std_reduce_kernel(
     Out,
     N,
     correction,
-    BLOCK_NUM,
+    BLOCK_NUM: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     MAP_BLOCK: tl.constexpr,
     ASCEND: tl.constexpr,
@@ -596,7 +596,7 @@ def std_primal_vjp(grad, x, std, dim=None, correction=None, keepdim=False):
     point = x.contiguous()
     saved = vtc.Duplicated(std.contiguous(), grad.resolve_neg().contiguous())
     if len(dims) == x.ndim:
-        raise NotImplementedError("Full reduction uses two stages")
+        return _std_full_vjp(saved, point, c)
     if len(dims) != 1:
         return _std_axes_vjp(saved, point, dims, n, c)
     d = dims[0]
@@ -653,3 +653,41 @@ def _std_axes_vjp(saved, x, dims, n, correction):
             min(1024, triton.next_power_of_2(n)),
         )
     return dx.permute([order.index(d) for d in range(x.ndim)])
+
+
+def _std_full_vjp(saved, x, correction):
+    n = x.numel()
+    chunks = triton.cdiv(n, 1024)
+    mean = torch.empty((chunks,), device=x.device, dtype=accumulation_dtype(x.dtype))
+    m2 = torch.empty_like(mean)
+    dx = torch.zeros_like(x)
+    partials = [vtc.Duplicated(a, torch.zeros_like(a)) for a in (mean, m2)]
+    first = vtc.autodiff(
+        _std_map_kernel,
+        fast_math=True,
+        strong_zero=True,
+        zeroed_grad_args=("X",),
+        saved_output_args=("Tmp_mean", "Tmp_m2"),
+    )
+    last = vtc.autodiff(
+        _std_reduce_kernel,
+        fast_math=True,
+        strong_zero=True,
+        zeroed_grad_args=("Tmp_mean", "Tmp_m2"),
+        saved_output_args=("Out",),
+    )
+    with torch_device_fn.device(x.device):
+        _std_map_kernel[(chunks,)](x, mean, m2, n, 1024)
+        # Reuse the original scalar moment merge in the generated path.
+        last[(1,)](
+            *partials,
+            saved,
+            n,
+            correction,
+            chunks,
+            min(1024, triton.next_power_of_2(chunks)),
+            1024,
+            True,
+        )
+        first[(chunks,)](vtc.Duplicated(x, dx), *partials, n, 1024)
+    return dx
