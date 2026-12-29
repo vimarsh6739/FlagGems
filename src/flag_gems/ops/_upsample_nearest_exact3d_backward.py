@@ -19,193 +19,17 @@ from typing import Optional, Tuple
 
 import torch
 import triton
-import triton.language as tl
+import vtc
 
+from flag_gems.ops._upsample_nearest_exact3d import _upsample_nearest_exact3d_kernel
 from flag_gems.runtime import device, torch_device_fn
 
 logger = logging.getLogger(__name__)
-
-
-@triton.jit
-def _upsample_nearest_exact3d_backward_contiguous_kernel(
-    grad_output_ptr,
-    grad_input_ptr,
-    spatial_numel,
-    N,
-    C,
-    OD,
-    OH,
-    OW,
-    ID,
-    IH,
-    IW,
-    scale_d,
-    scale_h,
-    scale_w,
-    MAX_D: tl.constexpr,
-    MAX_H: tl.constexpr,
-    MAX_W: tl.constexpr,
-    IS_FP64: tl.constexpr,
-    IS_BYTE: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    valid = offsets < spatial_numel
-
-    iw = offsets % IW
-    rest = offsets // IW
-    ih = rest % IH
-    rest = rest // IH
-    id_ = rest % ID
-    c = rest // ID
-
-    start_d = tl.minimum(tl.ceil(id_.to(tl.float32) * scale_d - 0.5), OD).to(tl.int64)
-    end_d = tl.minimum(tl.ceil((id_ + 1).to(tl.float32) * scale_d - 0.5), OD).to(
-        tl.int64
-    )
-    start_h = tl.minimum(tl.ceil(ih.to(tl.float32) * scale_h - 0.5), OH).to(tl.int64)
-    end_h = tl.minimum(tl.ceil((ih + 1).to(tl.float32) * scale_h - 0.5), OH).to(
-        tl.int64
-    )
-    start_w = tl.minimum(tl.ceil(iw.to(tl.float32) * scale_w - 0.5), OW).to(tl.int64)
-    end_w = tl.minimum(tl.ceil((iw + 1).to(tl.float32) * scale_w - 0.5), OW).to(
-        tl.int64
-    )
-
-    output_batch_stride = C * OD * OH * OW
-    input_batch_stride = C * ID * IH * IW
-    output_channel_base = c * OD * OH * OW
-    input_spatial_offset = ((c * ID + id_) * IH + ih) * IW + iw
-
-    # PyTorch also shares the coordinate calculation across batches.  Keeping
-    # N as a runtime loop reduces the launch grid by N for common NCDHW input.
-    for batch in tl.range(0, N):
-        if IS_FP64:
-            acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float64)
-        elif IS_BYTE:
-            acc = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
-        else:
-            acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
-
-        for kd in range(MAX_D):
-            od = start_d + kd
-            mask_d = od < end_d
-            for kh in range(MAX_H):
-                oh = start_h + kh
-                mask_h = oh < end_h
-                for kw in range(MAX_W):
-                    ow = start_w + kw
-                    load_mask = valid & mask_d & mask_h & (ow < end_w)
-                    go_offset = (
-                        batch * output_batch_stride
-                        + output_channel_base
-                        + (od * OH + oh) * OW
-                        + ow
-                    )
-                    value = tl.load(
-                        grad_output_ptr + go_offset, mask=load_mask, other=0.0
-                    )
-                    acc += value
-
-        gi_offset = batch * input_batch_stride + input_spatial_offset
-        tl.store(grad_input_ptr + gi_offset, acc, mask=valid)
-
-
-@triton.jit
-def _upsample_nearest_exact3d_backward_strided_kernel(
-    grad_output_ptr,
-    grad_input_ptr,
-    numel,
-    C,
-    OD,
-    OH,
-    OW,
-    ID,
-    IH,
-    IW,
-    go_stride_n,
-    go_stride_c,
-    go_stride_d,
-    go_stride_h,
-    go_stride_w,
-    gi_stride_n,
-    gi_stride_c,
-    gi_stride_d,
-    gi_stride_h,
-    gi_stride_w,
-    scale_d,
-    scale_h,
-    scale_w,
-    MAX_D: tl.constexpr,
-    MAX_H: tl.constexpr,
-    MAX_W: tl.constexpr,
-    IS_FP64: tl.constexpr,
-    IS_BYTE: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    valid = offsets < numel
-
-    iw = offsets % IW
-    rest = offsets // IW
-    ih = rest % IH
-    rest = rest // IH
-    id_ = rest % ID
-    rest = rest // ID
-    c = rest % C
-    n = rest // C
-
-    # PyTorch's exact-nearest backward maps an input coordinate to the
-    # half-open output interval [ceil(i * scale - 0.5),
-    # ceil((i + 1) * scale - 0.5)).  Bounds are deliberately clamped only
-    # at the output size: a downsampled input position may receive no value.
-    start_d = tl.minimum(tl.ceil(id_.to(tl.float32) * scale_d - 0.5), OD).to(tl.int64)
-    end_d = tl.minimum(tl.ceil((id_ + 1).to(tl.float32) * scale_d - 0.5), OD).to(
-        tl.int64
-    )
-    start_h = tl.minimum(tl.ceil(ih.to(tl.float32) * scale_h - 0.5), OH).to(tl.int64)
-    end_h = tl.minimum(tl.ceil((ih + 1).to(tl.float32) * scale_h - 0.5), OH).to(
-        tl.int64
-    )
-    start_w = tl.minimum(tl.ceil(iw.to(tl.float32) * scale_w - 0.5), OW).to(tl.int64)
-    end_w = tl.minimum(tl.ceil((iw + 1).to(tl.float32) * scale_w - 0.5), OW).to(
-        tl.int64
-    )
-
-    if IS_FP64:
-        acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float64)
-    elif IS_BYTE:
-        acc = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
-    else:
-        acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
-
-    for kd in range(MAX_D):
-        od = start_d + kd
-        mask_d = od < end_d
-        for kh in range(MAX_H):
-            oh = start_h + kh
-            mask_h = oh < end_h
-            for kw in range(MAX_W):
-                ow = start_w + kw
-                load_mask = valid & mask_d & mask_h & (ow < end_w)
-                go_offset = (
-                    n * go_stride_n
-                    + c * go_stride_c
-                    + od * go_stride_d
-                    + oh * go_stride_h
-                    + ow * go_stride_w
-                )
-                value = tl.load(grad_output_ptr + go_offset, mask=load_mask, other=0.0)
-                acc += value
-
-    gi_offset = (
-        n * gi_stride_n
-        + c * gi_stride_c
-        + id_ * gi_stride_d
-        + ih * gi_stride_h
-        + iw * gi_stride_w
-    )
-    tl.store(grad_input_ptr + gi_offset, acc, mask=valid)
+_reverse = vtc.autodiff(
+    _upsample_nearest_exact3d_kernel.jit_function,
+    fast_math=True,
+    zeroed_grad_args=("in_ptr",),
+)
 
 
 def _scale_value(scale: Optional[float], output_size: int, input_size: int) -> float:
@@ -270,62 +94,49 @@ def _upsample_nearest_exact3d_backward_impl(
     scale_h = _scale_value(scales_h, oh, ih)
     scale_w = _scale_value(scales_w, ow, iw)
 
-    # One input location receives at most ceil(scale) values per dimension.
-    max_d = max(1, math.ceil(scale_d))
-    max_h = max(1, math.ceil(scale_h))
-    max_w = max(1, math.ceil(scale_w))
-    block_size = 128 if grad_output.dtype == torch.float64 else 256
-    with torch_device_fn.device(grad_output.device):
-        if grad_output.is_contiguous() and grad_input.is_contiguous():
-            spatial_numel = c * id_ * ih * iw
-            grid = (triton.cdiv(spatial_numel, block_size),)
-            _upsample_nearest_exact3d_backward_contiguous_kernel[grid](
-                grad_output,
-                grad_input,
-                spatial_numel,
+    dtype = (
+        torch.float64
+        if grad_output.dtype in (torch.float64, torch.uint8)
+        else torch.float32
+    )
+    point = torch.zeros(input_size, device=grad_output.device, dtype=dtype)
+    dx = torch.zeros_like(point)
+    seed = grad_output.contiguous().to(dtype)
+    use_scales = any(s is not None and s > 0 for s in (scales_d, scales_h, scales_w))
+    if use_scales:
+        # An explicit size can exceed the field covered by an explicit
+        # scale. The ATen standalone callback only covers output centers
+        # inside the input domain. Restrict the launch to that subvolume.
+        od, oh, ow = (
+            min(size, math.ceil(length * scale - 0.5)) if math.isfinite(scale) else size
+            for size, length, scale in zip(
+                (od, oh, ow), (id_, ih, iw), (scale_d, scale_h, scale_w)
+            )
+        )
+        seed = seed[:, :, :od, :oh, :ow].contiguous()
+    if seed.numel():
+        grid = (triton.cdiv(od * oh * ow, 256), n * c)
+        with torch_device_fn.device(point.device):
+            _reverse[grid](
+                vtc.Duplicated(point, dx),
+                vtc.DuplicatedNoNeed.from_seed(seed),
                 n,
                 c,
-                od,
-                oh,
-                ow,
                 id_,
                 ih,
                 iw,
-                scale_d,
-                scale_h,
-                scale_w,
-                max_d,
-                max_h,
-                max_w,
-                grad_output.dtype == torch.float64,
-                grad_output.dtype == torch.uint8,
-                block_size,
-            )
-        else:
-            grid = (triton.cdiv(numel, block_size),)
-            _upsample_nearest_exact3d_backward_strided_kernel[grid](
-                grad_output,
-                grad_input,
-                numel,
-                c,
                 od,
                 oh,
                 ow,
-                id_,
-                ih,
-                iw,
-                *grad_output.stride(),
-                *grad_input.stride(),
-                scale_d,
-                scale_h,
-                scale_w,
-                max_d,
-                max_h,
-                max_w,
-                grad_output.dtype == torch.float64,
-                grad_output.dtype == torch.uint8,
-                block_size,
+                *point.stride(),
+                *seed.stride(),
+                use_scales=use_scales,
+                scale_d=scale_d,
+                scale_h=scale_h,
+                scale_w=scale_w,
+                BLOCK_DHW=256,
             )
+    grad_input.copy_(dx)
     return grad_input
 
 
