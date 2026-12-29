@@ -391,18 +391,21 @@ def _std_mean_non_inner_complex_kernel(
     out_std,
     out_mean,
     M,
-    N,
+    N: tl.constexpr,
     K,
     denominator,
     denominator_low_bits,
     denominator_high_bits,
     USE_FP64_DENOMINATOR: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    WIDE: tl.constexpr = False,
 ):
     """Complex non-inner reduction over an interleaved storage view."""
     pid_m = ext.program_id(0)
     pid_k = ext.program_id(1)
-    compute_dtype = tl.float64 if inp.type.element_ty == tl.float64 else tl.float32
+    compute_dtype = (
+        tl.float64 if WIDE or inp.type.element_ty == tl.float64 else tl.float32
+    )
     denominator = _decode_denominator(
         denominator,
         denominator_low_bits,
@@ -413,8 +416,16 @@ def _std_mean_non_inner_complex_kernel(
     k_offsets = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
     k_mask = k_offsets < K
     base = pid_m * N * K + k_offsets
-    shift_real = tl.load(inp + 2 * base, mask=k_mask, other=0.0).to(compute_dtype)
-    shift_imag = tl.load(inp + 2 * base + 1, mask=k_mask, other=0.0).to(compute_dtype)
+    # A fixed origin in wide arithmetic avoids accumulating cancelling
+    # adjoints at the first value of each column or block.
+    if WIDE:
+        shift_real = tl.zeros((BLOCK_K,), tl.float64)
+        shift_imag = tl.zeros((BLOCK_K,), tl.float64)
+    else:
+        shift_real = tl.load(inp + 2 * base, mask=k_mask, other=0.0).to(compute_dtype)
+        shift_imag = tl.load(inp + 2 * base + 1, mask=k_mask, other=0.0).to(
+            compute_dtype
+        )
 
     delta_real_sum = tl.zeros((BLOCK_K,), dtype=compute_dtype)
     delta_imag_sum = tl.zeros((BLOCK_K,), dtype=compute_dtype)
@@ -2318,9 +2329,11 @@ def _reverse_moments(x, dims, n, denom, saved):
         d = dims[0]
         k = math.prod(x.shape[d + 1 :])
         if k > 1:
-            if complex_input:
-                raise NotImplementedError("Expected a real input")
-            kernel = _std_mean_non_inner_kernel
+            kernel = (
+                _std_mean_non_inner_complex_kernel
+                if complex_input
+                else _std_mean_non_inner_kernel
+            )
             tile = min(triton.next_power_of_2(k), _NON_INNER_BLOCK_SIZE)
             outer = m // k
             return _moment_reverse(
