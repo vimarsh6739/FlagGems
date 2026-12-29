@@ -75,5 +75,13 @@ def dim_reduction_vjp(ctx, seed):
     inp = vtc.Duplicated(point, dx)
     out = vtc.DuplicatedNoNeed.from_seed(contiguous_cast(seed))
     with torch_device_fn.device(seed.device):
-        _reverse(fn, "input_ptr")[grid](out, inp, *sizes, **meta)
+        if fn.arg_names[0] == "inp":
+            _reverse(fn, "inp")[grid](inp, out, *sizes, **meta)
+            # Undo the forward's compression as a view of the contiguous shadow.
+            axes = [d for d in range(dx.ndim) if d not in ctx.axes] + ctx.axes
+            dx = dx.view([ctx.input_shape[d] for d in axes]).permute(
+                [axes.index(d) for d in range(dx.ndim)]
+            )
+        else:
+            _reverse(fn, "input_ptr")[grid](out, inp, *sizes, **meta)
     return contiguous_cast(dx, ctx.input_dtype)

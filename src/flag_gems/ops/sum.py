@@ -233,7 +233,7 @@ class _SumDim(torch.autograd.Function):
                 None,
                 None,
             )
-        if ctx.launch is not None:
+        if ctx.generic:
             return dim_reduction_vjp(ctx, grad_output), None, None, None, None
         return _sum_input_grad(ctx, grad_output), None, None, None, None
 
@@ -502,10 +502,12 @@ def _sum_dim_comm(ctx, inp, dim, keepdim, *, dtype, out=None):
                         ctx, sum_dim_kernel_non_inner, grid, work, inp, M, N, K
                     )
             else:
+                if ctx is not None:
+                    ctx.axes = list(dims)
                 inp = compress_dims(inp, dims)
                 M = work.numel()
                 grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
-                sum_dim_kernel[grid](inp, work, M, N)
+                launch_reduction(ctx, sum_dim_kernel, grid, inp, work, M, N)
     if out is not None and work is not out:
         prepare_out(out, final_shape, dtype, inp.device)
         return copy_to(out, work)
