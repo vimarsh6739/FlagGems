@@ -36,3 +36,9 @@ def exp2(A):
 def exp2_(A):
     logger.debug("GEMS EXP2_")
     return exp2_func(A, out0=A)
+
+
+def primal_vjp(grad, x, result):
+    from flag_gems.utils.vtc import saved_pointwise_vjp
+
+    return saved_pointwise_vjp(exp2_func, grad, x, result)

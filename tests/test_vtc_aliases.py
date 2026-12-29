@@ -155,3 +155,11 @@ def test_vtc_masked_scale():
         lambda a: torch.where(mask.cpu(), 1.25 * a, 0.0),
         lambda g: m.primal_vjp(g, x, mask, 1.25),
     )
+
+
+@pytest.mark.exp2
+def test_vtc_exp2():
+    m = import_module("flag_gems.ops.exp2")
+    x = sample(23, 53)
+    y = m.exp2(x)
+    check((x,), y, torch.exp2, lambda g: m.primal_vjp(g, x, y))
