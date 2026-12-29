@@ -111,3 +111,27 @@ def test_cummaxmin_backward(shape, dtype, reduce_op):
     res_out = flag_gems.cummaxmin_backward(grad, inp, indices, dim)
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[dim])
+
+
+@pytest.mark.cummax
+@pytest.mark.parametrize("shape,dim", [((313,), 0), ((1027,), 0)])
+def test_vtc_cummax(shape, dim):
+    from flag_gems.ops.cummax import cummax_backward_vtc
+
+    # Duplicate values, repeated selections, and an incomplete tile.
+    x = torch.randn(shape, device=flag_gems.device).round()
+    y, i = flag_gems.cummax(x, dim)
+    ref = x.cpu().double().requires_grad_()
+    expected, order = ref.cummax(dim)
+    assert torch.equal(y.cpu(), expected.float())
+    assert torch.equal(i.cpu(), order)
+    g = torch.randn_like(y)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        before = seed.clone()
+        actual = cummax_backward_vtc(seed, x, i, dim)
+        (want,) = torch.autograd.grad(
+            expected, ref, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(actual.cpu(), want.float(), atol=3e-6, rtol=3e-6)
+        assert torch.equal(seed, before)
+        assert torch.equal(i.cpu(), order)

@@ -24,6 +24,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.limits import get_dtype_min
+from flag_gems.utils.vtc_cumulative import selected_scan_vjp
 
 Tensor = torch.Tensor
 
@@ -220,35 +221,46 @@ def scan_part_max_kernel(
     part_base,
     BLOCK_SIZE: tl.constexpr,
     USE_OUT_INDICES: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
+    INDEX_STRIDE: tl.constexpr = 1,
 ):
     pid = part_base + ext.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offset < n_elements
 
-    min_value = get_dtype_min(inp.type.element_ty)
-    inp_ptrs = inp + offset
-    inp_vals = tl.load(inp_ptrs, mask=mask, other=min_value)
-    if (
-        tl.constexpr(inp_vals.dtype.is_int64())
-        or tl.constexpr(inp_vals.dtype.is_uint64())
-    ) or tl.constexpr(inp_vals.dtype.is_fp64()):
-        inp_vals = inp_vals
-    elif tl.constexpr(inp_vals.dtype.is_int()):
-        inp_vals = inp_vals.to(tl.int32)
+    if REUSE_INDEX:
+        loc = tl.load(out_indices + offset, mask, other=0) // INDEX_STRIDE
     else:
-        inp_vals = inp_vals.to(tl.float32)
-    if tl.constexpr(USE_OUT_INDICES):
-        in_indices_ptrs = out_indices + offset
-        in_indices_vals = tl.load(in_indices_ptrs, mask=mask)
+        min_value = get_dtype_min(inp.type.element_ty)
+        inp_ptrs = inp + offset
+        inp_vals = tl.load(inp_ptrs, mask=mask, other=min_value)
+        if (
+            tl.constexpr(inp_vals.dtype.is_int64())
+            or tl.constexpr(inp_vals.dtype.is_uint64())
+        ) or tl.constexpr(inp_vals.dtype.is_fp64()):
+            inp_vals = inp_vals
+        elif tl.constexpr(inp_vals.dtype.is_int()):
+            inp_vals = inp_vals.to(tl.int32)
+        else:
+            inp_vals = inp_vals.to(tl.float32)
+        if tl.constexpr(USE_OUT_INDICES):
+            in_indices_ptrs = out_indices + offset
+            in_indices_vals = tl.load(in_indices_ptrs, mask=mask)
+        else:
+            in_indices_vals = offset
+        result, cummax_indices = tl_cummax(inp_vals, in_indices_vals, axis=0)
+
+        loc = cummax_indices
+        tl.store(out_indices + offset, loc, mask)
+    if REUSE_INDEX or not USE_OUT_INDICES:
+        # The local scan chooses the rightmost winner. Its global
+        # location is the only input needed to replay the value load.
+        value = tl.load(inp + (loc), mask, other=0.0)
+        tl.store(out + offset, value, mask)
     else:
-        in_indices_vals = offset
-    result, cummax_indices = tl_cummax(inp_vals, in_indices_vals, axis=0)
-
-    out_ptrs = out + offset
-    tl.store(out_ptrs, result, mask=mask)
-
-    out_indices_ptrs = out_indices + offset
-    tl.store(out_indices_ptrs, cummax_indices, mask=mask)
+        # The recursive scan stores absolute positions, not offsets
+        # into this shorter array of between-tile extrema.
+        tl.store(out + offset, result, mask)
 
 
 def scan_then_fan_col(inp, out, out_indices, n_ele, dtype, use_out_indices=False):
@@ -731,3 +743,7 @@ def cummaxmin_backward(
             )
 
     return grad_input_f32.to(grad_output.dtype)
+
+
+def cummax_backward_vtc(grad_output, input, indices, dim):
+    return selected_scan_vjp(grad_output, indices, dim, scan_part_max_kernel)
