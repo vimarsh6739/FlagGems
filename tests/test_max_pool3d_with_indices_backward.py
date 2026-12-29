@@ -310,3 +310,28 @@ def test_accuracy_max_pool3d_with_indices_backward_ascend_tails(
         assert tensor.data_ptr() != result.data_ptr()
         utils.gems_assert_equal(tensor, original)
     gems_assert_close(result, expected.to(dtype), dtype)
+
+
+@pytest.mark.max_pool3d_with_indices_backward
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_window_3d(dtype):
+    torch.manual_seed(14)
+    x = torch.randn((2, 3, 7, 9, 13), device=flag_gems.device, dtype=dtype).transpose(
+        -1, -2
+    )
+    x[..., 1:3, 1:3] = 8
+    point = x.cpu().double().requires_grad_()
+    args = ((3,) * 3, (2,) * 3, (1,) * 3, (1,) * 3, True)
+    value, index = flag_gems.max_pool3d_with_indices(x, *args)
+    gold, idx = torch.nn.functional.max_pool3d(point, *args, return_indices=True)
+    assert torch.equal(index.cpu(), idx)
+    assert torch.equal(value.cpu(), gold.to(dtype))
+    seed = torch.randn_like(value)
+    original_seed = seed.clone()
+    for g in (seed, torch.zeros_like(seed), seed):
+        result = flag_gems.max_pool3d_with_indices_backward(g, x, *args, index)
+        (want,) = torch.autograd.grad(gold, point, g.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(result.cpu(), want.to(dtype))
+        assert torch.equal(idx, index.cpu())
+    assert torch.equal(seed, original_seed)
+    assert torch.equal(point.to(dtype), x.cpu())

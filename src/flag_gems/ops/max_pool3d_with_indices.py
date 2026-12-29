@@ -108,6 +108,7 @@ def max_pool3d_forward_kernel(
     # Meta-parameters for tiling
     BLOCK_H: tl.constexpr,
     BLOCK_W: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     """Forward kernel for 3-D max pooling.
 
@@ -180,8 +181,15 @@ def max_pool3d_forward_kernel(
     )
 
     out_mask = (out_h_offsets[:, None] < out_h) & (out_w_offsets[None, :] < out_w)
-    tl.store(output_block_ptr, max_val_acc, mask=out_mask)
-    tl.store(indices_block_ptr, max_idx_acc, mask=out_mask)
+    if REUSE_INDEX:
+        max_idx_acc = tl.load(indices_block_ptr, out_mask, other=-1)
+    else:
+        tl.store(indices_block_ptr, max_idx_acc, mask=out_mask)
+    # Spatial positions address the contiguous channel. A window with
+    # no valid winner keeps the original minimum sentinel.
+    valid = out_mask & (max_idx_acc >= 0) & (max_idx_acc < in_d * in_h * in_w)
+    selected = tl.load(input_base_ptr + max_idx_acc, valid, other=min_val)
+    tl.store(output_block_ptr, selected, mask=out_mask)
 
 
 def _parse_pool3d_params(kernel_size, stride, padding, dilation):

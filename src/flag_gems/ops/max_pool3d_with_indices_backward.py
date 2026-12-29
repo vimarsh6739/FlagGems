@@ -2,10 +2,9 @@
 import logging
 
 import torch
-import triton
-import triton.language as tl
 
-from flag_gems.utils import libentry
+from flag_gems.ops.max_pool3d_with_indices import max_pool3d_forward_kernel
+from flag_gems.utils.vtc_pool_indices import pool_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -67,57 +66,6 @@ def pool3d_output_size(
     return output_size
 
 
-@libentry()
-@triton.autotune(
-    configs=[
-        triton.Config({"BLOCK_SIZE": 256}, num_warps=4),
-        triton.Config({"BLOCK_SIZE": 512}, num_warps=4),
-        triton.Config({"BLOCK_SIZE": 1024}, num_warps=8),
-        triton.Config({"BLOCK_SIZE": 2048}, num_warps=8),
-    ],
-    key=["out_numel_per_nc"],
-    reset_to_zero=["grad_input_ptr"],
-)
-@triton.jit
-def max_pool3d_with_indices_backward_kernel(
-    grad_output_ptr,
-    indices_ptr,
-    grad_input_ptr,
-    # Shape info
-    in_d,
-    in_h,
-    in_w,
-    out_d,
-    out_h,
-    out_w,
-    out_numel_per_nc,
-    in_numel_per_nc,
-    # Tiling parameters
-    BLOCK_SIZE: tl.constexpr,
-):
-    """Backward kernel for 3-D max pooling (scatter-based).
-
-    Grid: (N * C, cdiv(out_D * out_H * out_W, BLOCK_SIZE))
-    For each output position, read the index and scatter grad to the
-    corresponding input position using atomic_add.
-    """
-    nc_idx = tl.program_id(0)
-    block_idx = tl.program_id(1)
-
-    offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < out_numel_per_nc
-
-    # Load grad_output and indices for this block of output positions
-    base_out = nc_idx * out_numel_per_nc
-    grad_vals = tl.load(grad_output_ptr + base_out + offsets, mask=mask, other=0.0)
-    idx_vals = tl.load(indices_ptr + base_out + offsets, mask=mask, other=-1)
-
-    # Scatter grad to input positions
-    valid_mask = mask & (idx_vals >= 0)
-    base_in = nc_idx * in_numel_per_nc
-    tl.atomic_add(grad_input_ptr + base_in + idx_vals, grad_vals, mask=valid_mask)
-
-
 def max_pool3d_with_indices_backward(
     grad_output: torch.Tensor,
     self: torch.Tensor,
@@ -137,56 +85,13 @@ def max_pool3d_with_indices_backward(
             bool ceil_mode, Tensor indices) -> Tensor
     """
     logger.debug("GEMS MAX_POOL3D_WITH_INDICES_BACKWARD")
-    out_dtype = grad_output.dtype
-    grad_output = grad_output.contiguous().to(torch.float32)
-    indices = indices.contiguous()
-
-    _parse_pool3d_params(kernel_size, stride, padding, dilation)
-
-    unbatched = self.ndim == 4
-    if unbatched:
-        self_5d = self.unsqueeze(0)
-        grad_output = grad_output.unsqueeze(0)
-        indices = indices.unsqueeze(0)
-    else:
-        self_5d = self
-
-    in_n, in_c, in_d, in_h, in_w = self_5d.shape
-    out_d, out_h, out_w = (
-        grad_output.shape[2],
-        grad_output.shape[3],
-        grad_output.shape[4],
-    )
-
-    grad_input = torch.zeros_like(
-        self_5d, dtype=torch.float32, memory_format=torch.contiguous_format
-    )
-
-    if grad_input.numel() == 0:
-        res = grad_input.to(out_dtype)
-        return res.squeeze(0) if unbatched else res
-
-    out_numel_per_nc = out_d * out_h * out_w
-    in_numel_per_nc = in_d * in_h * in_w
-
-    grid = lambda meta: (
-        in_n * in_c,
-        triton.cdiv(out_numel_per_nc, meta["BLOCK_SIZE"]),
-    )
-
-    max_pool3d_with_indices_backward_kernel[grid](
-        grad_output,
-        indices,
-        grad_input,
-        in_d,
-        in_h,
-        in_w,
-        out_d,
-        out_h,
-        out_w,
-        out_numel_per_nc,
-        in_numel_per_nc,
-    )
-
-    res = grad_input.to(out_dtype)
-    return res.squeeze(0) if unbatched else res
+    params = _parse_pool3d_params(kernel_size, stride, padding, dilation)
+    if self.ndim == 4:
+        return pool_vjp(
+            max_pool3d_forward_kernel,
+            self.unsqueeze(0),
+            indices.unsqueeze(0),
+            grad_output.unsqueeze(0),
+            params,
+        ).squeeze(0)
+    return pool_vjp(max_pool3d_forward_kernel, self, indices, grad_output, params)
