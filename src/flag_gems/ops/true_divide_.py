@@ -18,6 +18,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops.div import true_divide_ as _div_true_divide_
 from flag_gems.runtime import device, torch_device_fn
@@ -40,21 +41,28 @@ except Exception:  # pragma: no cover
 
 
 @triton.jit(do_not_specialize=["n"])
-def _true_div_flat(x_ptr, y_ptr, n, BLOCK: tl.constexpr, EVEN: tl.constexpr):
+def _true_div_flat(
+    x_ptr, y_ptr, n, BLOCK: tl.constexpr, EVEN: tl.constexpr, STEPS: tl.constexpr = 0
+):
     pid = tl.program_id(0)
     step = tl.num_programs(0) * BLOCK
     base = pid * BLOCK
-    if EVEN:
-        for start in range(base, n, step):
+    # The forward keeps the exact per-program trip count. For AD
+    # use a host-known upper bound and mask the final partial wave.
+    trips = STEPS if STEPS else 1 + (n - 1 - base) // step
+    if EVEN and not STEPS:
+        for k in range(trips):
+            start = base + k * step
             offs = start + tl.arange(0, BLOCK)
             x = tl.load(x_ptr + offs)
             y = tl.load(y_ptr + offs)
             z = x.to(tl.float32) / y.to(tl.float32)
             tl.store(x_ptr + offs, z.to(x_ptr.dtype.element_ty))
     else:
-        for start in range(base, n, step):
+        for k in range(trips):
+            start = base + k * step
             offs = start + tl.arange(0, BLOCK)
-            mask = offs < n
+            mask = (offs >= 0) & (offs < n)
             x = tl.load(x_ptr + offs, mask=mask, other=0.0)
             y = tl.load(y_ptr + offs, mask=mask, other=1.0)
             z = x.to(tl.float32) / y.to(tl.float32)
@@ -273,7 +281,7 @@ def _launch_flat(x, y, n):
     dt = (x.dtype, y.dtype)
     _plan(
         (_true_div_flat, blk, even, g, dt),
-        lambda: _launcher(_true_div_flat, g, _NUM_WARPS, (blk, even), dt),
+        lambda: _launcher(_true_div_flat, g, _NUM_WARPS, (blk, even, 0), dt),
     )(x, y, n)
 
 
@@ -447,3 +455,81 @@ def true_divide_tensor_(A, B):
     """Canonical Tensor overload for in-place true division."""
     logger.debug("GEMS TRUE_DIVIDE_")
     return true_divide_(A, B)
+
+
+def _overwrite(kernel, grad, x, y, needs, *, generic=False, scalar=False):
+    if (
+        grad.shape != x.shape
+        or grad.dtype != x.dtype
+        or grad.device != x.device
+        or len(needs) != 2
+    ):
+        raise ValueError("Expected two activity flags and a matching seed")
+    if (
+        x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or not x.is_contiguous()
+    ):
+        raise TypeError("Expected a contiguous real input")
+    point = x.resolve_neg().clone()
+    dx = grad.resolve_neg().clone(memory_format=torch.contiguous_format)
+    dy = None
+    if not scalar:
+        if (
+            x.dtype != y.dtype
+            or y.device != x.device
+            or torch.broadcast_shapes(x.shape, y.shape) != x.shape
+        ):
+            raise ValueError("Expected an in-place-compatible tensor divisor")
+        # The divisor can receive contributions from multiple programs.
+        # Its primal values are already promoted to FP32 by the launch.
+        y = y.resolve_neg()
+        if needs[1] and not torch.ops.aten.is_non_overlapping_and_dense(y):
+            y = y.contiguous()
+        if y.shape != x.shape and y.dtype != torch.float32:
+            y = y.float()
+        if needs[1]:
+            dy = torch.empty_strided(
+                y.shape, y.stride(), device=x.device, dtype=y.dtype
+            ).zero_()
+    n = x.numel()
+    if n and any(needs):
+        blk = _blk_for(n)
+        g = _grid_for(n, blk)
+        opts = dict(num_warps=_NUM_WARPS, BLOCK=blk)
+        if not generic:
+            opts["EVEN"] = n % blk == 0
+        if not scalar:
+            opts["STEPS"] = triton.cdiv(n, blk * g[0])
+        extra = ()
+        if generic:
+            # Mirrored from _launch_generic: right-aligned sizes and a
+            # zero physical stride for each broadcast divisor dimension.
+            if x.ndim > _MAXD:
+                raise ValueError("Rank exceeds the launch limit")
+            shape = (1,) * (_MAXD - x.ndim) + tuple(x.shape)
+            xs = (0,) * (_MAXD - x.ndim) + tuple(x.stride())
+            ys = (0,) * (_MAXD - y.ndim) + tuple(
+                0 if d == 1 else t for d, t in zip(y.shape, y.stride())
+            )
+            extra = (*shape, *xs, *ys)
+        with torch_device_fn.device(x.device):
+            reverse = vtc.autodiff(
+                kernel,
+                fast_math=True,
+                zeroed_grad_args=("y_ptr",) if dy is not None else (),
+            )
+            reverse[g](
+                vtc.Duplicated(point, dx),
+                vtc.Duplicated(y, dy) if dy is not None else vtc.Const(y),
+                n,
+                *extra,
+                **opts,
+            )
+    return dx if needs[0] else None, dy.to(x.dtype) if dy is not None else None
+
+
+def flat_vjp(grad, x, y, needs=(True, True)):
+    """Use a populated shadow for the overwritten numerator."""
+    if x.shape != y.shape or not y.is_contiguous():
+        raise ValueError("Expected a matching contiguous divisor")
+    return _overwrite(_true_div_flat, grad, x, y, needs)
