@@ -27,10 +27,14 @@ allocation and JIT launches.  All numerical work happens in the Triton kernels.
 """
 
 import logging
+from functools import lru_cache
 
 import torch
 import triton
 import triton.language as tl
+import vtc
+
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -290,70 +294,6 @@ def _wn_fwd_mid_kernel(
 # --------------------------------------------------------------------------
 # backward
 # --------------------------------------------------------------------------
-@triton.jit
-def _wn_bwd_first_kernel(
-    v_ptr,
-    w_ptr,
-    g_ptr,
-    n_ptr,
-    vg_ptr,
-    gg_ptr,
-    S,
-    Q,
-    sN,
-    sQ,
-    wsN,
-    wsQ,
-    gs,
-    ggs,
-    BLOCK_S: tl.constexpr,
-    BLOCK_Q: tl.constexpr,
-    SINGLE: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    rows = pid * BLOCK_S + tl.arange(0, BLOCK_S)
-    rmask = rows < S
-    q = tl.arange(0, BLOCK_Q)
-    n = tl.load(n_ptr + rows, mask=rmask, other=1.0).to(tl.float32)
-    inv = 1.0 / n
-    inv3 = inv * inv * inv
-    gv = tl.load(g_ptr + rows * gs, mask=rmask, other=0.0).to(tl.float32)
-    vb = rows[:, None] * sN
-    wb = rows[:, None] * wsN
-    if SINGLE:
-        mask = rmask[:, None] & (q < Q)[None, :]
-        x = tl.load(v_ptr + vb + q[None, :] * sQ, mask=mask, other=0.0).to(tl.float32)
-        w = tl.load(w_ptr + wb + q[None, :] * wsQ, mask=mask, other=0.0).to(tl.float32)
-        dot = tl.sum(x * w, axis=1)
-        val = gv[:, None] * (w * inv[:, None] - x * (dot * inv3)[:, None])
-        tl.store(vg_ptr + rows[:, None] * Q + q[None, :], val, mask=mask)
-        tl.store(gg_ptr + rows * ggs, dot * inv, mask=rmask)
-    else:
-        acc = tl.zeros([BLOCK_S], dtype=tl.float32)
-        for base in range(0, Q, BLOCK_Q):
-            qo = base + q
-            mask = rmask[:, None] & (qo < Q)[None, :]
-            x = tl.load(v_ptr + vb + qo[None, :] * sQ, mask=mask, other=0.0).to(
-                tl.float32
-            )
-            w = tl.load(w_ptr + wb + qo[None, :] * wsQ, mask=mask, other=0.0).to(
-                tl.float32
-            )
-            acc += tl.sum(x * w, axis=1)
-        for base in range(0, Q, BLOCK_Q):
-            qo = base + q
-            mask = rmask[:, None] & (qo < Q)[None, :]
-            x = tl.load(v_ptr + vb + qo[None, :] * sQ, mask=mask, other=0.0).to(
-                tl.float32
-            )
-            w = tl.load(w_ptr + wb + qo[None, :] * wsQ, mask=mask, other=0.0).to(
-                tl.float32
-            )
-            val = gv[:, None] * (w * inv[:, None] - x * (acc * inv3)[:, None])
-            tl.store(vg_ptr + rows[:, None] * Q + qo[None, :], val, mask=mask)
-        tl.store(gg_ptr + rows * ggs, acc * inv, mask=rmask)
-
-
 @triton.jit
 def _wn_bwd_last_kernel(
     v_ptr,
@@ -719,47 +659,79 @@ def _forward(v, g, dim, need_norm):
     return out, norm
 
 
+@lru_cache(None)
+def _reverse_norm(primal, reuse):
+    return vtc.autodiff(
+        primal,
+        fast_math=True,
+        zeroed_grad_args=("v_ptr", "g_ptr"),
+        saved_output_args=("norm_ptr",) if reuse else (),
+    )
+
+
+def _operand(t):
+    return (
+        t.contiguous().float()
+        if t.dtype in (torch.float16, torch.bfloat16)
+        else t.contiguous()
+    )
+
+
+def _norm_vjp(primal, grid, inputs, *sizes, **meta):
+    v, g, norm, grad, v0, g0 = inputs
+    # Densification or widening changes the forward specialization.
+    reuse = v is v0 and g is g0
+    stat = norm if reuse else torch.empty_like(norm)
+    dv = torch.zeros_like(v0)
+    dg = torch.zeros_like(g0)
+    with torch_device_fn.device(v.device):
+        _reverse_norm(primal, reuse)[grid](
+            vtc.Duplicated(v0, dv),
+            vtc.Duplicated(g0, dg),
+            vtc.DuplicatedNoNeed.from_seed(_operand(grad)),
+            vtc.Const(stat),
+            *sizes,
+            STORE_NORM=True,
+            **meta,
+        )
+    return dv.to(v.dtype), dg.to(g.dtype)
+
+
 def _backward(v, g, norm, grad, dim):
     shape = v.shape
     rank = len(shape)
     d = dim % rank
     numel = v.numel()
-    vg = torch.empty(shape, dtype=v.dtype, device=v.device)
-    gg = torch.empty(g.shape, dtype=g.dtype, device=g.device)
-    if numel == 0:
-        return vg, gg
-    gs = g.stride(d) if g.numel() > 1 else 0
-    ggs = 1
-    for i in range(d + 1, rank):
-        ggs *= g.shape[i]
+    if not numel:
+        return torch.empty_like(v), torch.zeros_like(g)
+    v0, g0 = _operand(v), _operand(g)
+    inputs = v, g, norm, grad, v0, g0
+    gs0 = g0.stride(d) if g.numel() > 1 else 0
     if d == 0:
         S = shape[0]
         Q = numel // S
-        sN, sQ, ok = _layout_first(v)
-        wsN, wsQ, okw = _layout_first(grad)
-        if not (ok and okw) or S == 0:
-            raise NotImplementedError("_weight_norm: unsupported stride layout")
+        sN, sQ, _ = _layout_first(v0)
         bs, bq, single = _first_cfg(S, Q)
-        _wn_bwd_first_kernel[(triton.cdiv(S, bs),)](
-            v,
-            grad,
-            g,
-            norm,
-            vg,
-            gg,
+        return _norm_vjp(
+            _wn_fwd_first_kernel,
+            (triton.cdiv(S, bs),),
+            inputs,
             S,
             Q,
             sN,
             sQ,
-            wsN,
-            wsQ,
-            gs,
-            ggs,
+            gs0,
             BLOCK_S=bs,
             BLOCK_Q=bq,
             SINGLE=single,
         )
-        return vg, gg
+
+    vg = torch.empty(shape, dtype=v.dtype, device=v.device)
+    gg = torch.empty(g.shape, dtype=g.dtype, device=g.device)
+    gs = g.stride(d) if g.numel() > 1 else 0
+    ggs = 1
+    for i in range(d + 1, rank):
+        ggs *= g.shape[i]
     if d == rank - 1:
         K = shape[rank - 1]
         M = numel // K
