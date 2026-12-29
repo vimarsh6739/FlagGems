@@ -104,3 +104,9 @@ def test_vtc_ldexp_inplace_complex(dtype):
 def test_vtc_ldexp_inplace_complex_double(dtype):
     _check("complex_double_vjp", dtype, integer=False)
     _check("complex_double_vjp", dtype, nonreal=True)
+
+
+@pytest.mark.ldexp_
+@pytest.mark.parametrize("dtype", [torch.complex64])
+def test_vtc_ldexp_inplace_integral_complex(dtype):
+    _check("integral_complex_vjp", dtype, integer=True)
