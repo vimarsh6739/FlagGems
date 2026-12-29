@@ -70,7 +70,7 @@ def large_n_log_softmax_kernel(
     output_ptr,
     input_ptr,
     M,
-    N,
+    N: tl.constexpr,
     K,
     BLOCK_M: tl.constexpr = 8,
     BLOCK_N: tl.constexpr = 256,
@@ -195,6 +195,6 @@ class _SpecialLogSoftmax(torch.autograd.Function):
 
 
 def special_log_softmax(self, dim, dtype=None):
-    if self.requires_grad and torch.is_grad_enabled() and self.shape[dim] <= 1024:
+    if self.requires_grad and torch.is_grad_enabled():
         return _SpecialLogSoftmax.apply(self, dim, dtype)
     return _forward(self, dim, dtype)

@@ -44,7 +44,16 @@ def test_special_log_softmax_large_n(dtype):
 
 @pytest.mark.special_log_softmax
 @pytest.mark.parametrize(
-    "shape,dim", [((5, 71), 1), ((3, 5, 7), 1), ((71,), 0), ((3, 0), 1)]
+    "shape,dim",
+    [
+        ((5, 71), 1),
+        ((3, 5, 7), 1),
+        ((71,), 0),
+        ((3, 0), 1),
+        ((5, 1057), -1),
+        ((2, 1031, 3), 1),
+        ((1, 8192), 1),
+    ],
 )
 def test_vtc_special_log_softmax(shape, dim):
     x = torch.randn(*shape, device=flag_gems.device)
