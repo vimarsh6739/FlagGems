@@ -49,7 +49,13 @@ def arccosh_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
 
 @triton.jit
-def arccosh_stable_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+def arccosh_stable_kernel(
+    x_ptr,
+    out_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+    TRITON_MATH: tl.constexpr = False,
+):
     # Numerically stable fallback for backends whose libdevice.acosh is not
     # the ATen form (CANN 9.1.1 returns inf/nan for large x where ATen gives
     # ~89): the log1p formulation Ascend's own acosh uses, plus a log(x)+ln(2)
@@ -64,10 +70,17 @@ def arccosh_stable_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     x = tl.load(x_ptr + offsets, mask=mask)
     x_f32 = x.to(tl.float32)
     distance = x_f32 - 1.0
-    result = tl_extra_shim.log1p(
-        distance + tl_extra_shim.sqrt(distance) * tl_extra_shim.sqrt(x_f32 + 1.0)
-    )
-    large_result = tl_extra_shim.log(x_f32) + 0.6931471805599453
+    if TRITON_MATH:
+        # Compensate for the low bits lost by 1+s near the real endpoint.
+        s = distance + tl.sqrt(distance) * tl.sqrt(x_f32 + 1.0)
+        u = 1.0 + s
+        result = tl.log(u) + (s - (u - 1.0)) / u
+        large_result = tl.log(x_f32) + 0.6931471805599453
+    else:
+        result = tl_extra_shim.log1p(
+            distance + tl_extra_shim.sqrt(distance) * tl_extra_shim.sqrt(x_f32 + 1.0)
+        )
+        large_result = tl_extra_shim.log(x_f32) + 0.6931471805599453
     result = tl.where(x_f32 > 1.0e19, large_result, result)
     result = tl.where(x_f32 >= 1.0, result, float("nan"))
     tl.store(out_ptr + offsets, result.to(out_ptr.dtype.element_ty), mask=mask)
@@ -113,3 +126,10 @@ def arccosh_out(A, out):
         _launch(x, tmp, n_elements)
         out.copy_(tmp)
     return out
+
+
+def stable_vjp(grad, x):
+    """Pull back the stable definition on x > 1, including the large-x arm."""
+    from flag_gems.utils.vtc_experimental import unary_vjp
+
+    return unary_vjp(arccosh_stable_kernel, grad, x, TRITON_MATH=True)

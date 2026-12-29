@@ -106,3 +106,9 @@ def test_vtc_arcsinh(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_arcsinh_inplace(dtype):
     _check("arcsinh_inplace", dtype)
+
+
+@pytest.mark.arccosh
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_arccosh_stable(dtype):
+    _check("arccosh_stable", dtype)
