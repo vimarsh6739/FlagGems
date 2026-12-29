@@ -19,10 +19,9 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
-erf = tl_extra_shim.erf
-exp = tl_extra_shim.exp
 pow = tl_extra_shim.pow
 tanh = tl_extra_shim.tanh
 
@@ -31,7 +30,10 @@ tanh = tl_extra_shim.tanh
 @triton.jit
 def gelu_none(x):
     scale: tl.constexpr = 0.7071067811  # 1 / math.sqrt(2)
-    output = 0.5 * x * (1 + erf(x * scale))
+    # The native operation is visible to AD. Share the widened input
+    # across the two uses so their adjoints meet before the final cast.
+    xf = x if x.dtype == tl.float64 else x.to(tl.float32)
+    output = 0.5 * xf * (1 + tl.erf(xf * scale))
     return output
 
 
@@ -44,19 +46,8 @@ def gelu_tanh(x):
     return output
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
 def gelu_backward_none(x, dy):
-    scale1: tl.constexpr = 0.7071067811  # 1 / math.sqrt(2)
-    scale2: tl.constexpr = 0.3989422803  # 1 / math.sqrt(2 * math.pi)
-    x_fp32 = x.to(tl.float32)
-    dydx = (
-        scale2 * x_fp32 * exp(-pow(scale1 * x_fp32, 2))
-        + 0.5 * erf(scale1 * x_fp32)
-        + 0.5
-    )
-    dx = dydx * dy
-    return dx
+    return pointwise_vjp(gelu_none, dy, x)[0]
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])

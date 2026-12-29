@@ -517,3 +517,49 @@ def test_gelu_small_derivative(dtype, approximate):
     (dx,) = torch.autograd.grad(F.gelu(ref), ref, dy.cpu().double())
     actual = flag_gems.gelu_backward(dy, x)
     torch.testing.assert_close(actual.cpu(), dx.to(dtype), rtol=0.005, atol=1e-6)
+
+
+@pytest.mark.gelu_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="NVIDIA specialization")
+@pytest.mark.parametrize("approximate", ["none"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_nvidia_gelu(approximate, dtype):
+    from flag_gems.runtime.backend._nvidia.ops.gelu import gelu
+
+    torch.manual_seed(9)
+    x = torch.randn((37, 29), device=flag_gems.device, dtype=dtype).t().requires_grad_()
+    g = torch.randn_like(x)
+    a, b = x.detach().clone(), g.clone()
+    y = gelu(x, approximate=approximate)
+    p = x.detach().cpu().double().requires_grad_()
+    target = torch.nn.functional.gelu(p, approximate=approximate)
+
+    def check(value, want):
+        err = (value.detach().cpu().double() - want.detach()).abs()
+        l2, peak = {
+            torch.float32: (3e-6, 1e-5),
+            torch.float16: (0.002, 0.005),
+            torch.bfloat16: (0.008, 0.016),
+        }[dtype]
+        assert err.norm() <= l2 * want.norm()
+        assert err.max() <= peak * want.abs().max()
+
+    check(y, target)
+    for seed in (g, torch.zeros_like(g), g):
+        (grad,) = torch.autograd.grad(y, x, seed, retain_graph=True)
+        (expected,) = torch.autograd.grad(
+            target, p, seed.cpu().double(), retain_graph=True
+        )
+        check(grad, expected)
+    assert torch.equal(x, a)
+    assert torch.equal(g, b)
+
+
+@pytest.mark.gelu
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="NVIDIA specialization")
+@pytest.mark.parametrize("approximate", ["none"])
+def test_vtc_nvidia_gelu_large_double(approximate):
+    from flag_gems.runtime.backend._nvidia.ops.gelu import gelu
+
+    x = torch.tensor([1e41, 1e57], dtype=torch.float64, device=flag_gems.device)
+    assert torch.equal(gelu(x, approximate=approximate), x)
