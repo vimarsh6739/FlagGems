@@ -22,6 +22,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
+from flag_gems.utils.vtc_outer import product_launch
 
 logger = logging.getLogger(__name__)
 
@@ -368,3 +369,60 @@ def slice_scatter(inp, src, dim=0, start=None, end=None, step=1):
 
 
 __all__ = ["slice_scatter", "slice_scatter_backward"]
+
+
+class _SliceScatterVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, spec, inp, src):
+        y = _slice_scatter_forward_impl(inp, src, spec)
+        ctx.spec = spec
+        ctx.shape = src.shape
+        ctx.preserve = has_internal_overlapping(inp) != MemOverlap.Yes
+        ctx.order = _storage_order(inp) if ctx.preserve else ()
+        if ctx.order is None:
+            raise NotImplementedError("Expected a single slice kernel")
+        return y
+
+    @staticmethod
+    def backward(ctx, grad):
+        dim, start, stop, step = ctx.spec
+        needs = ctx.needs_input_grad[1:]
+        src = grad.new_zeros(ctx.shape)
+        with torch_device_fn.device(grad.device):
+
+            # Use the original logical slice with independent locations
+            # for all entries, including expanded inputs and source views.
+            point = grad.new_zeros(grad.shape)
+            n = point.numel()
+            order = _storage_order(point) if ctx.preserve else ()
+            grid = (triton.cdiv(n, 256),)
+            dx, ds = product_launch(
+                slice_scatter_kernel,
+                grid,
+                needs,
+                point,
+                src,
+                grad.resolve_neg(),
+                n,
+                tuple(point.shape),
+                point.stride(),
+                src.stride(),
+                dim,
+                start,
+                stop,
+                step,
+                ctx.preserve,
+                0,
+                order,
+                bool(src.numel()),
+                256,
+            )
+            return None, dx, ds
+
+
+def slice_scatter_vtc(inp, src, dim=0, start=None, end=None, step=1):
+    if not inp.is_floating_point() or inp.dtype != src.dtype:
+        raise TypeError("Expected matching real floating inputs")
+    return _SliceScatterVTC.apply(
+        _slice_spec(inp, src, dim, start, end, step), inp, src
+    )
