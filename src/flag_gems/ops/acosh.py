@@ -214,3 +214,40 @@ def acosh_primal_vjp(grad_output, x):
     from flag_gems.utils.vtc import pointwise_vjp
 
     return pointwise_vjp(acosh_func, grad_output.float(), x.float())[0].to(x.dtype)
+
+
+def inplace_vjp(grad, x):
+    """Pull back the two-output in-place launch on the smooth domain x > 1.
+
+    The extra output is the original point saved for backward. Bind that
+    passive result read-only. Only the transformed value has a cotangent.
+    """
+    import vtc
+
+    from flag_gems.utils.vtc import _BoundEntry
+
+    if x.shape != grad.shape or x.dtype != grad.dtype or x.device != grad.device:
+        raise ValueError("Expected a matching point and seed")
+    point = x.resolve_neg().contiguous().view(-1)
+    dx = torch.zeros_like(point)
+    if point.numel():
+        f = _acosh_inplace_autograd_func.materialize(1)
+        kernel = f.jit_function
+        seed = grad.resolve_neg().contiguous().view(-1)
+        reverse = vtc.autodiff(
+            kernel,
+            fast_math=True,
+            zeroed_grad_args=(kernel.arg_names[0],),
+            saved_output_args=(kernel.arg_names[2],),
+        )
+        # The API requires disjoint storage for a saved output.
+        bound = _BoundEntry(
+            reverse,
+            [
+                vtc.Duplicated(point.clone(), dx),
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                vtc.Const(point),
+            ],
+        )
+        f.wrapper(point, out0=seed, out1=point, _entry=bound)
+    return dx.view_as(x)
