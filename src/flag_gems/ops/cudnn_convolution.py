@@ -634,7 +634,7 @@ def _direct_conv2d_kernel(
     tl.store(out_ptr, acc, mask=out_mask)
 
 
-def _direct_conv2d(input, weight, padding, stride, dilation, groups):
+def _direct_conv2d(input, weight, padding, stride, dilation, groups, seed=None):
     N, _, H, W = input.shape
     OC, weight_c, KH, KW = weight.shape
     PH, PW = padding
@@ -656,7 +656,10 @@ def _direct_conv2d(input, weight, padding, stride, dilation, groups):
         triton.cdiv(OC // groups, BLOCK_OC),
         groups,
     )
-    _direct_conv2d_kernel[grid](
+    output = _conv_launch(
+        _direct_conv2d_kernel,
+        grid,
+        seed,
         input,
         weight,
         output,
@@ -877,7 +880,7 @@ def _direct_conv3d(input, weight, padding, stride, dilation, groups):
     return output
 
 
-def _direct_conv(input, weight, padding, stride, dilation, groups, ndim):
+def _direct_conv(input, weight, padding, stride, dilation, groups, ndim, seed=None):
     if ndim == 1:
         # Lift to 2D with a unit trailing dim (same trick as conv1d -> conv2d).
         out = _direct_conv2d(
@@ -887,10 +890,13 @@ def _direct_conv(input, weight, padding, stride, dilation, groups, ndim):
             [stride[0], 1],
             [dilation[0], 1],
             groups,
+            seed=seed,
         )
         return out.squeeze(-1)
     if ndim == 2:
-        return _direct_conv2d(input, weight, padding, stride, dilation, groups)
+        return _direct_conv2d(
+            input, weight, padding, stride, dilation, groups, seed=seed
+        )
     raise ValueError(f"unsupported direct ndim {ndim}")
 
 
