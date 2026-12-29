@@ -23,7 +23,15 @@ import flag_gems
 
 @pytest.mark.parametrize(
     "module,entry,training,has_flag",
-    [("_batch_norm_no_update", "_batch_norm_no_update_vtc", False, False)],
+    [
+        ("_batch_norm_no_update", "_batch_norm_no_update_vtc", False, False),
+        (
+            "_native_batch_norm_legit_no_training",
+            "_native_batch_norm_legit_no_training_vtc",
+            False,
+            False,
+        ),
+    ],
 )
 @pytest.mark.parametrize("activities", ["all", "x", "affine", "none"])
 def test_vtc_batch_norm(module, entry, training, has_flag, activities):

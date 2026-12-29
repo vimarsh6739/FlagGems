@@ -23,6 +23,7 @@ from torch import Tensor
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
+from flag_gems.utils.vtc_batch import BatchNormVTC
 
 logger = logging.getLogger(__name__)
 rsqrt = tl_extra_shim.rsqrt
@@ -61,8 +62,8 @@ def batch_norm_legit_no_training_kernel(
     output_pointer,
     running_mean_pointer,
     running_var_pointer,
-    batch_dim,
-    spatial_dim,
+    batch_dim: tl.constexpr,
+    spatial_dim: tl.constexpr,
     input_batch_stride,
     input_feat_stride,
     input_spatial_stride,
@@ -220,6 +221,47 @@ def _native_batch_norm_legit_no_training(
     whenever one of them requires a gradient. That keeps the flag_gems entry and
     the ATen dispatch path differentiable with the same Triton backward.
     """
+    return _native_batch_norm_legit_no_training_primal(
+        input, weight, bias, running_mean, running_var, momentum, eps
+    )
+
+
+def _native_batch_norm_legit_no_training_vtc(
+    input: Tensor,
+    weight=None,
+    bias=None,
+    running_mean=None,
+    running_var=None,
+    momentum=0.1,
+    eps=1e-05,
+):
+    """Use the original forward and a VTC pullback of its selected tile."""
+    if running_mean is None or running_var is None:
+        raise ValueError("Evaluation requires both running estimates")
+    return BatchNormVTC.apply(
+        _native_batch_norm_legit_no_training_primal,
+        batch_norm_legit_no_training_kernel,
+        input,
+        weight,
+        bias,
+        running_mean,
+        running_var,
+        momentum,
+        eps,
+    )
+
+
+def _native_batch_norm_legit_no_training_primal(
+    input: Tensor,
+    weight=None,
+    bias=None,
+    running_mean=None,
+    running_var=None,
+    momentum=0.1,
+    eps=1e-05,
+    *,
+    _vtc=None,
+):
     logger.debug("GEMS _NATIVE_BATCH_NORM_LEGIT_NO_TRAINING")
 
     if torch.is_grad_enabled() and (
@@ -262,7 +304,7 @@ def _native_batch_norm_legit_no_training(
 
     # Launches a 1D grid where each program operates over one feature channel.
     with torch_device_fn.device(input.device):
-        batch_norm_legit_no_training_kernel[(feat_dim,)](
+        _, context_meta = batch_norm_legit_no_training_kernel[(feat_dim,)](
             input_3d,
             weight,
             bias,
@@ -275,6 +317,8 @@ def _native_batch_norm_legit_no_training(
             *output.stride(),
             eps,
         )
+        if _vtc is not None:
+            _vtc.meta = context_meta
 
     # Return 3 tensors to match the aten schema: (output, save_mean, save_var).
     # save_mean and save_var are empty since no batch statistics are computed
