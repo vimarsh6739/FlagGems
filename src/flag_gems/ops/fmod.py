@@ -69,7 +69,12 @@ def fmod_func(x, y, DTYPE: tl.constexpr, PORTABLE: tl.constexpr):
         wide: tl.constexpr = tl.float64 if DTYPE == tl.float64 else tl.float32
         a = x.to(wide)
         b = y.to(wide)
-        q = (a / b).to(DTYPE).to(wide)
+        # Approximate division can put an exact multiple below
+        # its truncation boundary. Keep the original storage rounding.
+        if wide == tl.float32:
+            q = tl.div_rn(a, b).to(DTYPE).to(wide)
+        else:
+            q = a / b
         whole = tl.where(q < 0.0, tl.ceil(q), tl.floor(q))
         return a - whole * b
     elif DTYPE == tl.float64:

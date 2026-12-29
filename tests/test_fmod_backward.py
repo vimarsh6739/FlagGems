@@ -135,3 +135,22 @@ def test_vtc_fmod():
         assert torch.equal(before, g)
         assert torch.equal(x, original[0])
         assert torch.equal(y, original[1])
+
+
+@pytest.mark.fmod_backward
+def test_vtc_fmod_multiples():
+    # Both quotients are exactly representable. Fast FP32 division
+    # without div_rn can otherwise change which integer is truncated.
+    x = torch.tensor(
+        [1.671875, 0.578125] * 8, device=flag_gems.device, requires_grad=True
+    )
+    y = torch.tensor([0.8359375, -0.578125] * 8, device=x.device, requires_grad=True)
+    g = torch.linspace(-1.0, 1.0, x.numel(), device=x.device)
+    a, b = (t.detach().cpu().double().requires_grad_() for t in (x, y))
+    z = flag_gems.fmod_tensor(x, y)
+    expected = torch.fmod(a, b)
+    torch.testing.assert_close(z.cpu(), expected.float(), rtol=0, atol=0)
+    actual = torch.autograd.grad(z, (x, y), g)
+    gold = torch.autograd.grad(expected, (a, b), g.cpu().double())
+    for t, r in zip(actual, gold):
+        torch.testing.assert_close(t.cpu(), r.float(), rtol=0, atol=0)
