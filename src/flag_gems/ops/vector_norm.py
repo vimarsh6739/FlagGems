@@ -166,7 +166,9 @@ def max_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
 @libentry()
 @triton.autotune(configs=runtime.get_tuned_config("vector_norm"), key=["M", "N"])
 @triton.jit
-def min_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+def min_norm_kernel(
+    X, Out, M, N: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr
+):
     pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     X = X + pid * N
     Out = Out + pid
@@ -184,7 +186,7 @@ def min_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
         mask = row_mask & col_mask
 
         a = tl.load(X + cols, mask, other=float("inf")).to(acc_dtype)
-        _min = tl.minimum(tl.abs(a), _min)
+        _min = tl.minimum(_norm_abs(a), _min)
 
     min = tl.min(_min, axis=1)
     out = min[:, None]
@@ -755,7 +757,11 @@ def _norm_pullback(primal, grid, x, y, seed, *sizes, **options):
 
 
 def _norm_rows_vjp(x, y, grad, p, rows, n):
-    available = {2: l2_norm_kernel, float("inf"): max_norm_kernel}
+    available = {
+        2: l2_norm_kernel,
+        float("inf"): max_norm_kernel,
+        -float("inf"): min_norm_kernel,
+    }
     if p not in available:
         raise NotImplementedError(f"No row-wise VTC norm for order {p}")
     # Preserve the forward tuner. Use independent backward tiles.
