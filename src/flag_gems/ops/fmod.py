@@ -83,17 +83,39 @@ def fmod_func(x, y, DTYPE: tl.constexpr, PORTABLE: tl.constexpr):
         return _fmod(x.to(tl.float32), y.to(tl.float32))
 
 
+@triton.jit
+def _fmod_reduction(a, b):
+    # Portable bounded-quotient specialization. Keep libdevice on the
+    # public path for extreme quotients, infinities and division by zero.
+    # A reciprocal approximation can turn an exact multiple into
+    # a quotient just below an integer, changing the truncation bin.
+    if a.dtype == tl.float32:
+        ratio = tl.div_rn(a, b)
+    else:
+        ratio = a / b
+    q = tl.where(ratio < 0.0, tl.ceil(ratio), tl.floor(ratio))
+    # Restore negative zero on exact negative multiples without
+    # substituting a constant at the zero of the remainder.
+    r = tl.where(a < 0.0, -(q * b - a), a - q * b)
+    return tl.where(a == 0.0, a, r)
+
+
 @pointwise_dynamic(
-    is_tensor=[True, False, False, False],
-    dtypes=[None, None, tl.constexpr, tl.constexpr],
+    is_tensor=[True, False, False, False, False],
+    dtypes=[None, None, tl.constexpr, tl.constexpr, tl.constexpr],
     promotion_methods=[(0, 1, "DEFAULT")],
 )
 @triton.jit
-def fmod_func_tensor_scalar(x, y, DTYPE: tl.constexpr, Y_BITS: tl.constexpr):
+def fmod_func_tensor_scalar(
+    x, y, DTYPE: tl.constexpr, Y_BITS: tl.constexpr, PORTABLE: tl.constexpr
+):
     x = x.to(DTYPE)
     y = cast_operand(y, DTYPE, Y_BITS)
     if DTYPE.is_int():
         return x % y
+    elif PORTABLE:
+        wide: tl.constexpr = tl.float64 if DTYPE == tl.float64 else tl.float32
+        return _fmod_reduction(x.to(wide), y.to(wide))
     elif DTYPE == tl.float64:
         return _fmod(x, y)
     else:
@@ -143,7 +165,7 @@ def _fmod_impl(A, B, out=None):
         scalar_dtype = torch.float32
     scalar, is_bits = scalar_payload(B, scalar_dtype)
     return fmod_func_tensor_scalar(
-        A, scalar, kernel_dtype(scalar_dtype), is_bits, out0=output
+        A, scalar, kernel_dtype(scalar_dtype), is_bits, False, out0=output
     )
 
 
@@ -224,3 +246,42 @@ def fmod_tensor_(A, B):
 def fmod_scalar_(A, B):
     logger.debug("GEMS FMOD_SCALAR_")
     return _fmod_impl(A, B, A)
+
+
+def _scalar_value_vjp(fn, x, grad, *params):
+    """Materialize a value and the dividend VJP from one joint call."""
+    import vtc
+
+    from flag_gems.utils.vtc import _BoundEntry, _reverse
+
+    if (
+        x.shape != grad.shape
+        or x.dtype != grad.dtype
+        or x.device != grad.device
+        or not x.is_floating_point()
+    ):
+        raise ValueError("Expected a matching real point and cotangent")
+    point = x.resolve_neg().contiguous().view(-1)
+    dx = torch.zeros_like(point)
+    out = torch.empty_like(point)
+    if point.numel():
+        seed = grad.resolve_neg().clone(memory_format=torch.contiguous_format).view(-1)
+        primal = fn.materialize(1)
+        entry = _BoundEntry(
+            _reverse(primal.jit_function, (0,), False),
+            [
+                vtc.Duplicated(point, dx),
+                *(vtc.Const(p) for p in params),
+                vtc.Duplicated(out, seed),
+            ],
+        )
+        primal.wrapper(point, *params, out0=out, _entry=entry)
+    return out.view_as(x), dx.view_as(x)
+
+
+def scalar_value_vjp(grad, x, other):
+    """Finite dividend and nonzero scalar with a bounded quotient."""
+    scalar, bits = scalar_payload(other, x.dtype)
+    return _scalar_value_vjp(
+        fmod_func_tensor_scalar, x, grad, scalar, kernel_dtype(x.dtype), bits, True
+    )
