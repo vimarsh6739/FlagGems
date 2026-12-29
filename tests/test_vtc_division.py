@@ -132,3 +132,9 @@ def test_vtc_general_expanded(monkeypatch):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_true_divide_iflat(dtype, monkeypatch):
     _check("true_divide_", "flat", dtype, monkeypatch)
+
+
+@pytest.mark.true_divide_
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_true_divide_iscalar(dtype, monkeypatch):
+    _check("true_divide_", "scalar", dtype, monkeypatch)

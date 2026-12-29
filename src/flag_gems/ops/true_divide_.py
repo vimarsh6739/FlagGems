@@ -533,3 +533,10 @@ def flat_vjp(grad, x, y, needs=(True, True)):
     if x.shape != y.shape or not y.is_contiguous():
         raise ValueError("Expected a matching contiguous divisor")
     return _overwrite(_true_div_flat, grad, x, y, needs)
+
+
+def scalar_vjp(grad, x, value):
+    """Differentiate the original runtime scalar division without a second shadow."""
+    return _overwrite(
+        _true_div_scalar, grad, x, float(value), (True, False), scalar=True
+    )[0]
