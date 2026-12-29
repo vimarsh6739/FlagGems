@@ -21,7 +21,6 @@ import triton.language as tl
 import vtc
 
 from flag_gems import runtime
-from flag_gems.ops.sum import sum_dim
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.normalization_helpers import (
@@ -36,6 +35,7 @@ from flag_gems.utils.reduction_helpers import (
     fill_scalar_,
     prepare_out,
 )
+from flag_gems.utils.vtc_norm import norm_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +87,8 @@ def rms_norm_kernel(
     tl.store(INV_RMS + pid, rrms)
 
 
+# Width is already the autotune key. Specialize it so reverse loop
+# storage is bounded by this row instead of the entire i32 range.
 @libentry()
 @triton.autotune(
     configs=runtime.get_tuned_config("rms_norm_loop"),
@@ -98,7 +100,7 @@ def rms_norm_loop_kernel(
     INV_RMS,
     in_ptr,
     w_ptr,
-    N,
+    N: tl.constexpr,
     eps,
     TILE_N: tl.constexpr,
     HAS_WEIGHT: tl.constexpr = True,
@@ -275,66 +277,6 @@ def _rms_row_vjp(dy, x, inv_rms, w, rows, cols, eps, reuse):
     return dx, dw
 
 
-@libentry()
-@triton.jit
-def rms_norm_grad_dw_kernel(
-    X,  # pointer to the input
-    DY,
-    INV_RMS,  # pointer to inverse rms
-    DW,  # pointer to the output
-    dx_stride_r,
-    dx_stride_c,
-    x_stride_r,  # how much to increase the pointer when moving by 1 row
-    x_stride_c,  # how much to increase the pointer when moving by 1 col
-    M,  # number of rows in X
-    N,  # number of columns in X
-    ROW_BLOCK_SIZE: tl.constexpr,
-    COL_BLOCK_SIZE: tl.constexpr,
-):
-    cdtype: tl.constexpr = (
-        tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
-    )
-    row_pid = tl.program_id(0).to(tl.int64)
-    col_pid = tl.program_id(1).to(tl.int64)
-
-    row_start = row_pid * ROW_BLOCK_SIZE
-    col_start = col_pid * COL_BLOCK_SIZE
-
-    offset = row_start * x_stride_r + col_start * x_stride_c
-    X += offset
-    DY += offset
-    INV_RMS += row_start
-
-    rows = tl.arange(0, ROW_BLOCK_SIZE)
-    cols = tl.arange(0, COL_BLOCK_SIZE)
-
-    row_mask = (row_start + rows) < M
-    col_mask = (col_start + cols) < N
-
-    x = tl.load(
-        X + rows[:, None] * x_stride_r + cols[None, :] * x_stride_c,
-        row_mask[:, None] & col_mask[None, :],
-        other=0.0,
-    ).to(cdtype)
-    inv_rms = tl.load(INV_RMS + rows, row_mask, other=0.0).to(cdtype)
-    dy = tl.load(
-        DY + rows[:, None] * x_stride_r + cols[None, :] * x_stride_c,
-        row_mask[:, None] & col_mask[None, :],
-        other=0.0,
-    ).to(cdtype)
-
-    d_weight = x * dy * inv_rms[:, None]
-    # Sum over rows (axis=0) - masked rows are 0 (from other=0.0 in load), so sum is correct
-    # The mask ensures invalid rows contribute 0 to the sum
-    partial_dweight_sum = tl.sum(d_weight, axis=0)
-
-    tl.store(
-        DW + row_pid * N + col_start + cols,
-        partial_dweight_sum,
-        mask=col_mask,
-    )
-
-
 def rms_norm_out(result, x, normalized_shape, weight, eps=1e-5):
     y, _ = rms_norm_forward(x, normalized_shape, weight, eps=eps)
     prepare_out(result, x.shape, y.dtype, x.device)
@@ -400,42 +342,7 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
         dx, dw = _rms_row_vjp(dy, x, inv_rms, weight, M, N, eps, reuse)
         return dx.to(x.dtype), dw.to(weight.dtype)
 
-    dx = torch.empty_like(x)
-    with torch_device_fn.device(x.device):
-        rms_norm_grad_dx_loop_kernel[M,](
-            x, dy, inv_rms, dx, weight, N, 1, N, 1, N, eps, 1024
-        )
-
-    ROW_BLOCK_SIZE = 16
-    COL_BLOCK_SIZE = 256
-    row_block_num = triton.cdiv(M, ROW_BLOCK_SIZE)
-    col_block_num = triton.cdiv(N, COL_BLOCK_SIZE)
-
-    partial_buffer = torch.empty(
-        (row_block_num, N), dtype=accumulation_dtype(x.dtype), device=x.device
-    )
-
-    with torch_device_fn.device(x.device):
-        rms_norm_grad_dw_kernel[row_block_num, col_block_num](
-            x,
-            dy,
-            inv_rms,
-            partial_buffer,
-            N,
-            1,
-            N,
-            1,
-            M,
-            N,
-            ROW_BLOCK_SIZE,
-            COL_BLOCK_SIZE,
-        )
-        dw = contiguous_cast(
-            sum_dim(partial_buffer, dim=[0], dtype=accumulation_dtype(x.dtype)),
-            weight.dtype,
-        ).reshape(weight.shape)
-
-    return dx, dw
+    return norm_vjp(rms_norm_loop_kernel, (M,), dy, inv_rms, x, weight, N, eps)
 
 
 class RmsNorm(torch.autograd.Function):

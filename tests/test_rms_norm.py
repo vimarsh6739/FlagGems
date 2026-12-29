@@ -153,7 +153,7 @@ def test_rms_norm_empty_rows(monkeypatch):
         "rms_norm_kernel",
         "_rms_saved",
         "_rms_combined",
-        "rms_norm_grad_dw_kernel",
+        "rms_norm_loop_kernel",
     ):
         monkeypatch.setitem(flag_gems.rms_norm.__globals__, name, NoLaunch())
 
@@ -518,7 +518,7 @@ def test_rms_norm_negative_view(operand):
 
 @pytest.mark.rms_norm
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("width", [73, 4096])
+@pytest.mark.parametrize("width", [73, 4096, 4097])
 def test_rms_norm_vjp_tail(dtype, width):
     eps = 0.005
     x = torch.randn(13, width, device=flag_gems.device, dtype=dtype, requires_grad=True)
