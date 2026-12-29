@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops.nllloss import nll_loss_backward as nll_loss_2d_backward
 from flag_gems.ops.nllloss import nll_loss_forward as nll_loss_2d
@@ -344,3 +345,40 @@ def nll_loss_nd_backward(
             )
 
         return grad_input
+
+
+def nll_nd_unreduced_vjp(grad, inp, target, weight=None, ignore_index=-100):
+    """Differentiate the direct N-D stores. No final-CTA election is needed."""
+    if inp.ndim < 3 or grad.shape != target.shape:
+        raise ValueError("Expected a spatial input and an unreduced seed")
+    x = inp.contiguous()
+    dx = torch.zeros_like(x)
+    if not x.numel():
+        return dx
+    n, c = inp.shape[:2]
+    spatial = target.numel() // n
+    x = x.view(n, c, spatial)
+    t = target.reshape(n, spatial)
+    w = weight.contiguous() if weight is not None else None
+    seed = grad.resolve_neg().contiguous().view(n, spatial)
+    fn = nll_loss_nd_forward_kernel.jit_function
+    reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("input_ptr",))
+    block = 1024
+    grid = (triton.cdiv(spatial, block), n)
+    with torch_device_fn.device(x.device):
+        reverse[grid](
+            vtc.Duplicated(x, dx.view_as(x)),
+            vtc.Const(t),
+            vtc.Const(w),
+            vtc.DuplicatedNoNeed.from_seed(seed),
+            None,
+            c,
+            spatial,
+            *x.stride(),
+            *t.stride(),
+            ignore_index,
+            w is not None,
+            0,
+            block,
+        )
+    return dx
