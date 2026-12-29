@@ -160,3 +160,33 @@ def test_linear_backward_grad_bias_only(batch, in_features, out_features, dtype)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_linear_backward_aligned(dtype):
     test_linear_backward(64, 128, 128, dtype)
+
+
+@pytest.mark.linear_backward
+@pytest.mark.parametrize("batch,k,n", [((3, 7), 43, 73)])
+def test_linear_vtc_masks(batch, k, n):
+    x = torch.randn((*batch, k), device=flag_gems.device)
+    w = torch.randn((n, k), device=x.device)
+    bias = torch.randn(n, device=x.device)
+    refs = [t.cpu().double().requires_grad_() for t in (x, w, bias)]
+    value = flag_gems.linear(x, w, bias)
+    target = torch.nn.functional.linear(*refs)
+    torch.testing.assert_close(value.cpu(), target.float(), rtol=1e-5, atol=1e-4)
+    g = torch.randn((*value.shape, 2), device=x.device)[..., 0]
+    before = g.clone()
+    for needs in (
+        (True, True, True),
+        (False, False, True),
+        (True, False, False),
+        (False, True, False),
+    ):
+        got = flag_gems.linear_backward(x, g, w, needs)
+        expected = torch.autograd.grad(
+            target, refs, g.cpu().double(), retain_graph=True
+        )
+        for dx, ref, active in zip(got, expected, needs):
+            if not active:
+                assert dx is None
+            else:
+                torch.testing.assert_close(dx.cpu(), ref.float(), rtol=1e-5, atol=1e-4)
+    assert torch.equal(g, before)

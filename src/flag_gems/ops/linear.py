@@ -61,7 +61,7 @@ def linear_kernel(
     output_ptr,
     M,
     N,
-    K,
+    K: tl.constexpr,
     stride_im,
     stride_ik,
     stride_wn,
