@@ -287,7 +287,14 @@ def test_diagflat_rejects_non_int_offset():
 
 @pytest.mark.parametrize(
     "shape,offset,complex_input",
-    [((5, 19), 2, False), ((8, 32), 0, False), ((37,), -3, False), ((7, 17), -2, True)],
+    [
+        ((5, 19), 2, False),
+        ((8, 32), 0, False),
+        ((37,), -3, False),
+        ((7, 17), -2, True),
+        ((13, 31), -3, False),
+        ((1523,), 3, False),
+    ],
 )
 def test_vtc_diagflat(shape, offset, complex_input):
     from flag_gems.ops.diagflat import diagflat_vtc

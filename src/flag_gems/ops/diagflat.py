@@ -40,8 +40,10 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 import flag_gems
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.vtc_linear import linear_vjp
 
 logger = logging.getLogger(__name__)
@@ -461,6 +463,7 @@ class _DiagFlatVTC(torch.autograd.Function):
         point = grad.new_zeros(ctx.shape)
         if not point.numel():
             return point, None
+        n = point.numel()
         k = ctx.k
         m = grad.shape[0]
         if ctx.path == "tile":
@@ -493,7 +496,33 @@ class _DiagFlatVTC(torch.autograd.Function):
                 num_warps=4,
             )
             return torch.view_as_complex(dx) if real is not None else dx, None
-        raise NotImplementedError("No generated derivative for this diagonal writer")
+        base, _, _ = _diagonal_params(grad, k)
+        count = m * m
+        grid = (triton.cdiv(count, _BLOCK_FILL),)
+        # The integer fill is independent of x. Keep it disjoint from
+        # the active output during replay so the two pointer types
+        # never alias each other or overwrite a seed.
+        buf = grad.new_empty(count, dtype=_fill_view(grad.element_size()))
+        dx = torch.zeros_like(point)
+        reverse = vtc.autodiff(
+            _diagflat_fill_diag_kernel, fast_math=True, zeroed_grad_args=("src_ptr",)
+        )
+        with torch_device_fn.device(grad.device):
+            reverse[grid](
+                vtc.Const(buf),
+                vtc.DuplicatedNoNeed.from_seed(grad),
+                vtc.Duplicated(point, dx),
+                count,
+                m,
+                base,
+                1,
+                n,
+                _BLOCK_FILL,
+                False,
+                _BLOCK_DIAG,
+                num_warps=4,
+            )
+        return dx, None
 
 
 def diagflat_vtc(input, offset=0):
