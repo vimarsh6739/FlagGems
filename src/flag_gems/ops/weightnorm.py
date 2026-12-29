@@ -21,7 +21,7 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry, tl_extra_shim
+from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.vtc_norm import norm_vjp
 
@@ -54,17 +54,21 @@ def weight_norm_kernel_last(
     for base in range(0, M, BLOCK_ROW_SIZE):
         row_offset = base + ty
         mask = row_offset < M and col_mask
-        v_value = tl.load(v + row_offset * N + col_offset, mask=mask).to(tl.float32)
+        v_value = tl.load(v + row_offset * N + col_offset, mask=mask, other=0.0).to(
+            tl.float32
+        )
         v_block += v_value * v_value
 
     normalized = tl.sqrt(tl.sum(v_block, axis=1) + eps)
     tl.store(norm + col_offset, normalized[:, None], mask=col_mask)
-    g_value = tl.load(g + col_offset, mask=col_mask).to(tl.float32)
+    g_value = tl.load(g + col_offset, mask=col_mask, other=0.0).to(tl.float32)
 
     for base in range(0, M, BLOCK_ROW_SIZE):
         row_offset = base + ty
         mask = row_offset < M and col_mask
-        v_value = tl.load(v + row_offset * N + col_offset, mask=mask).to(tl.float32)
+        v_value = tl.load(v + row_offset * N + col_offset, mask=mask, other=0.0).to(
+            tl.float32
+        )
         v_vec = v_value / normalized[:, None]
         out = v_vec * g_value
         tl.store(output + row_offset * N + col_offset, out, mask=mask)
@@ -116,58 +120,6 @@ def weight_norm_kernel_first(
         tl.store(output + row_offset * N + col_offset, out, mask=mask)
 
 
-@libentry()
-@triton.autotune(
-    configs=runtime.get_tuned_config("weight_norm_kernel_last"), key=["M", "N"]
-)
-@triton.jit(do_not_specialize=["eps"])
-def weight_norm_bwd_kernel_last(
-    v_grad,
-    g_grad,
-    w,
-    v,
-    g,
-    norm,
-    M,
-    N,
-    eps,
-    BLOCK_ROW_SIZE: tl.constexpr,
-    BLOCK_COL_SIZE: tl.constexpr,
-):
-    tx = tl.arange(0, BLOCK_COL_SIZE)[:, None]
-    bx = ext.program_id(axis=0) * BLOCK_COL_SIZE
-    col_offset = tx + bx
-    col_mask = col_offset < N
-
-    g_value = tl.load(g + col_offset, mask=col_mask).to(tl.float32)
-    norm_value = tl.load(norm + col_offset, mask=col_mask).to(tl.float32)
-    # norm_value is already sqrt(sum(v^2) + eps) from forward, guaranteed > 0
-    norm_1 = 1 / norm_value
-    norm_3 = tl_extra_shim.pow(norm_1, 3)
-
-    ty = tl.arange(0, BLOCK_ROW_SIZE)[None, :]
-
-    vw_block = tl.zeros([BLOCK_COL_SIZE, BLOCK_ROW_SIZE], dtype=tl.float32)
-    for base in range(0, M, BLOCK_ROW_SIZE):
-        row_offset = base + ty
-        mask = row_offset < M and col_mask
-        v_value = tl.load(v + row_offset * N + col_offset, mask=mask).to(tl.float32)
-        w_value = tl.load(w + row_offset * N + col_offset, mask=mask).to(tl.float32)
-        vw_block += v_value * w_value
-    vw_sum = tl.sum(vw_block, 1)[:, None]
-
-    for base in range(0, M, BLOCK_ROW_SIZE):
-        row_offset = base + ty
-        mask = row_offset < M and col_mask
-        v_value = tl.load(v + row_offset * N + col_offset, mask=mask).to(tl.float32)
-        w_value = tl.load(w + row_offset * N + col_offset, mask=mask).to(tl.float32)
-        v_grad_value = g_value * (w_value * norm_1 - v_value * norm_3 * vw_sum)
-        tl.store(v_grad + row_offset * N + col_offset, v_grad_value, mask=mask)
-
-    g_grad_value = vw_sum * norm_1
-    tl.store(g_grad + col_offset, g_grad_value, mask=col_mask)
-
-
 def weight_norm_interface(v, g, dim=0):
     logger.debug("GEMS WEIGHT_NORM_INTERFACE_FORWARD")
     v = v.contiguous()
@@ -199,38 +151,22 @@ def weight_norm_interface_backward(w_grad, saved_v, saved_g, saved_norms, dim):
         M = saved_v.shape[0]
         N = math.prod(saved_v.shape[1:])
         grid = lambda meta: (triton.cdiv(M, meta["BLOCK_ROW_SIZE"]),)
-        return norm_vjp(
-            weight_norm_kernel_first,
-            grid,
-            w_grad,
-            saved_norms,
-            saved_v,
-            saved_g,
-            M,
-            N,
-            torch.finfo(torch.float32).tiny,
-        )
-    w_grad = w_grad.contiguous()
-    saved_v = saved_v.contiguous()
-    saved_g = saved_g.contiguous()
-    saved_norms = saved_norms.contiguous()
-    v_grad = torch.empty_like(saved_v)
-    g_grad = torch.empty_like(saved_g)
-
-    if dim == saved_v.ndim - 1:
+        primal = weight_norm_kernel_first
+    elif dim == saved_v.ndim - 1:
         M = math.prod(saved_v.shape[:dim])
         N = saved_v.shape[dim]
-        grid = lambda META: (triton.cdiv(N, META["BLOCK_COL_SIZE"]),)
-        with torch_device_fn.device(saved_v.device):
-            weight_norm_bwd_kernel_last[grid](
-                v_grad,
-                g_grad,
-                w_grad,
-                saved_v,
-                saved_g,
-                saved_norms,
-                M,
-                N,
-                eps=torch.finfo(torch.float32).tiny,
-            )
-    return v_grad, g_grad
+        grid = lambda meta: (triton.cdiv(N, meta["BLOCK_COL_SIZE"]),)
+        primal = weight_norm_kernel_last
+    else:
+        raise ValueError("The weight norm interface requires the first or last axis")
+    return norm_vjp(
+        primal,
+        grid,
+        w_grad,
+        saved_norms,
+        saved_v,
+        saved_g,
+        M,
+        N,
+        torch.finfo(torch.float32).tiny,
+    )
