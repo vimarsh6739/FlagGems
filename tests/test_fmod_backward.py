@@ -109,3 +109,29 @@ def test_fmod_scalar_backward(dtype, shape, scalar):
     actual = torch.autograd.grad(flag_gems.fmod_scalar(x, scalar), x, grad)[0]
     expected = torch.autograd.grad(torch.fmod(ref, scalar), ref, grad)[0]
     utils.gems_assert_close(actual, utils.to_reference(expected), dtype)
+
+
+@pytest.mark.fmod_backward
+def test_vtc_fmod():
+    x = torch.tensor(
+        [0.0, -0.25, -2.0, 2.0, 3.0, 4.0], device=flag_gems.device, requires_grad=True
+    )
+    y = torch.tensor(
+        [0.5, 0.25, -1.0, -1.0, -0.5, -0.75], device=x.device, requires_grad=True
+    )
+    a = x.detach().cpu().double().requires_grad_()
+    b = y.detach().cpu().double().requires_grad_()
+    original = (x.detach().clone(), y.detach().clone())
+    value = flag_gems.fmod_tensor(x, y)
+    ref = torch.fmod(a, b)
+    torch.testing.assert_close(value.cpu(), ref.float())
+    seed = torch.linspace(-0.25, 1.75, x.numel(), device=x.device)
+    for g in (seed, torch.zeros_like(seed), -seed, seed):
+        before = g.clone()
+        dx = torch.autograd.grad(value, (x, y), g, retain_graph=True)
+        want = torch.autograd.grad(ref, (a, b), g.cpu().double(), retain_graph=True)
+        for got, r in zip(dx, want):
+            torch.testing.assert_close(got.cpu(), r.float(), rtol=3e-6, atol=2e-6)
+        assert torch.equal(before, g)
+        assert torch.equal(x, original[0])
+        assert torch.equal(y, original[1])

@@ -33,7 +33,7 @@ from flag_gems.utils.scalar_promotion import (
     scalar_payload,
 )
 from flag_gems.utils.triton_lang_extension import fmod as _fmod
-from flag_gems.utils.triton_lang_extension import trunc as _trunc
+from flag_gems.utils.vtc import pack_operand, pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -51,17 +51,27 @@ _MUSA_FMOD_WIDE_SCALAR = _musa_fmod_uses_wide_scalar()
 
 
 @pointwise_dynamic(
-    is_tensor=[True, True, False],
-    dtypes=[None, None, tl.constexpr],
+    is_tensor=[True, True, False, False],
+    dtypes=[None, None, tl.constexpr, tl.constexpr],
     promotion_methods=[(0, 1, "DEFAULT")],
 )
 @triton.jit
-def fmod_func(x, y, DTYPE: tl.constexpr):
+def fmod_func(x, y, DTYPE: tl.constexpr, PORTABLE: tl.constexpr):
     # fmod converts operands to the common dtype before evaluating opmath.
     x = x.to(DTYPE)
     y = y.to(DTYPE)
     if DTYPE.is_int():
         return x % y
+    elif PORTABLE:
+        # The portable reduction uses the same truncated quotient
+        # as the native operation. Keep storage rounding on the
+        # quotient before truncation for half inputs.
+        wide: tl.constexpr = tl.float64 if DTYPE == tl.float64 else tl.float32
+        a = x.to(wide)
+        b = y.to(wide)
+        q = (a / b).to(DTYPE).to(wide)
+        whole = tl.where(q < 0.0, tl.ceil(q), tl.floor(q))
+        return a - whole * b
     elif DTYPE == tl.float64:
         return _fmod(x, y)
     else:
@@ -109,7 +119,7 @@ def _fmod_impl(A, B, out=None):
             from flag_gems.runtime.backend._ascend.fmod_fp32 import fmod_low_tensor
 
             return fmod_low_tensor(A, B, compute, out0=output)
-        return fmod_func(A, B, compute, out0=output)
+        return fmod_func(A, B, compute, False, out0=output)
     if result == output.dtype == torch.float64 and A.device.type == "npu":
         from flag_gems.runtime.backend._ascend.fmod_fp64 import (
             SIGNED_FP64_SOURCE_DTYPES,
@@ -130,16 +140,6 @@ def _fmod_impl(A, B, out=None):
     return fmod_func_tensor_scalar(
         A, scalar, kernel_dtype(scalar_dtype), is_bits, out0=output
     )
-
-
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def fmod_other_grad(grad, x, y):
-    # ATen rounds division to the forward result dtype before truncating.
-    quotient = _trunc(
-        (x.to(tl.float32) / y.to(tl.float32)).to(grad.dtype).to(tl.float32)
-    )
-    return -grad.to(tl.float32) * quotient
 
 
 def _sum_to_shape(value, shape):
@@ -175,16 +175,16 @@ class _FmodTensor(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         x, y = ctx.saved_tensors
-        grad_x = _sum_to_shape(grad, x.shape) if ctx.needs_input_grad[0] else None
-        grad_y = None
-        if ctx.needs_input_grad[1]:
-            if grad.numel() == 0:
-                grad_y = torch.zeros_like(y)
-            else:
-                grad_y = _sum_to_shape(fmod_other_grad(grad, x, y), y.shape)
-                if grad_y.dtype != y.dtype:
-                    grad_y = grad_y.to(y.dtype)
-        return grad_x, grad_y
+        active = tuple(i for i, need in enumerate(ctx.needs_input_grad) if need)
+        primals = (x, y)
+        derivatives = pointwise_vjp(
+            fmod_func, grad, x, y, kernel_dtype(grad.dtype), True, active=active
+        )
+        result = [None, None]
+        for i, partial in zip(active, derivatives):
+            value = _sum_to_shape(partial, primals[i].shape)
+            result[i] = pack_operand(value, primals[i].dtype)
+        return tuple(result)
 
 
 class _FmodScalar(torch.autograd.Function):
