@@ -36,6 +36,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 
@@ -119,6 +120,7 @@ def _gather_kernel(  # noqa: PLR0913 - one scalar per supported axis index
     Q: tl.constexpr,
     BLOCK_I: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    WIDTH: tl.constexpr = 0,
 ):
     """Gather ``self`` at the mask's coordinates into a flat ``(N, D)`` buffer."""
     pid = tl.program_id(0)
@@ -143,12 +145,15 @@ def _gather_kernel(  # noqa: PLR0913 - one scalar per supported axis index
         tl.store(out_ptr + offs_i, val, mask=mask_i, eviction_policy="evict_first")
     else:
         row = offs_i * D
-        for od in range(0, D, BLOCK_D):
+        # In reverse the exact payload length bounds the tape.
+        for od in range(0, WIDTH if WIDTH else D, BLOCK_D):
             offs_d = od + tl.arange(0, BLOCK_D)
             mask_d = offs_d < D
             rem = offs_d.to(tl.int64)
             lin = tl.zeros([BLOCK_D], dtype=tl.int64)
-            for q in tl.static_range(Q):
+            # The last dense axis changes fastest in the value
+            # buffer, independently of the input strides.
+            for q in tl.static_range(Q - 1, -1, -1):
                 sz = _pick(q, z0, z1, z2, z3, z4, z5, z6, z7)
                 st = _pick(q, d0, d1, d2, d3, d4, d5, d6, d7)
                 lin += (rem % sz) * st
@@ -164,73 +169,6 @@ def _gather_kernel(  # noqa: PLR0913 - one scalar per supported axis index
                 mask=mask2,
                 eviction_policy="evict_first",
             )
-
-
-@triton.jit
-def _scatter_add_kernel(  # noqa: PLR0913 - one scalar per supported axis index
-    grad_ptr,
-    idx_ptr,
-    out_ptr,
-    N,
-    D,
-    s0,
-    s1,
-    s2,
-    s3,
-    s4,
-    s5,
-    s6,
-    s7,
-    d0,
-    d1,
-    d2,
-    d3,
-    d4,
-    d5,
-    d6,
-    d7,
-    z0,
-    z1,
-    z2,
-    z3,
-    z4,
-    z5,
-    z6,
-    z7,
-    P: tl.constexpr,
-    Q: tl.constexpr,
-    BLOCK_I: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-):
-    """Scatter-add the incoming sparse gradient back onto the dense ``self``."""
-    pid = tl.program_id(0)
-    offs_i = pid * BLOCK_I + tl.arange(0, BLOCK_I)
-    mask_i = offs_i < N
-
-    base = tl.zeros([BLOCK_I], dtype=tl.int64)
-    for k in tl.static_range(P):
-        sk = _pick(k, s0, s1, s2, s3, s4, s5, s6, s7)
-        ik = tl.load(idx_ptr + k * N + offs_i, mask=mask_i, other=0).to(tl.int64)
-        base += ik * sk
-
-    if Q == 0:
-        g = tl.load(grad_ptr + offs_i, mask=mask_i, other=0)
-        tl.atomic_add(out_ptr + base, g, mask=mask_i)
-    else:
-        row = offs_i * D
-        for od in range(0, D, BLOCK_D):
-            offs_d = od + tl.arange(0, BLOCK_D)
-            mask_d = offs_d < D
-            rem = offs_d.to(tl.int64)
-            lin = tl.zeros([BLOCK_D], dtype=tl.int64)
-            for q in tl.static_range(Q):
-                sz = _pick(q, z0, z1, z2, z3, z4, z5, z6, z7)
-                st = _pick(q, d0, d1, d2, d3, d4, d5, d6, d7)
-                lin += (rem % sz) * st
-                rem = rem // sz
-            mask2 = mask_i[:, None] & mask_d[None, :]
-            g = tl.load(grad_ptr + row[:, None] + offs_d[None, :], mask=mask2, other=0)
-            tl.atomic_add(out_ptr + base[:, None] + lin[None, :], g, mask=mask2)
 
 
 def _axis_args(strides):
@@ -520,6 +458,7 @@ class _SparseMaskGather(torch.autograd.Function):
         ctx.dense_dim = dense_dim
         ctx.dtype = dense_self.dtype
         ctx.device = dense_self.device
+        indices = indices.contiguous()
         ctx.save_for_backward(indices)
         if nnz > 0:
             sparse_strides = [dense_self.stride(k) for k in range(sparse_dim)]
@@ -555,15 +494,20 @@ class _SparseMaskGather(torch.autograd.Function):
         for size in dense_sizes:
             block *= size
         grad_self = torch.zeros(ctx.sizes, dtype=ctx.dtype, device=ctx.device)
-        if nnz > 0:
+        if nnz > 0 and block > 0:
             sparse_strides = [grad_self.stride(k) for k in range(sparse_dim)]
             dense_strides = [grad_self.stride(sparse_dim + k) for k in range(dense_dim)]
             grad_values = grad_values.contiguous()
             grid = (triton.cdiv(nnz, _BLOCK_I),)
-            _scatter_add_kernel[grid](
-                grad_values,
-                indices,
-                grad_self,
+            # The gather is linear. The original input need not be
+            # kept alive and the shadow has its own packed strides.
+            reverse = vtc.autodiff(
+                _gather_kernel, fast_math=True, zeroed_grad_args=("self_ptr",)
+            )
+            reverse[grid](
+                vtc.Duplicated(torch.zeros_like(grad_self), grad_self),
+                vtc.Const(indices),
+                vtc.DuplicatedNoNeed.from_seed(grad_values),
                 nnz,
                 block,
                 *_axis_args(sparse_strides),
@@ -573,6 +517,7 @@ class _SparseMaskGather(torch.autograd.Function):
                 Q=dense_dim,
                 BLOCK_I=_BLOCK_I,
                 BLOCK_D=_BLOCK_D,
+                WIDTH=block,
                 num_warps=_NUM_WARPS,
             )
         return grad_self, None, None, None, None, None

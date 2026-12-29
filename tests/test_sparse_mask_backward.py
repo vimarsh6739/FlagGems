@@ -189,3 +189,27 @@ def test_sparse_mask_dispatch_gradient(monkeypatch, sparse_self, duplicate, empt
     actual = torch.autograd.grad(result.to_dense(), target, grad)[0]
     utils.gems_assert_close(result.to_dense(), ref.to_dense(), inp.dtype)
     utils.gems_assert_close(actual, expected, target.dtype)
+
+
+@pytest.mark.sparse_mask_backward
+@pytest.mark.parametrize("dense_sizes", [(), (13,), (2, 3), (259,)])
+def test_vtc_sparse_mask_payload(dense_sizes):
+    from flag_gems.ops.sparse_mask import _SparseMaskGather
+
+    x = torch.randn((7, 11) + dense_sizes, device=flag_gems.device).requires_grad_()
+    indices = torch.tensor([[0, 1], [4, 5], [6, 9], [0, 1]], device=x.device).t()
+    saved = indices.clone()
+    before = x.detach().clone()
+    y = _SparseMaskGather.apply(x, indices, x.shape, 2, len(dense_sizes), dense_sizes)
+    r = x.detach().cpu().double().requires_grad_()
+    z = r[tuple(indices.cpu())]
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=0, atol=0)
+    g = torch.randn_like(y)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        (got,) = torch.autograd.grad(y, x, seed, retain_graph=True)
+        (want,) = torch.autograd.grad(z, r, seed.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(got.cpu(), want.float(), rtol=3e-6, atol=2e-6)
+        assert torch.equal(x, before)
+        assert torch.equal(indices, saved)
+        assert torch.equal(seed, old)
