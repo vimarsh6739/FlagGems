@@ -18,6 +18,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 
@@ -43,9 +44,17 @@ def special_logit_kernel(
     if HAS_EPS:
         lo = eps
         hi = 1.0 - eps
-        x_f32 = tl.where(x_f32 != x_f32, x_f32, tl.minimum(tl.maximum(x_f32, lo), hi))
+        x_f32 = tl.where(x_f32 < lo, lo, tl.where(x_f32 > hi, hi, x_f32))
 
-    y = tl.log(x_f32 / (1.0 - x_f32))
+    # The clamp includes both endpoints. Keep the two logs separate
+    # to avoid an overflowing intermediate ratio at the upper end.
+    y = tl.log(x_f32) - tl.log(1.0 - x_f32)
+    if not HAS_EPS:
+        # Make the real domain explicit. The square root is undefined
+        # outside [0, 1], as is logit there. A bare logarithm already
+        # returns NaN there but AD of log alone uses a finite reciprocal.
+        invalid = (x_f32 < 0.0) | (x_f32 > 1.0)
+        y = tl.where(invalid, tl.sqrt(tl.where(invalid, x_f32 * (1.0 - x_f32), 1.0)), y)
     tl.store(y_ptr + offsets, y.to(x.dtype), mask=mask)
 
 
@@ -71,6 +80,11 @@ def _special_logit_impl(input: torch.Tensor, eps=None, out: torch.Tensor = None)
     else:
         result = torch.empty_like(input)
 
+    # The flat launch expects a contiguous logical traversal.
+    target = result
+    if not result.is_contiguous():
+        result = torch.empty(result.shape, device=result.device, dtype=result.dtype)
+    input = input.contiguous()
     n_elements = result.numel()
     # 1024 is a common power-of-2 block size that balances occupancy and memory throughput.
     BLOCK_SIZE = 1024
@@ -86,7 +100,9 @@ def _special_logit_impl(input: torch.Tensor, eps=None, out: torch.Tensor = None)
             BLOCK_SIZE=BLOCK_SIZE,
         )
 
-    return result
+    if target is not result:
+        target.copy_(result)
+    return target
 
 
 def special_logit(input, eps=None, out=None):
@@ -101,6 +117,13 @@ def special_logit(input, eps=None, out=None):
         Tensor with logit values
     """
     logger.debug("GEMS SPECIAL_LOGIT")
+    if (
+        out is None
+        and torch.is_tensor(input)
+        and input.requires_grad
+        and torch.is_grad_enabled()
+    ):
+        return _SpecialLogit.apply(input, eps)
     return _special_logit_impl(input, eps=eps, out=out)
 
 
@@ -109,3 +132,38 @@ def special_logit_out(input, eps=None, out=None):
     if out is None:
         raise TypeError("special_logit_out requires an 'out' tensor.")
     return _special_logit_impl(input, eps=eps, out=out)
+
+
+class _SpecialLogit(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, eps):
+        ctx.save_for_backward(x)
+        ctx.eps = eps
+        return _special_logit_impl(x, eps=eps)
+
+    @staticmethod
+    def backward(ctx, g):
+        (x,) = ctx.saved_tensors
+        if x.untyped_storage().data_ptr() == g.untyped_storage().data_ptr():
+            g = g.clone()
+        point = x.resolve_neg().contiguous()
+        seed = g.resolve_neg().contiguous()
+        dx = torch.zeros_like(point)
+        n = x.numel()
+        if n:
+            reverse = vtc.autodiff(
+                special_logit_kernel,
+                fast_math=True,
+                strong_zero=True,
+                zeroed_grad_args=("x_ptr",),
+            )
+            with torch_device_fn.device(x.device):
+                reverse[(triton.cdiv(n, 1024),)](
+                    vtc.Duplicated(point, dx),
+                    vtc.DuplicatedNoNeed.from_seed(seed),
+                    n,
+                    ctx.eps if ctx.eps is not None else 0.0,
+                    HAS_EPS=ctx.eps is not None,
+                    BLOCK_SIZE=1024,
+                )
+        return dx, None

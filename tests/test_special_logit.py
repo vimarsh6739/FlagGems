@@ -202,3 +202,52 @@ def test_special_logit_out_inf_input(dtype):
     assert torch.equal(
         ref_nan_mask.cpu(), res_nan_mask.cpu()
     ), f"NaN mask mismatch: ref_nan at {ref_nan_mask}, res_nan at {res_nan_mask}"
+
+
+@pytest.mark.special_logit
+def test_vtc_special_logit_pullback():
+    x = (
+        torch.tensor(
+            [-0.3, 0.0, 0.125, 0.25, 0.5, 0.875, 1.0, 1.1], device=flag_gems.device
+        )
+        .reshape(2, 4)
+        .T.requires_grad_()
+    )
+    old = x.detach().clone()
+    point = x.detach().cpu().double().requires_grad_()
+    result = flag_gems.special_logit(x, eps=0.125)
+    ref = torch.special.logit(point, eps=0.125)
+    torch.testing.assert_close(result.cpu().double(), ref, rtol=4e-6, atol=3e-7)
+    u = torch.linspace(-1.3, 0.85, x.numel(), device=x.device).reshape(x.shape)
+    for seed in (u, torch.zeros_like(u), -u, u, x.detach()):
+        before = seed.clone()
+        (actual,) = torch.autograd.grad(result, x, seed, retain_graph=True)
+        (expected,) = torch.autograd.grad(
+            ref, point, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(
+            actual.cpu().double(), expected, rtol=1e-5, atol=2e-6
+        )
+        assert torch.equal(x, old)
+        assert torch.equal(seed, before)
+
+
+@pytest.mark.special_logit
+def test_vtc_special_logit_domain():
+    x = torch.tensor(
+        [-0.25, 0.0, 0.25, 0.5, 0.9, 1.0, 1.25],
+        device=flag_gems.device,
+        requires_grad=True,
+    )
+    u = x.detach().cpu().double().requires_grad_()
+    y = flag_gems.special_logit(x)
+    ref = torch.special.logit(u)
+    torch.testing.assert_close(
+        y.cpu().double(), ref, rtol=2e-6, atol=1e-7, equal_nan=True
+    )
+    g = torch.tensor([-1.1, 1.0, -0.7, 0.6, -0.3, -1.0, 1.0], device=x.device)
+    (dx,) = torch.autograd.grad(y, x, g)
+    (want,) = torch.autograd.grad(ref, u, g.cpu().double())
+    torch.testing.assert_close(
+        dx.cpu().double(), want, rtol=3e-6, atol=1e-6, equal_nan=True
+    )
