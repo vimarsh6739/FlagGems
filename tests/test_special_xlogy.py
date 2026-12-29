@@ -79,3 +79,30 @@ def test_special_xlogy_scalar_tensor(shape, dtype):
     res_out = flag_gems.special_xlogy(scalar_tensor, inp1)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.special_xlogy
+@pytest.mark.parametrize("needs", [(True, True), (True, False), (False, True)])
+def test_vtc_special_xlogy(needs):
+    x = torch.linspace(-1.0, 1.0, 129, device=flag_gems.device).requires_grad_(needs[0])
+    y = torch.linspace(0.125, 2.0, 3, device=x.device)[:, None].requires_grad_(needs[1])
+    inputs = (x, y)
+    r, s = [v.detach().cpu().double().requires_grad_(v.requires_grad) for v in inputs]
+    result = flag_gems.special_xlogy(x, y)
+    want = torch.special.xlogy(r, s)
+    torch.testing.assert_close(result.cpu(), want.float(), rtol=3e-6, atol=2e-6)
+    grad = torch.cos(result.detach() * 3.0) - 0.3
+    for g in (grad, torch.zeros_like(grad), -grad, grad):
+        before = g.clone()
+        got = torch.autograd.grad(
+            result, [v for v in inputs if v.requires_grad], g, retain_graph=True
+        )
+        ref = torch.autograd.grad(
+            want,
+            [v for v in (r, s) if v.requires_grad],
+            g.cpu().double(),
+            retain_graph=True,
+        )
+        for a, b in zip(got, ref):
+            torch.testing.assert_close(a.cpu(), b.float(), rtol=3e-6, atol=2e-6)
+        assert torch.equal(before, g)
