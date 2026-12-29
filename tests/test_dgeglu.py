@@ -109,3 +109,24 @@ def test_dgeglu(shape, dtype):
 
     res_out = flag_gems.dgeglu(grad_output, input_tensor)
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.dgeglu
+def test_dgeglu_repeat_masked():
+    # Cross both tile boundaries with a strided activation and cotangent.
+    torch.manual_seed(37)
+    x = torch.randn(146, 67, device=flag_gems.device).t()
+    x[0, :3] = 0
+    saved = x.clone()
+    ref = x.cpu().double().requires_grad_()
+    a, b = ref.chunk(2, dim=-1)
+    y = torch.nn.functional.gelu(a, approximate="tanh") * b
+    actual = flag_gems.geglu(x)
+    torch.testing.assert_close(actual.cpu().double(), y, rtol=3e-6, atol=2e-6)
+    seed = torch.randn(73, 67, device=x.device).t()
+    for dy in (seed, torch.zeros_like(seed), seed):
+        before = dy.clone()
+        (expected,) = torch.autograd.grad(y, ref, dy.cpu().double(), retain_graph=True)
+        dx = flag_gems.dgeglu(dy, x)
+        torch.testing.assert_close(dx.cpu().double(), expected, rtol=3e-6, atol=2e-6)
+        assert torch.equal(x, saved) and torch.equal(dy, before)
