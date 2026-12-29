@@ -247,62 +247,6 @@ def _body64(x, PORTABLE: tl.constexpr = False):
 # --------------------------------------------------------------------------- #
 # trigamma body (digamma derivative), used by the backward pass
 # --------------------------------------------------------------------------- #
-@triton.jit
-def _trig_body(x):
-    """ATen calc_trigamma for a float32 accumulator."""
-    neg = x < 0.0
-    isint = neg & (x == tl.floor(x))
-    r = tl.where(neg, x - tl.ceil(x), x - tl.floor(x))
-    w = tl.where(r > 0.5, r - 1.0, tl.where(r < -0.5, r + 1.0, r))
-    ph = _PI_HI * w
-    q = tl.math.fma(_PI_HI, w, -ph) + _PI_LO * w
-    s0 = libdevice.sin(ph)
-    s = s0 + q * tl.cos(ph)
-    # Keep the signed zero of an underflowing argument rather than letting the
-    # correction change its sign; pi^2 / 0^2 is +inf either way.
-    s = tl.where(s0 == 0.0, s0, s)
-    refl = (_PI_HI * _PI_HI) / (s * s)
-
-    y = tl.where(neg, 1.0 - x, x)
-    result = tl.zeros_like(x)
-    for _ in range(10):
-        m = y < 10.0
-        result = result + tl.where(m, 1.0 / (y * y), 0.0)
-        y = tl.where(m, y + 1.0, y)
-    z = 1.0 / (y * y)
-    tail = (
-        1.0 + (0.5 / y) + z * ((1.0 / 6.0) - z * ((1.0 / 30.0) - z * (1.0 / 42.0)))
-    ) / y
-    posv = result + tail
-    out = tl.where(neg, refl - posv, posv)
-    pinf = tl.zeros_like(x) + float("inf")
-    return tl.where(isint, pinf, out)
-
-
-@triton.jit
-def _trig_body64(x):
-    neg = x < 0.0
-    isint = neg & (x == tl.floor(x))
-    r = x - tl.ceil(x)
-    s = tl.sin(3.1415926535897932384626433832795028841971 * r)
-    refl = (3.1415926535897932384626433832795028841971**2) / (s * s)
-
-    y = tl.where(neg, 1.0 - x, x)
-    result = tl.zeros_like(x)
-    for _ in range(10):
-        m = y < 10.0
-        result = result + tl.where(m, 1.0 / (y * y), 0.0)
-        y = tl.where(m, y + 1.0, y)
-    z = 1.0 / (y * y)
-    tail = (
-        1.0 + (0.5 / y) + z * ((1.0 / 6.0) - z * ((1.0 / 30.0) - z * (1.0 / 42.0)))
-    ) / y
-    posv = result + tail
-    out = tl.where(neg, refl - posv, posv)
-    pinf = tl.zeros_like(x) + float("inf")
-    return tl.where(isint, pinf, out)
-
-
 # --------------------------------------------------------------------------- #
 # kernels: flat (shared logical index space)
 # --------------------------------------------------------------------------- #
@@ -325,30 +269,6 @@ def _psi_flat64(x_ptr, o_ptr, n, BLOCK: tl.constexpr, PORTABLE: tl.constexpr = F
     tl.store(o_ptr + offs, _body64(x, PORTABLE), mask=mask)
 
 
-@triton.jit
-def _trig_flat32(x_ptr, g_ptr, o_ptr, n, BLOCK: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    g = tl.load(g_ptr + offs, mask=mask).to(tl.float32)
-    r = _trig_body(x) * g
-    tl.store(o_ptr + offs, r.to(o_ptr.dtype.element_ty), mask=mask)
-
-
-@triton.jit
-def _trig_flat64(x_ptr, g_ptr, o_ptr, n, BLOCK: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float64)
-    g = tl.load(g_ptr + offs, mask=mask).to(tl.float64)
-    tl.store(o_ptr + offs, _trig_body64(x) * g, mask=mask)
-
-
-# --------------------------------------------------------------------------- #
-# kernels: general strided layout (in/out may have different strides)
-# --------------------------------------------------------------------------- #
 @triton.jit
 def _decompose(offs, shp_ptr, xst_ptr, ost_ptr, ndim):
     rem = offs
@@ -390,45 +310,27 @@ def _psi_strided32(
 
 
 @triton.jit
-def _psi_strided64(x_ptr, o_ptr, n, shp_ptr, xst_ptr, ost_ptr, BLOCK: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n
-    xo, oo = _decompose(offs, shp_ptr, xst_ptr, ost_ptr, tl.num_programs(1))
-    x = tl.load(x_ptr + xo, mask=mask, other=1.0).to(tl.float64)
-    tl.store(o_ptr + oo, _body64(x), mask=mask)
-
-
-@triton.jit
-def _trig_strided32(
-    x_ptr, g_ptr, o_ptr, n, shp_ptr, xst_ptr, ost_ptr, BLOCK: tl.constexpr
+def _psi_strided64(
+    x_ptr,
+    o_ptr,
+    n,
+    shp_ptr,
+    xst_ptr,
+    ost_ptr,
+    BLOCK: tl.constexpr,
+    PORTABLE: tl.constexpr = False,
+    NDIM: tl.constexpr = 0,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
-    xo, oo = _decompose(offs, shp_ptr, xst_ptr, ost_ptr, tl.num_programs(1))
-    x = tl.load(x_ptr + xo, mask=mask, other=1.0).to(tl.float32)
-    g = tl.load(g_ptr + oo, mask=mask, other=0.0).to(tl.float32)
-    r = _trig_body(x) * g
-    tl.store(o_ptr + oo, r.to(o_ptr.dtype.element_ty), mask=mask)
-
-
-@triton.jit
-def _trig_strided64(
-    x_ptr, g_ptr, o_ptr, n, shp_ptr, xst_ptr, ost_ptr, BLOCK: tl.constexpr
-):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n
-    xo, oo = _decompose(offs, shp_ptr, xst_ptr, ost_ptr, tl.num_programs(1))
+    xo, oo = _decompose(
+        offs, shp_ptr, xst_ptr, ost_ptr, NDIM if PORTABLE else tl.num_programs(1)
+    )
     x = tl.load(x_ptr + xo, mask=mask, other=1.0).to(tl.float64)
-    g = tl.load(g_ptr + oo, mask=mask, other=0.0).to(tl.float64)
-    tl.store(o_ptr + oo, _trig_body64(x) * g, mask=mask)
+    tl.store(o_ptr + oo, _body64(x, PORTABLE), mask=mask)
 
 
-# --------------------------------------------------------------------------- #
-# host dispatch
-# --------------------------------------------------------------------------- #
 def _strided_args(x, out):
     shape = list(x.shape)[::-1]
     xst = list(x.stride())[::-1]
@@ -462,29 +364,6 @@ def _psi_launch(x, out):
         else:
             _psi_strided32[grid](
                 x, out, n, shp, xs, os_, BLOCK=_BLOCK, num_warps=_NUM_WARPS
-            )
-
-
-def _trig_launch(x, g, out):
-    n = x.numel()
-    dtype = out.dtype
-    if x.is_contiguous() and g.is_contiguous() and out.is_contiguous():
-        block, nw = _flat_cfg(n)
-        grid = (triton.cdiv(n, block),)
-        if dtype == torch.float64:
-            _trig_flat64[grid](x, g, out, n, BLOCK=block, num_warps=nw)
-        else:
-            _trig_flat32[grid](x, g, out, n, BLOCK=block, num_warps=nw)
-    else:
-        shp, xs, os_, ndim = _strided_args(x, out)
-        grid = (triton.cdiv(n, _BLOCK), ndim)
-        if dtype == torch.float64:
-            _trig_strided64[grid](
-                x, g, out, n, shp, xs, os_, BLOCK=_BLOCK, num_warps=_NUM_WARPS
-            )
-        else:
-            _trig_strided32[grid](
-                x, g, out, n, shp, xs, os_, BLOCK=_BLOCK, num_warps=_NUM_WARPS
             )
 
 
@@ -543,16 +422,12 @@ class _PsiFunction(torch.autograd.Function):
     def backward(ctx, grad_out):
         (x,) = ctx.saved_tensors
         g = pack_operand(grad_out)
-        if x.is_contiguous() and x.dtype != torch.float64:
-            return _reverse_psi(_psi_flat32, x, g, False)
-        if x.is_contiguous() and x.dtype == torch.float64:
-            return _reverse_psi(_psi_flat64, x, g, False)
-        if not x.is_contiguous() and x.dtype != torch.float64:
-            return _reverse_psi(_psi_strided32, x, g, True)
-        out = torch.empty(g.shape, dtype=g.dtype, device=g.device)
-        if out.numel():
-            _trig_launch(x, g, out)
-        return out
+        is_double = x.dtype == torch.float64
+        if x.is_contiguous():
+            kernel = _psi_flat64 if is_double else _psi_flat32
+        else:
+            kernel = _psi_strided64 if is_double else _psi_strided32
+        return _reverse_psi(kernel, x, g, not x.is_contiguous())
 
 
 def special_psi(self, out=None):
