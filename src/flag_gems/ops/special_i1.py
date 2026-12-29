@@ -18,32 +18,36 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 from triton.language.extra import libdevice
 
 import flag_gems
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
-from flag_gems.utils.kernel_utils import strided_offset
 
 logger = logging.getLogger(__name__)
 _NVIDIA = tl.constexpr(runtime_device.vendor_name == "nvidia")
 
 
 @triton.jit
-def special_i1_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+def special_i1_kernel(
+    x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr, PORTABLE: tl.constexpr = False
+):
     pid = tl.program_id(axis=0)
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
     x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
-    tl.store(out_ptr + offsets, _i1_value(x), mask=mask)
+    tl.store(out_ptr + offsets, _i1_value(x, PORTABLE), mask=mask)
 
 
 @triton.jit
-def _bessel_i_fp64(x, order: tl.constexpr):
-    if _NVIDIA:
+def _bessel_i_fp64(x, order: tl.constexpr, PORTABLE: tl.constexpr = False):
+    # The generic series is also differentiable on CUDA. Keep the
+    # original libdevice call for ordinary FP64 forward dispatch.
+    if _NVIDIA and not PORTABLE:
         if order == 0:
             return libdevice.cyl_bessel_i0(x)
         return libdevice.cyl_bessel_i1(x)
@@ -67,22 +71,23 @@ def _bessel_i_fp64(x, order: tl.constexpr):
         coeff = tl.full((), ((2 * k - 1) ** 2 - 4 * order * order) / k, tl.float64)
         series = 1.0 + series * inv * coeff
     inv_sqrt_2pi = tl.full((), 0.3989422804014327, tl.float64)
-    large = tl_extra_shim.exp(ax) * inv_sqrt_2pi * series / tl.sqrt(safe_ax)
+    large = tl.exp(ax) * inv_sqrt_2pi * series / tl.sqrt(safe_ax)
     if order == 1:
         large = tl.where(x < 0, -large, large)
     return tl.where(ax <= 16.0, small, large)
 
 
 @triton.jit
-def _i1_value(x):
+def _i1_value(x, PORTABLE: tl.constexpr = False):
     if x.dtype == tl.float64:
-        return _bessel_i_fp64(x, 1)
+        return _bessel_i_fp64(x, 1, PORTABLE)
     else:
         x_f32 = x.to(tl.float32)
-        ax = tl.abs(x_f32)
-
+        # Keep a NaN in the leading factor, and evaluate the
+        # polynomial coefficient at the origin on that lane.
+        ax = tl.where(x_f32 == x_f32, tl.abs(x_f32), 0.0)
         # Small region: |x| <= 3.75
-        y = x_f32 / 3.75
+        y = ax / 3.75
         y2 = y * y
         # Horner polynomial for small |x|
         p = 0.00032411
@@ -107,7 +112,12 @@ def _i1_value(x):
         q = -0.00362018 + t * q
         q = -0.03988024 + t * q
         q = 0.39894228 + t * q
-        pref = tl_extra_shim.exp(ax) / tl.sqrt(tl.maximum(ax, 1e-20))
+        # The fast FP32 exponential loses precision at |x|=85.
+        if PORTABLE:
+            e = tl.exp(ax.to(tl.float64)).to(tl.float32)
+        else:
+            e = tl_extra_shim.exp(ax)
+        pref = e / tl.sqrt(tl.maximum(ax, 1e-20))
         ans_large = pref * q
         # I1 is odd
         ans_large = tl.where(x_f32 < 0, -ans_large, ans_large)
@@ -176,47 +186,27 @@ def _special_i1_derivative(grad, x):
     return grad_f32 * tl.where(regular, derivative, 0.5)
 
 
-@triton.jit
-def _special_i1_backward_kernel(
-    grad_ptr,
-    x_ptr,
-    out_ptr,
-    n,
-    shape: tl.constexpr,
-    grad_stride: tl.constexpr,
-    x_stride: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    start = tl.program_id(0).to(tl.int64) * BLOCK
-    for base in range(start, n, tl.num_programs(0) * BLOCK):
-        idx = base + tl.arange(0, BLOCK)
-        mask = idx < n
-        grad_offset = (
-            idx if grad_stride is None else strided_offset(idx, shape, grad_stride)
-        )
-        grad = tl.load(grad_ptr + grad_offset, mask, other=0.0)
-        x_offset = idx if x_stride is None else strided_offset(idx, shape, x_stride)
-        x = tl.load(x_ptr + x_offset, mask, other=0.0)
-        tl.store(out_ptr + idx, _special_i1_derivative(grad, x), mask)
-
-
 def _special_i1_backward(grad, x):
-    out = torch.empty(grad.shape, device=grad.device, dtype=grad.dtype)
-    n = grad.numel()
+    point = x.resolve_neg().contiguous()
+    seed = grad.resolve_neg().contiguous()
+    dx = torch.zeros_like(point)
+    n = point.numel()
     if n:
-        with torch_device_fn.device(grad.device):
-            # Grid-stride over 1K tiles to respect the 65535-program limit.
-            _special_i1_backward_kernel[(min(triton.cdiv(n, 1024), 65535),)](
-                grad,
-                x,
-                out,
-                n,
-                tuple(grad.shape),
-                None if grad.is_contiguous() else grad.stride(),
-                None if x.is_contiguous() else x.stride(),
-                1024,
+        with torch_device_fn.device(point.device):
+            reverse = vtc.autodiff(
+                special_i1_kernel,
+                fast_math=True,
+                strong_zero=True,
+                zeroed_grad_args=("x_ptr",),
             )
-    return out
+            reverse[(triton.cdiv(n, 1024),)](
+                vtc.Duplicated(point, dx),
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                n,
+                1024,
+                True,
+            )
+    return dx
 
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])

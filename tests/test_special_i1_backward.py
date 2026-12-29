@@ -237,3 +237,23 @@ def test_special_i1_backward_fp64():
     (actual_grad,) = torch.autograd.grad(out, x, grad.to(x))
     utils.gems_assert_close(out, expected, x.dtype, atol=0.0)
     utils.gems_assert_close(actual_grad, expected_grad, x.dtype, atol=0.0)
+
+
+@pytest.mark.special_i1_backward
+def test_vtc_special_i1():
+    x = torch.linspace(-5.0, 5.0, 257, device=flag_gems.device, requires_grad=True)
+    r = x.detach().cpu().double().requires_grad_()
+    y = flag_gems.special_i1(x)
+    ref = torch.special.i1(r)
+    torch.testing.assert_close(y.cpu(), ref.float(), rtol=3e-6, atol=2e-6)
+    seed = torch.randn_like(x)
+    original = x.detach().clone()
+    saved = y.detach().clone()
+    for g in (seed, torch.zeros_like(seed), -seed, seed):
+        before = g.clone()
+        (dx,) = torch.autograd.grad(y, x, g, retain_graph=True)
+        (want,) = torch.autograd.grad(ref, r, g.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(dx.cpu(), want.float(), rtol=3e-6, atol=3e-6)
+        assert torch.equal(before, g)
+        assert torch.equal(x, original)
+        assert torch.equal(y, saved)
