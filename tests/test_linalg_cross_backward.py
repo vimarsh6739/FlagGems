@@ -241,6 +241,7 @@ def test_linalg_cross_backward_reused_graph_unaligned_gradient(dtype):
         ((3, 263), (3, 263), 0, True),
         ((7, 3, 41), (7, 3, 41), 1, True),
         ((1, 3), (263, 3), 1, True),
+        ((263, 3), (263, 3), -1, True),
     ],
 )
 @pytest.mark.parametrize("needs", [(True, True), (True, False), (False, True)])

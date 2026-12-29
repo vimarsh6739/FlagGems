@@ -164,20 +164,55 @@ def _linalg_cross_complex_contiguous_kernel(
     other_head = tl.load(other_ptr + head_offsets, mask=mask, other=0.0)
     other_tail = tl.load(other_ptr + tail_offsets, mask=mask, other=0.0)
 
-    input_head_real, input_head_imag = tl.split(
-        tl.reshape(input_head, (BLOCK_SIZE * 2, 2))
+    # VTC has no adjoint for tl.split. Keep both packed loads.
+    input_0_real = tl.reshape(
+        tl.gather(input_head, tl.full((BLOCK_SIZE, 1), 0, tl.int32), axis=1),
+        (BLOCK_SIZE,),
     )
-    input_0_real, input_1_real = tl.split(tl.reshape(input_head_real, (BLOCK_SIZE, 2)))
-    input_0_imag, input_1_imag = tl.split(tl.reshape(input_head_imag, (BLOCK_SIZE, 2)))
-    input_2_real, input_2_imag = tl.split(input_tail)
-
-    other_head_real, other_head_imag = tl.split(
-        tl.reshape(other_head, (BLOCK_SIZE * 2, 2))
+    input_0_imag = tl.reshape(
+        tl.gather(input_head, tl.full((BLOCK_SIZE, 1), 1, tl.int32), axis=1),
+        (BLOCK_SIZE,),
     )
-    other_0_real, other_1_real = tl.split(tl.reshape(other_head_real, (BLOCK_SIZE, 2)))
-    other_0_imag, other_1_imag = tl.split(tl.reshape(other_head_imag, (BLOCK_SIZE, 2)))
-    other_2_real, other_2_imag = tl.split(other_tail)
-
+    input_1_real = tl.reshape(
+        tl.gather(input_head, tl.full((BLOCK_SIZE, 1), 2, tl.int32), axis=1),
+        (BLOCK_SIZE,),
+    )
+    input_1_imag = tl.reshape(
+        tl.gather(input_head, tl.full((BLOCK_SIZE, 1), 3, tl.int32), axis=1),
+        (BLOCK_SIZE,),
+    )
+    input_2_real = tl.reshape(
+        tl.gather(input_tail, tl.full((BLOCK_SIZE, 1), 0, tl.int32), axis=1),
+        (BLOCK_SIZE,),
+    )
+    input_2_imag = tl.reshape(
+        tl.gather(input_tail, tl.full((BLOCK_SIZE, 1), 1, tl.int32), axis=1),
+        (BLOCK_SIZE,),
+    )
+    other_0_real = tl.reshape(
+        tl.gather(other_head, tl.full((BLOCK_SIZE, 1), 0, tl.int32), axis=1),
+        (BLOCK_SIZE,),
+    )
+    other_0_imag = tl.reshape(
+        tl.gather(other_head, tl.full((BLOCK_SIZE, 1), 1, tl.int32), axis=1),
+        (BLOCK_SIZE,),
+    )
+    other_1_real = tl.reshape(
+        tl.gather(other_head, tl.full((BLOCK_SIZE, 1), 2, tl.int32), axis=1),
+        (BLOCK_SIZE,),
+    )
+    other_1_imag = tl.reshape(
+        tl.gather(other_head, tl.full((BLOCK_SIZE, 1), 3, tl.int32), axis=1),
+        (BLOCK_SIZE,),
+    )
+    other_2_real = tl.reshape(
+        tl.gather(other_tail, tl.full((BLOCK_SIZE, 1), 0, tl.int32), axis=1),
+        (BLOCK_SIZE,),
+    )
+    other_2_imag = tl.reshape(
+        tl.gather(other_tail, tl.full((BLOCK_SIZE, 1), 1, tl.int32), axis=1),
+        (BLOCK_SIZE,),
+    )
     out_0_real = (
         input_1_real * other_2_real
         - input_1_imag * other_2_imag
@@ -840,11 +875,11 @@ def _launch_linalg_cross_kernel(input, other, output, dim, layout=None, *, needs
             other_real = torch.view_as_real(other)
             output_real = torch.view_as_real(output)
             if layout is None:
-                if needs is not None:
-                    raise NotImplementedError(
-                        "Unintegrated complex_contiguous specialization"
-                    )
-                _linalg_cross_complex_contiguous_kernel[grid](
+                return _cross_launch(
+                    _linalg_cross_complex_contiguous_kernel,
+                    grid,
+                    needs,
+                    True,
                     input_real,
                     other_real,
                     output_real,
@@ -1100,294 +1135,6 @@ def _linalg_cross_impl(input, other, dim, output=None, *, needs=None):
     return result
 
 
-@triton.jit
-def _linalg_cross_backward_kernel(
-    input_ptr,
-    other_ptr,
-    grad_ptr,
-    grad_input_ptr,
-    grad_other_ptr,
-    num_vectors,
-    INPUT_OUTER0_STRIDE: tl.constexpr,
-    INPUT_OUTER1_STRIDE: tl.constexpr,
-    INPUT_COMPONENT_STRIDE: tl.constexpr,
-    OTHER_OUTER0_STRIDE: tl.constexpr,
-    OTHER_OUTER1_STRIDE: tl.constexpr,
-    OTHER_COMPONENT_STRIDE: tl.constexpr,
-    GRAD_OUTER0_STRIDE: tl.constexpr,
-    GRAD_OUTER1_STRIDE: tl.constexpr,
-    GRAD_COMPONENT_STRIDE: tl.constexpr,
-    GRAD_INPUT_OUTER0_STRIDE: tl.constexpr,
-    GRAD_INPUT_OUTER1_STRIDE: tl.constexpr,
-    GRAD_INPUT_COMPONENT_STRIDE: tl.constexpr,
-    GRAD_OTHER_OUTER0_STRIDE: tl.constexpr,
-    GRAD_OTHER_OUTER1_STRIDE: tl.constexpr,
-    GRAD_OTHER_COMPONENT_STRIDE: tl.constexpr,
-    OUTER1_SIZE: tl.constexpr,
-    NEED_INPUT: tl.constexpr,
-    NEED_OTHER: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    """Fused gradient kernels: ``other x g`` and ``g x input`` in one launch."""
-    vector_offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = vector_offsets < num_vectors
-    outer0 = vector_offsets // OUTER1_SIZE
-    outer1 = vector_offsets % OUTER1_SIZE
-
-    grad_base = outer0 * GRAD_OUTER0_STRIDE + outer1 * GRAD_OUTER1_STRIDE
-    grad_0 = tl.load(grad_ptr + grad_base, mask=mask, other=0.0)
-    grad_1 = tl.load(grad_ptr + grad_base + GRAD_COMPONENT_STRIDE, mask=mask, other=0.0)
-    grad_2 = tl.load(
-        grad_ptr + grad_base + 2 * GRAD_COMPONENT_STRIDE, mask=mask, other=0.0
-    )
-    element_ty = grad_ptr.dtype.element_ty
-
-    if NEED_INPUT:
-        other_base = outer0 * OTHER_OUTER0_STRIDE + outer1 * OTHER_OUTER1_STRIDE
-        other_0 = tl.load(other_ptr + other_base, mask=mask, other=0.0)
-        other_1 = tl.load(
-            other_ptr + other_base + OTHER_COMPONENT_STRIDE, mask=mask, other=0.0
-        )
-        other_2 = tl.load(
-            other_ptr + other_base + 2 * OTHER_COMPONENT_STRIDE, mask=mask, other=0.0
-        )
-        grad_input_base = (
-            outer0 * GRAD_INPUT_OUTER0_STRIDE + outer1 * GRAD_INPUT_OUTER1_STRIDE
-        )
-        tl.store(
-            grad_input_ptr + grad_input_base,
-            _real_cross_component(other_1, grad_2, other_2, grad_1, element_ty),
-            mask=mask,
-        )
-        tl.store(
-            grad_input_ptr + grad_input_base + GRAD_INPUT_COMPONENT_STRIDE,
-            _real_cross_component(other_2, grad_0, other_0, grad_2, element_ty),
-            mask=mask,
-        )
-        tl.store(
-            grad_input_ptr + grad_input_base + 2 * GRAD_INPUT_COMPONENT_STRIDE,
-            _real_cross_component(other_0, grad_1, other_1, grad_0, element_ty),
-            mask=mask,
-        )
-
-    if NEED_OTHER:
-        input_base = outer0 * INPUT_OUTER0_STRIDE + outer1 * INPUT_OUTER1_STRIDE
-        input_0 = tl.load(input_ptr + input_base, mask=mask, other=0.0)
-        input_1 = tl.load(
-            input_ptr + input_base + INPUT_COMPONENT_STRIDE, mask=mask, other=0.0
-        )
-        input_2 = tl.load(
-            input_ptr + input_base + 2 * INPUT_COMPONENT_STRIDE, mask=mask, other=0.0
-        )
-        grad_other_base = (
-            outer0 * GRAD_OTHER_OUTER0_STRIDE + outer1 * GRAD_OTHER_OUTER1_STRIDE
-        )
-        tl.store(
-            grad_other_ptr + grad_other_base,
-            _real_cross_component(grad_1, input_2, grad_2, input_1, element_ty),
-            mask=mask,
-        )
-        tl.store(
-            grad_other_ptr + grad_other_base + GRAD_OTHER_COMPONENT_STRIDE,
-            _real_cross_component(grad_2, input_0, grad_0, input_2, element_ty),
-            mask=mask,
-        )
-        tl.store(
-            grad_other_ptr + grad_other_base + 2 * GRAD_OTHER_COMPONENT_STRIDE,
-            _real_cross_component(grad_0, input_1, grad_1, input_0, element_ty),
-            mask=mask,
-        )
-
-
-@triton.jit
-def _linalg_cross_backward_contiguous_kernel(
-    input_ptr,
-    other_ptr,
-    grad_ptr,
-    grad_input_ptr,
-    grad_other_ptr,
-    num_vectors,
-    NEED_INPUT: tl.constexpr,
-    NEED_OTHER: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    """Fused gradients for the common contiguous, last-dimension layout."""
-    vector_offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = vector_offsets < num_vectors
-    offsets = vector_offsets * 3
-
-    grad_0 = tl.load(grad_ptr + offsets, mask=mask, other=0.0)
-    grad_1 = tl.load(grad_ptr + offsets + 1, mask=mask, other=0.0)
-    grad_2 = tl.load(grad_ptr + offsets + 2, mask=mask, other=0.0)
-    element_ty = grad_ptr.dtype.element_ty
-
-    if NEED_INPUT:
-        other_0 = tl.load(other_ptr + offsets, mask=mask, other=0.0)
-        other_1 = tl.load(other_ptr + offsets + 1, mask=mask, other=0.0)
-        other_2 = tl.load(other_ptr + offsets + 2, mask=mask, other=0.0)
-        tl.store(
-            grad_input_ptr + offsets,
-            _real_cross_component(other_1, grad_2, other_2, grad_1, element_ty),
-            mask=mask,
-        )
-        tl.store(
-            grad_input_ptr + offsets + 1,
-            _real_cross_component(other_2, grad_0, other_0, grad_2, element_ty),
-            mask=mask,
-        )
-        tl.store(
-            grad_input_ptr + offsets + 2,
-            _real_cross_component(other_0, grad_1, other_1, grad_0, element_ty),
-            mask=mask,
-        )
-
-    if NEED_OTHER:
-        input_0 = tl.load(input_ptr + offsets, mask=mask, other=0.0)
-        input_1 = tl.load(input_ptr + offsets + 1, mask=mask, other=0.0)
-        input_2 = tl.load(input_ptr + offsets + 2, mask=mask, other=0.0)
-        tl.store(
-            grad_other_ptr + offsets,
-            _real_cross_component(grad_1, input_2, grad_2, input_1, element_ty),
-            mask=mask,
-        )
-        tl.store(
-            grad_other_ptr + offsets + 1,
-            _real_cross_component(grad_2, input_0, grad_0, input_2, element_ty),
-            mask=mask,
-        )
-        tl.store(
-            grad_other_ptr + offsets + 2,
-            _real_cross_component(grad_0, input_1, grad_1, input_0, element_ty),
-            mask=mask,
-        )
-
-
-def _backward_layout(tensor, out_shape, dim):
-    """Strides for a kernel that indexes the broadcast output shape.
-
-    Returns ``(outer0_stride, outer1_stride, component_stride, outer1_size)``;
-    broadcast axes get a zero stride so every output vector reuses the same
-    input vector.
-    """
-    outer_dims = [axis for axis in range(len(out_shape)) if axis != dim]
-    strides = list(tensor.stride())
-    for axis, out_size in enumerate(out_shape):
-        if tensor.shape[axis] == 1 and out_size != 1:
-            strides[axis] = 0
-    component_stride = strides[dim]
-    if not outer_dims:
-        return 0, 0, component_stride, 1
-    if len(outer_dims) == 1:
-        axis = outer_dims[0]
-        return 0, strides[axis], component_stride, out_shape[axis]
-    outer0, outer1 = outer_dims
-    return strides[outer0], strides[outer1], component_stride, out_shape[outer1]
-
-
-def _launch_linalg_cross_backward(
-    input, other, grad_output, out_shape, dim, needs_input_grad
-):
-    needs_input, needs_other = needs_input_grad
-    num_vectors = 1
-    for size in out_shape:
-        num_vectors *= size
-    num_vectors //= 3
-
-    grad_input = (
-        torch.empty(out_shape, dtype=grad_output.dtype, device=grad_output.device)
-        if needs_input
-        else None
-    )
-    grad_other = (
-        torch.empty(out_shape, dtype=grad_output.dtype, device=grad_output.device)
-        if needs_other
-        else None
-    )
-    if num_vectors == 0:
-        return grad_input, grad_other
-
-    block_size = 256
-    if (
-        dim == len(out_shape) - 1
-        and input.shape == out_shape
-        and other.shape == out_shape
-        and input.is_contiguous()
-        and other.is_contiguous()
-        and grad_output.is_contiguous()
-    ):
-        grid = (triton.cdiv(num_vectors, block_size),)
-        with torch_device_fn.device(grad_output.device):
-            _linalg_cross_backward_contiguous_kernel[grid](
-                input,
-                other,
-                grad_output,
-                grad_input if needs_input else grad_output,
-                grad_other if needs_other else grad_output,
-                num_vectors,
-                NEED_INPUT=needs_input,
-                NEED_OTHER=needs_other,
-                BLOCK_SIZE=block_size,
-                num_warps=4,
-            )
-        return grad_input, grad_other
-
-    input_layout = _backward_layout(input, out_shape, dim)
-    other_layout = _backward_layout(other, out_shape, dim)
-    grad_layout = _backward_layout(grad_output, out_shape, dim)
-    grad_input_layout = (
-        _backward_layout(grad_input, out_shape, dim)
-        if needs_input
-        else (
-            0,
-            0,
-            1,
-            1,
-        )
-    )
-    grad_other_layout = (
-        _backward_layout(grad_other, out_shape, dim)
-        if needs_other
-        else (
-            0,
-            0,
-            1,
-            1,
-        )
-    )
-
-    grid = (triton.cdiv(num_vectors, block_size),)
-    with torch_device_fn.device(grad_output.device):
-        _linalg_cross_backward_kernel[grid](
-            input,
-            other,
-            grad_output,
-            grad_input if needs_input else grad_output,
-            grad_other if needs_other else grad_output,
-            num_vectors,
-            INPUT_OUTER0_STRIDE=input_layout[0],
-            INPUT_OUTER1_STRIDE=input_layout[1],
-            INPUT_COMPONENT_STRIDE=input_layout[2],
-            OTHER_OUTER0_STRIDE=other_layout[0],
-            OTHER_OUTER1_STRIDE=other_layout[1],
-            OTHER_COMPONENT_STRIDE=other_layout[2],
-            GRAD_OUTER0_STRIDE=grad_layout[0],
-            GRAD_OUTER1_STRIDE=grad_layout[1],
-            GRAD_COMPONENT_STRIDE=grad_layout[2],
-            GRAD_INPUT_OUTER0_STRIDE=grad_input_layout[0],
-            GRAD_INPUT_OUTER1_STRIDE=grad_input_layout[1],
-            GRAD_INPUT_COMPONENT_STRIDE=grad_input_layout[2],
-            GRAD_OTHER_OUTER0_STRIDE=grad_other_layout[0],
-            GRAD_OTHER_OUTER1_STRIDE=grad_other_layout[1],
-            GRAD_OTHER_COMPONENT_STRIDE=grad_other_layout[2],
-            OUTER1_SIZE=grad_layout[3],
-            NEED_INPUT=needs_input,
-            NEED_OTHER=needs_other,
-            BLOCK_SIZE=block_size,
-            num_warps=4,
-        )
-    return grad_input, grad_other
-
-
 def _materialize_lazy_view(tensor):
     """Return a tensor without lazy conjugate/negative bits.
 
@@ -1431,34 +1178,9 @@ def linalg_cross_backward(
     _ctx=None,
 ):
     logger.debug("GEMS LINALG_CROSS_BACKWARD")
-    if (
-        _ctx is not None
-        and _ctx.direct_launch is not None
-        and grad_output.is_contiguous()
-        and grad_output.data_ptr() % 16 == 0
-        and not grad_output.is_neg()
-        and not grad_output.is_conj()
-    ):
-        need_input, need_other = _ctx.direct_needs
-        gi = torch.empty_like(input) if need_input else grad_output
-        go = torch.empty_like(other) if need_other else grad_output
-        args = (
-            input,
-            other,
-            grad_output,
-            gi,
-            go,
-            _ctx.direct_vectors,
-            need_input,
-            need_other,
-            256,
-        )
-        if torch_device_fn.current_device() == _ctx.direct_device:
-            _ctx.direct_launch(*args)
-        else:
-            with torch_device_fn.device(input.device):
-                _ctx.direct_launch(*args)
-        return gi if need_input else None, go if need_other else None
+    if _ctx is None or _ctx.forward_impl is _linalg_cross_impl:
+        return linalg_cross_primal_vjp(grad_output, input, other, dim, needs_input_grad)
+    # Vendor-specific forward functions have independent launch contracts.
     if out_shape is None:
         dim, out_shape = _validate_inputs(input, other, dim)
     if not needs_input_grad[0] and not needs_input_grad[1]:
@@ -1470,31 +1192,7 @@ def linalg_cross_backward(
         )
 
     grad_output = _materialize_lazy_view(grad_output)
-    cross_impl = _linalg_cross_impl if _ctx is None else _ctx.forward_impl
-    # Real inputs with at most three dimensions use the fused kernel: one
-    # launch produces both gradients (when requested), and broadcast axes get
-    # a zero stride so the kernel writes the full output shape directly.
-    if cross_impl is _linalg_cross_impl and not input.is_complex() and input.ndim <= 3:
-        grad_input_full, grad_other_full = _launch_linalg_cross_backward(
-            input,
-            other,
-            grad_output,
-            out_shape,
-            dim,
-            (bool(needs_input_grad[0]), bool(needs_input_grad[1])),
-        )
-        grad_input = (
-            _sum_broadcast_gradient(grad_input_full, input.shape)
-            if grad_input_full is not None
-            else None
-        )
-        grad_other = (
-            _sum_broadcast_gradient(grad_other_full, other.shape)
-            if grad_other_full is not None
-            else None
-        )
-        return grad_input, grad_other
-
+    cross_impl = _ctx.forward_impl
     grad_input = None
     grad_other = None
     # d/dx (x cross y) = y cross g and d/dy (x cross y) = g cross x for the
@@ -1526,43 +1224,6 @@ class LinalgCrossFunction(torch.autograd.Function):
         ctx.out_shape = out_shape
         ctx.forward_impl = forward_impl
         ctx.save_for_backward(input_resolved, other_resolved)
-        ctx.direct_launch = None
-        needs = (bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1]))
-        if (
-            forward_impl is _linalg_cross_impl
-            and not input_resolved.is_complex()
-            and input_resolved.shape == other_resolved.shape == out_shape
-            and dim == input_resolved.ndim - 1
-            and input_resolved.is_contiguous()
-            and other_resolved.is_contiguous()
-            and input_resolved.data_ptr() % 16 == 0
-            and other_resolved.data_ptr() % 16 == 0
-            and input_resolved.numel()
-        ):
-            # Dtype, input alignment, shape and required outputs are immutable
-            # within this graph. Bind the compiled launch once; each backward
-            # still supplies its current upstream gradient and fresh outputs.
-            vectors = input_resolved.numel() // 3
-            grid = (triton.cdiv(vectors, 256),)
-            with torch_device_fn.device(input_resolved.device):
-                kernel = _linalg_cross_backward_contiguous_kernel.warmup(
-                    input_resolved,
-                    other_resolved,
-                    input_resolved,
-                    input_resolved,
-                    other_resolved,
-                    vectors,
-                    NEED_INPUT=needs[0],
-                    NEED_OTHER=needs[1],
-                    # Match the 256-vector launch grid prepared above.
-                    BLOCK_SIZE=256,
-                    num_warps=4,
-                    grid=grid,
-                )
-            ctx.direct_launch = kernel[(grid[0], 1, 1)]
-            ctx.direct_vectors = vectors
-            ctx.direct_needs = needs
-            ctx.direct_device = input_resolved.device.index
         return forward_impl(input_resolved, other_resolved, dim)
 
     @staticmethod
