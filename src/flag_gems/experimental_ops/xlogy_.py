@@ -55,7 +55,9 @@ def xlogy_inplace_scalar_kernel(x_ptr, y_scalar, n_elements, BLOCK_SIZE: tl.cons
     logy = tl.log(y_vec)
 
     res = x_f32 * logy
-    res = tl.where(x_f32 == 0.0, 0.0, res)
+    # Keep the product at x=0 for finite positive logarithm arguments.
+    regular = (y_vec > 0.0) & (y_vec < float("inf"))
+    res = tl.where((x_f32 == 0.0) & ~regular, 0.0, res)
 
     tl.store(x_ptr + offsets, res.to(x.dtype), mask=mask)
 
@@ -144,3 +146,15 @@ def tensor_vjp(grad, x, y, needs=(True, True)):
             "Expected the tensor specialization with a matching nonscalar y"
         )
     return binary_vjp(xlogy_inplace_tensor_kernel, grad, x, y, needs, overwrite=True)
+
+
+def scalar_vjp(grad, x, other):
+    """The scalar specialization differentiates the destination only."""
+    return binary_vjp(
+        xlogy_inplace_scalar_kernel,
+        grad,
+        x,
+        float(other),
+        (True, False),
+        overwrite=True,
+    )[0]

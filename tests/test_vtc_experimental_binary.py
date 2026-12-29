@@ -138,3 +138,9 @@ def test_vtc_xlogy_broadcast():
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_xlogy_inplace(dtype):
     _check("xlogy_inplace", dtype)
+
+
+@pytest.mark.xlogy
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_xlogy_scalar_inplace(dtype):
+    _check("xlogy_scalar_inplace", dtype)
