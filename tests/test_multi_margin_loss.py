@@ -487,3 +487,34 @@ def _check_synchronous_target_validation(backward):
     target[1] = 7
     with pytest.raises(RuntimeError, match="target index is out of bounds"):
         op(*args, 1, 1.0, None, 0)
+
+
+@pytest.mark.parametrize("reduction", [0])
+@pytest.mark.parametrize("p", [1, 2])
+def test_vtc_multi_margin(reduction, p):
+    torch.manual_seed(854)
+    x = torch.randn(33, 263, 2, device=flag_gems.device)[..., 1]
+    target = torch.arange(x.shape[0], device=x.device) * 7
+    x[0, :3] = torch.tensor([1.0, 0.0, 0.5], device=x.device)
+    weight = torch.rand(x.size(1), device=x.device)
+    a = x.cpu().double().requires_grad_()
+    ref = torch.nn.functional.multi_margin_loss(
+        a,
+        target.cpu(),
+        p,
+        1.0,
+        weight.double().cpu(),
+        reduction=("none", "mean", "sum")[reduction],
+    )
+    got = flag_gems.multi_margin_loss(x, target, p, 1.0, weight, reduction)
+    torch.testing.assert_close(got.cpu(), ref.float(), rtol=3e-6, atol=1e-6)
+    seed = torch.randn_like(got)
+    saved = [t.clone() for t in (x, target, weight, seed)]
+    for g in (seed, torch.zeros_like(seed), seed):
+        expected = torch.autograd.grad(ref, a, g.double().cpu(), retain_graph=True)[0]
+        dx = flag_gems.multi_margin_loss_backward(
+            g, x, target, p, 1.0, weight, reduction
+        )
+        torch.testing.assert_close(dx.cpu(), expected.float(), rtol=3e-6, atol=1e-6)
+    for v, u in zip((x, target, weight, seed), saved):
+        assert torch.equal(v, u)

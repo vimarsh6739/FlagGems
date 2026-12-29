@@ -18,6 +18,7 @@ import weakref
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -78,15 +79,15 @@ def _multi_margin_loss_validate_target_kernel(
 @libentry()
 @triton.jit(
     debug=True,
-    do_not_specialize=["N", "C", "margin"],
+    do_not_specialize=["margin"],
 )
 def _multi_margin_loss_kernel(
     input_ptr,
     target_ptr,
     weight_ptr,
     output_ptr,
-    N,
-    C,
+    N: tl.constexpr,
+    C: tl.constexpr,
     margin,
     P: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
@@ -98,8 +99,9 @@ def _multi_margin_loss_kernel(
     pid = tl.program_id(0)
     program_count = tl.num_programs(0)
 
-    for row in range(pid, N, program_count):
-        target = tl.load(target_ptr + row)
+    for turn in range(tl.cdiv(N, 65535)):
+        row = turn * program_count + pid
+        target = tl.load(target_ptr + row, mask=row < N, other=0)
         valid_target = (target >= 0) & (target < C)
         if USE_DEVICE_ASSERT:
             tl.device_assert(
@@ -109,8 +111,9 @@ def _multi_margin_loss_kernel(
 
         # Keep every indirect access in range even on compilers where a device
         # assertion is reported asynchronously.
+        valid_target = valid_target & (row < N)
         safe_target = tl.where(valid_target, target, 0)
-        row_offset = row * C
+        row_offset = row.to(tl.int64) * C
         target_value = tl.load(
             input_ptr + row_offset + safe_target,
             mask=valid_target,
@@ -120,7 +123,7 @@ def _multi_margin_loss_kernel(
         loss_sum = tl.zeros((), dtype=acc_dtype)
         for class_start in range(0, C, BLOCK_C):
             classes = class_start + tl.arange(0, BLOCK_C)
-            class_mask = classes < C
+            class_mask = (classes < C) & (row < N)
             values = tl.load(
                 input_ptr + row_offset + classes,
                 mask=class_mask,
@@ -142,8 +145,8 @@ def _multi_margin_loss_kernel(
         else:
             target_weight = tl.full((), 1.0, acc_dtype)
 
-        loss = target_weight * loss_sum / C.to(acc_dtype)
-        tl.store(output_ptr + row, loss)
+        loss = target_weight * loss_sum / tl.full((), C, acc_dtype)
+        tl.store(output_ptr + row, loss, mask=row < N)
 
 
 @libentry()
@@ -1312,6 +1315,30 @@ def _compute_backward(
                 BLOCK_N=_HYGON_ROWS_BLOCK_N,
                 BLOCK_C=_block_c(C),
             )
+        elif N == 1 or reduction == 0:
+            precision = torch.float64 if input.dtype == torch.float64 else torch.float32
+            x = input.to(precision)
+            dx = torch.zeros_like(x)
+            seed = grad_output.to(precision)
+            rev = vtc.autodiff(
+                _multi_margin_loss_kernel.jit_function,
+                fast_math=True,
+                zeroed_grad_args=("input_ptr",),
+            )
+            rev[(grid_size,)](
+                vtc.Duplicated(x, dx),
+                vtc.Const(target),
+                vtc.Const(weight_ptr),
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                N,
+                C,
+                margin,
+                P=p,
+                HAS_WEIGHT=weight is not None,
+                USE_DEVICE_ASSERT=_USE_DEVICE_ASSERT,
+                BLOCK_C=_block_c(C),
+            )
+            grad_input.copy_(dx)
         else:
             _multi_margin_loss_backward_kernel[(grid_size,)](
                 grad_output,
