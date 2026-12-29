@@ -1310,3 +1310,17 @@ def flat_with_carry_vjp(grad, x):
         None,
         product=False,
     )
+
+
+def axis_with_carry_vjp(grad, x, dim):
+    """Reverse two scan levels and the in-place carry update."""
+    from flag_gems.utils.vtc_partitions import carry_vjp
+
+    return carry_vjp(
+        grad,
+        x,
+        scan_part_sum_abc_kernel.jit_function,
+        add_base_sum_abc_kernel.jit_function,
+        dim,
+        product=False,
+    )
