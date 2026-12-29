@@ -19,7 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +28,8 @@ logger = logging.getLogger(__name__)
 @triton.jit
 def trunc_func(x):
     x_fp32 = x.to(tl.float32)
-    return tl_extra_shim.trunc(x_fp32).to(x.dtype)
+    # Match truncation toward zero with differentiable TTIR primitives.
+    return tl.where(x_fp32 >= 0.0, tl.floor(x_fp32), tl.ceil(x_fp32)).to(x.dtype)
 
 
 class _TruncFunction(torch.autograd.Function):

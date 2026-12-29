@@ -172,7 +172,7 @@ def test_trunc_backward_empty(shape, dtype):
 )
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_trunc_backward_kernel_ran(dtype):
-    """The real ``torch.trunc`` backward launches the Triton zero fill."""
+    """The real ``torch.trunc`` backward launches the reverse of the Triton primal."""
     from torch.profiler import ProfilerActivity, profile
 
     x = torch.randn((4096,), dtype=dtype, device=flag_gems.device).requires_grad_()
@@ -194,7 +194,8 @@ def test_trunc_backward_kernel_ran(dtype):
         for event in prof.key_averages()
         if event.device_time_total > 0
     ]
-    assert any("zeros_kernel" in name for name, _ in launches), launches
+    assert any("revdiffetrunc_func" in name for name, _ in launches), launches
+    assert not any("zeros_kernel" in name for name, _ in launches), launches
 
 
 @pytest.mark.trunc_backward
