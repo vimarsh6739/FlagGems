@@ -567,7 +567,15 @@ def test_index_fill_backward(shape, dim, dtype):
 
 
 @pytest.mark.parametrize(
-    "strided,active", [(True, (0,)), (True, (1,)), (True, (0, 1)), (False, (1,))]
+    "strided,active",
+    [
+        (True, (0,)),
+        (True, (1,)),
+        (True, (0, 1)),
+        (False, (1,)),
+        (False, (0,)),
+        (False, (0, 1)),
+    ],
 )
 @pytest.mark.parametrize("limited", [False, True])
 def test_vtc_index_fill(strided, active, limited, monkeypatch):

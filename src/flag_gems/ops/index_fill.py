@@ -24,6 +24,7 @@ from flag_gems.ops.index_select import index_select
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.vtc_linear import linear_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -291,7 +292,7 @@ def index_fill_contiguous_kernel(
 
 @libentry()
 @triton.jit
-def index_fill_copy_kernel(out, inp, N, BLOCK_SIZE: tl.constexpr):
+def index_fill_copy_kernel(out, inp, N, BLOCK_SIZE: tl.constexpr, STEPS: tl.constexpr):
     # Flat copy for the out-of-place fast path. Inside a fully registered
     # FlagGems context, a native clone routes its internal copy_ to the
     # generic pointwise copy kernel (~2.7 TB/s), while this dedicated kernel
@@ -299,7 +300,8 @@ def index_fill_copy_kernel(out, inp, N, BLOCK_SIZE: tl.constexpr):
     # a grid-stride loop, like the fill kernels.
     pid = tl.program_id(axis=0)
     block_stride = tl.num_programs(axis=0) * BLOCK_SIZE
-    for block_start in range(pid * BLOCK_SIZE, N, block_stride):
+    for iteration in range(STEPS):
+        block_start = pid * BLOCK_SIZE + iteration * block_stride
         offsets = block_start + tl.arange(0, BLOCK_SIZE)
         mask = offsets < N
         tl.store(out + offsets, tl.load(inp + offsets, mask=mask), mask=mask)
@@ -375,13 +377,25 @@ def _launch_copy(out, inp):
         full = total - total % _COPY_BLOCK_SIZE
         if full:
             grid = (min(full // _COPY_BLOCK_SIZE, _MAX_GRID),)
-            index_fill_copy_kernel[grid](out, inp, full, BLOCK_SIZE=_COPY_BLOCK_SIZE)
+            index_fill_copy_kernel[grid](
+                out,
+                inp,
+                full,
+                BLOCK_SIZE=_COPY_BLOCK_SIZE,
+                STEPS=triton.cdiv(full, grid[0] * _COPY_BLOCK_SIZE),
+            )
         tail = total - full
         if tail:
             index_fill_copy_tail_kernel[(tail,)](out, inp, full, total)
         return
     grid = (min(triton.cdiv(total, _COPY_BLOCK_SIZE), _MAX_GRID),)
-    index_fill_copy_kernel[grid](out, inp, total, BLOCK_SIZE=_COPY_BLOCK_SIZE)
+    index_fill_copy_kernel[grid](
+        out,
+        inp,
+        total,
+        BLOCK_SIZE=_COPY_BLOCK_SIZE,
+        STEPS=triton.cdiv(total, grid[0] * _COPY_BLOCK_SIZE),
+    )
 
 
 def _index_fill_contiguous_launch(
@@ -706,7 +720,22 @@ class _IndexFillVTC(torch.autograd.Function):
             fn = index_fill_contiguous_kernel if ctx.dense else index_fill_kernel
             entry = _FillReverse(fn, shadow, dv, nx)
             _index_fill_impl(point, ctx.dim, index, value, ctx.tensor, entry)
-
+            if nx and ctx.dense:
+                # The untouched lanes of the private output shadow are
+                # the cotangent for the original storage copy.
+                n = grad.numel()
+                grid = (min(triton.cdiv(n, _COPY_BLOCK_SIZE), _MAX_GRID),)
+                steps = triton.cdiv(n, grid[0] * _COPY_BLOCK_SIZE)
+                shadow = linear_vjp(
+                    index_fill_copy_kernel.jit_function,
+                    grid,
+                    shadow,
+                    point,
+                    n,
+                    _COPY_BLOCK_SIZE,
+                    steps,
+                    output_first=True,
+                )
         return shadow if nx else None, None, None, dv
 
 
@@ -723,6 +752,5 @@ def index_fill_vtc(inp, dim, index, value):
         value.device != inp.device or value.dtype != inp.dtype
     ):
         raise TypeError("Expected a matching device scalar")
-    if inp.is_contiguous() and inp.requires_grad:
-        raise NotImplementedError("Expected the strided path or value-only activity")
+
     return _IndexFillVTC.apply(inp, dim, index.contiguous(), value)
