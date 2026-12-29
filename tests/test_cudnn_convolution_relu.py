@@ -496,3 +496,71 @@ def test_vtc_bias_free_epilogue():
     refs = torch.autograd.grad(target, (a, f), seed.cpu().double())
     for r, e in zip(grads, refs):
         torch.testing.assert_close(r.cpu().double(), e, rtol=3e-5, atol=3e-5)
+
+
+@pytest.mark.cudnn_convolution_relu
+@pytest.mark.parametrize("rank", [1, 2])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_vtc_fused_conv_relu(rank, dtype):
+    torch.manual_seed(42)
+    x = (
+        torch.randn(2, 6, *(7, 9, 5)[:rank], device=flag_gems.device, dtype=dtype)
+        .transpose(-1, -2)
+        .contiguous()
+        .transpose(-1, -2)
+    )
+    w = torch.randn(10, 3, *(3, 2, 2)[:rank], device=x.device, dtype=dtype)
+    b = torch.randn(20, device=x.device, dtype=dtype)[::2]
+    # One whole output channel is exactly on the activation boundary.
+    w[0].zero_()
+    b[0].zero_()
+    st, pad, dl = (2, 1, 1)[:rank], (1,) * rank, (1, 2, 1)[:rank]
+    args = (x, w, b)
+    points = [t.detach().cpu().double().requires_grad_() for t in args]
+    conv = (
+        torch.nn.functional.conv1d,
+        torch.nn.functional.conv2d,
+        torch.nn.functional.conv3d,
+    )[rank - 1]
+    expected = torch.relu(conv(*points, st, pad, dl, 2))
+    tol = 2e-3 if dtype == torch.float16 else 3e-6
+
+    def check(actual, target):
+        delta = actual.cpu().double() - target
+        assert delta.norm() <= tol * target.norm()
+        assert delta.abs().max() <= 3 * tol * target.abs().max()
+
+    for active in ((0,), (1,), (2,), (0, 1, 2)):
+        for i, t in enumerate(args):
+            t.requires_grad_(i in active)
+        y = flag_gems.cudnn_convolution_relu(*args, st, pad, dl, 2)
+        check(y, expected)
+        g = torch.randn_like(y)
+        for seed in (g, torch.zeros_like(g), -g, g):
+            old = seed.clone()
+            grads = torch.autograd.grad(
+                y, [args[i] for i in active], seed, retain_graph=True
+            )
+            refs = torch.autograd.grad(
+                expected,
+                [points[i] for i in active],
+                seed.cpu().double(),
+                retain_graph=True,
+            )
+            for r, e in zip(grads, refs):
+                check(r, e)
+            assert torch.equal(seed, old)
+            for r, e in zip(args, points):
+                assert torch.equal(r.cpu().double(), e)
+
+
+@pytest.mark.cudnn_convolution_relu
+def test_vtc_fused_relu_nan_policy():
+    x = torch.tensor([float("nan"), -0.0, 0.0, 1.0], device=flag_gems.device).reshape(
+        1, 1, 1, 4
+    )
+    w = torch.ones(1, 1, 1, 1, device=x.device)
+    b = torch.zeros(1, device=x.device)
+    y = flag_gems.cudnn_convolution_relu(x, w, b, (1, 1), (0, 0), (1, 1), 1)
+    # The original tl.maximum defaults to suppressing the NaN.
+    torch.testing.assert_close(y, x.nan_to_num(), rtol=0, atol=0)

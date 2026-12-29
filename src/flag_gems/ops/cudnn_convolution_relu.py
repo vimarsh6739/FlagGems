@@ -29,6 +29,7 @@ from flag_gems.ops.cudnn_convolution import (
 )
 from flag_gems.utils import libentry, pointwise_dynamic
 from flag_gems.utils.vtc import pointwise_vjp
+from flag_gems.utils.vtc_conv import im2col_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -183,8 +184,8 @@ def conv2d_relu_forward_kernel(
             output_c_offset < out_per_group_c
         )[None, :]
 
-        input_block = tl.load(curr_input_pointer, mask=input_mask)
-        weight_block = tl.load(curr_weight_pointer, mask=weight_mask)
+        input_block = tl.load(curr_input_pointer, mask=input_mask, other=0.0)
+        weight_block = tl.load(curr_weight_pointer, mask=weight_mask, other=0.0)
 
         accum += tl.dot(input_block, weight_block, allow_tf32=False)
 
@@ -192,12 +193,14 @@ def conv2d_relu_forward_kernel(
         None, :
     ]
     mask_bias = (output_c_offset < out_per_group_c)[None, :]
-    bias = tl.load(bias_pointer, mask_bias).to(tl.float32)
+    bias = tl.load(bias_pointer, mask_bias, other=0.0).to(tl.float32)
     accum = accum + bias
     # The activation rides on the fp32 accumulator so the sum is rounded to
     # the output dtype exactly once -- a bias added after storing would round
     # twice and flip near-zero sums across the ReLU boundary.
-    accum = tl.maximum(accum, 0.0)
+    # Match the separate ReLU epilogue's closed non-positive
+    # branch so the derivative at an exact zero is zero.
+    accum = tl.where(accum > 0.0, accum, 0.0)
 
     output_pointer += (
         (output_n_stride * in_n_point_value)[:, None]
@@ -442,6 +445,49 @@ def _output_size(in_size, kernel, stride, padding, dilation):
     return (in_size + 2 * padding - dilation * (kernel - 1) - 1) // stride + 1
 
 
+class _FusedRelu(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w, b, stride, padding, dilation, groups, launch):
+        ctx.save_for_backward(x, w, b)
+        y, kernel, tile = launch(x, w, b, stride, padding, dilation, groups)
+        ctx.params = (
+            kernel,
+            tuple(stride),
+            tuple(padding),
+            tuple(dilation),
+            groups,
+            tile,
+        )
+        return y
+
+    @staticmethod
+    def backward(ctx, g):
+        fn, st, pad, dl, groups, tile = ctx.params
+        values = im2col_vjp(
+            fn,
+            g,
+            *ctx.saved_tensors,
+            st,
+            pad,
+            dl,
+            groups,
+            ctx.needs_input_grad[:3],
+            output_slot=3,
+            **tile,
+        )
+        return *values, None, None, None, None, None
+
+
+def _fused(launch, x, w, b, *params):
+    # The kernel reads the flattened bias at unit stride.
+    b = b.contiguous()
+    if torch.is_grad_enabled() and (
+        x.requires_grad or w.requires_grad or b.requires_grad
+    ):
+        return _FusedRelu.apply(x, w, b, *params, launch)
+    return launch(x, w, b, *params)[0]
+
+
 def _launch_conv2d_relu(input, weight, bias, stride, padding, dilation, groups):
     in_n, _, input_height, input_width = input.shape
     out_c, weight_c, weight_height, weight_width = weight.shape
@@ -481,7 +527,7 @@ def _launch_conv2d_relu(input, weight, bias, stride, padding, dilation, groups):
         triton.cdiv(int(out_c // groups), META["BLOCK_CO"]),
         groups,
     )
-    conv2d_relu_forward_kernel[grid](
+    _, tile = conv2d_relu_forward_kernel[grid](
         input,
         weight,
         bias,
@@ -506,7 +552,7 @@ def _launch_conv2d_relu(input, weight, bias, stride, padding, dilation, groups):
         dilation_width,
         groups=groups,
     )
-    return output
+    return output, conv2d_relu_forward_kernel, tile
 
 
 def _launch_conv3d_relu(input, weight, bias, stride, padding, dilation, groups):
@@ -613,8 +659,15 @@ def _conv_forward(input, weight, bias, stride, padding, dilation, groups, ndim):
     # flat (C_out,) vector the conv kernels index by output channel.
     flat_bias = bias.reshape(weight.shape[0])
     if ndim == 2:
-        return _launch_conv2d_relu(
-            input, weight, flat_bias, stride, padding, dilation, groups
+        return _fused(
+            _launch_conv2d_relu,
+            input,
+            weight,
+            flat_bias,
+            stride,
+            padding,
+            dilation,
+            groups,
         )
     return _launch_conv3d_relu(
         input, weight, flat_bias, stride, padding, dilation, groups

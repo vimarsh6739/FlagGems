@@ -89,7 +89,21 @@ def conv_results(grads, dtype):
     return tuple(contiguous_cast(t, dtype) if t is not None else None for t in grads)
 
 
-def im2col_vjp(fn, seed, x, w, b, stride, padding, dilation, groups, needs, **meta):
+def im2col_vjp(
+    fn,
+    seed,
+    x,
+    w,
+    b,
+    stride,
+    padding,
+    dilation,
+    groups,
+    needs,
+    *,
+    output_slot=2,
+    **meta,
+):
     """Reverse im2col over the original unpadded channel domain.
 
     A reduction tile always has at least 16 lanes. Loading zero outside
@@ -131,7 +145,7 @@ def im2col_vjp(fn, seed, x, w, b, stride, padding, dilation, groups, needs, **me
         *padding,
         *dilation,
         groups=groups,
-        output_slot=2,
+        output_slot=output_slot,
         **meta,
     )
     return conv_results(grads, dtype)
