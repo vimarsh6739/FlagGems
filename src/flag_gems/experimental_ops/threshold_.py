@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import overwrite_vjp
+
 
 @triton.jit
 def threshold_(
@@ -80,3 +82,10 @@ def threshold_(*args, **kwargs):
     threshold__triton_kernel[grid](x, n_elements, thr_t, val_t, BLOCK_SIZE=BLOCK_SIZE)
 
     return x
+
+
+def inplace_vjp(grad, x, threshold, value):
+    """Differentiate the overwritten vector from its original point."""
+    cutoff = torch.tensor(threshold, dtype=x.dtype, device=x.device)
+    replacement = torch.tensor(value, dtype=x.dtype, device=x.device)
+    return overwrite_vjp(threshold__triton_kernel, grad, x, cutoff, replacement)
