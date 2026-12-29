@@ -13,10 +13,12 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -126,7 +128,7 @@ def logsumexp_kernel_inner(
     output_ptr,
     input_ptr,
     M,
-    N,
+    N: tl.constexpr,
     TILE_N: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
@@ -609,3 +611,88 @@ def logsumexp_backward(grad_out, inp, out, dim, keepdim=False):
     if len(normalized) == 1:
         return _backward_block(grad_out, inp, out, normalized[0])
     return _backward_multi_axis(grad_out, inp, out, normalized)
+
+
+def _logsumexp_axis_vjp(grad, x, y, axis):
+    x = x.contiguous()
+    dx = torch.zeros_like(x)
+    if not x.numel():
+        return dx
+    n = x.shape[axis]
+    k = math.prod(x.shape[axis + 1 :])
+    m = x.numel() // (n * k)
+    if k == 1:
+        primal = logsumexp_kernel_inner
+        sizes = (m, n)
+    else:
+        raise NotImplementedError("Only the innermost kernel is integrated")
+    saved = y.contiguous()
+    fn = primal.jit_function
+    # Evaluate the original heuristic rules in insertion order.
+    params = dict(zip(fn.arg_names, (saved, x, *sizes)))
+    meta = {}
+    with torch_device_fn.device(x.device):
+        for key, rule in primal.fn.values.items():
+            params[key] = meta[key] = rule(params)
+        grid = (m, triton.cdiv(k, meta.get("TILE_K", 1)), 1)
+        reverse = vtc.autodiff(
+            fn,
+            fast_math=True,
+            zeroed_grad_args=("input_ptr",),
+            saved_output_args=("output_ptr",),
+        )
+        reverse[grid](
+            vtc.Duplicated(saved, grad.resolve_neg().contiguous()),
+            vtc.Duplicated(x, dx),
+            *sizes,
+            **meta,
+        )
+    return dx
+
+
+def logsumexp_primal_vjp(grad, inp, saved, dim, keepdim=False):
+    """Reverse the selected primal, using the actual logsumexp result."""
+    dims = (dim,) if isinstance(dim, int) else tuple(dim)
+    if any(not -inp.ndim <= d < inp.ndim for d in dims):
+        raise IndexError("Dimension out of range")
+    axes = sorted(d % inp.ndim for d in dims)
+    if len(set(axes)) != len(axes):
+        raise RuntimeError("Repeated reduction dimension")
+    if not keepdim:
+        for d in axes:
+            saved = saved.unsqueeze(d)
+            grad = grad.unsqueeze(d)
+    shape = tuple(1 if i in axes else size for i, size in enumerate(inp.shape))
+    if tuple(saved.shape) != shape or tuple(grad.shape) != shape:
+        raise ValueError("Expected a matching logsumexp result and cotangent")
+    if not axes:
+        return grad.clone()
+    if len(axes) > 1:
+        raise NotImplementedError("Expected one axis")
+    return _logsumexp_axis_vjp(grad, inp, saved, axes[0])
+
+
+class _LogSumExpVTC(_LogSumExp):
+    @staticmethod
+    def backward(ctx, grad):
+        x, y = ctx.saved_tensors
+        if not ctx.keepdim:
+            for d in sorted(ctx.dims):
+                grad = grad.unsqueeze(d)
+        return logsumexp_primal_vjp(grad, x, y, ctx.dims, True), None, None
+
+
+def logsumexp_vtc(inp, dim, keepdim=False):
+    """Use the original forward and the VTC derivative.
+
+    The ATen-compatible backward deliberately rounds a subtraction
+    against the saved value. The primal VJP need not reproduce that
+    low-precision composite, so keep it a separate entry point.
+    """
+    dims = (dim,) if isinstance(dim, int) else tuple(dim)
+    if not dims:
+        return inp.clone()
+    if any(not -inp.ndim <= d < inp.ndim for d in dims):
+        raise IndexError("Dimension out of range")
+    normalized = tuple(d % inp.ndim for d in dims)
+    return _LogSumExpVTC.apply(inp, normalized, keepdim)

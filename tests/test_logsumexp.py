@@ -306,3 +306,46 @@ def test_logsumexp_backward_high_rank_and_duplicate_dims():
         torch.autograd.grad(result, x, grad)[0],
         torch.autograd.grad(ref, x, grad)[0],
     )
+
+
+@pytest.mark.logsumexp_backward
+@pytest.mark.parametrize("shape,dim", [((67, 73), -1), ((3, 4097), 1), ((7, 1), 1)])
+def test_logsumexp_vtc(shape, dim):
+    from flag_gems.ops.logsumexp import logsumexp_primal_vjp, logsumexp_vtc
+
+    x = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    a = x.cpu().double().requires_grad_()
+    ref = torch.logsumexp(a, dim)
+    out = flag_gems.logsumexp(x, dim)
+    torch.testing.assert_close(out.cpu(), ref.float())
+    g = torch.randn_like(out)
+    saved = g.clone(), out.clone()
+    for seed in (g, torch.zeros_like(g), g):
+        dx = logsumexp_primal_vjp(seed, x, out, dim)
+        (gold,) = torch.autograd.grad(ref, a, seed.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(dx.cpu(), gold.float(), rtol=1e-5, atol=1e-6)
+    assert torch.equal(g, saved[0]) and torch.equal(out, saved[1])
+    assert torch.equal(a, x.cpu().double())
+    leaf = x.detach().requires_grad_()
+    (actual,) = torch.autograd.grad(logsumexp_vtc(leaf, dim), leaf, g)
+    torch.testing.assert_close(actual.cpu(), gold.float(), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.logsumexp_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_logsumexp_vtc_rounded_result(dtype):
+    from flag_gems.ops.logsumexp import logsumexp_vtc
+
+    gen = torch.Generator(device=flag_gems.device).manual_seed(2468)
+    x = torch.randn(32, 17, dtype=dtype, device=flag_gems.device, generator=gen) * 30
+    x[0] = float("-inf")
+    x.requires_grad_()
+    a = x.detach().cpu().double().requires_grad_()
+    y = logsumexp_vtc(x, 1)
+    g = torch.randn(y.shape, dtype=dtype, device=y.device, generator=gen)
+    ref = torch.logsumexp(a, 1)
+    (actual,) = torch.autograd.grad(y, x, g)
+    (want,) = torch.autograd.grad(ref, a, g.cpu().double())
+    assert actual[0].isnan().all() and want[0].isnan().all()
+    torch.testing.assert_close(y.cpu(), ref.to(dtype))
+    torch.testing.assert_close(actual.cpu(), want.to(dtype), equal_nan=True)
