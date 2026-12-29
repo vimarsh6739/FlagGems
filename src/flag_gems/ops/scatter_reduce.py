@@ -3236,7 +3236,7 @@ class _ScatterReduceVTC(torch.autograd.Function):
                 include_self=include,
             )
             return restore_scalar_layout(y, x)
-        if route in ("gather",):
+        if route in ("gather", "atomic"):
             return _scatter_reduce_rowwise(x, index, src, reduce, include, route)
         raise NotImplementedError(route)
 
@@ -3294,11 +3294,44 @@ class _ScatterReduceVTC(torch.autograd.Function):
                     out_block,
                     triton.next_power_of_2(k),
                 )
+            elif route == "atomic":
+                entry = scatter_reduce_row_atomic_kernel
+                names = ("inp_ptr", "src_ptr")
+                rows, n = x.shape
+                nr, k = index.shape
+                # Keep the fused program's read-write accumulator
+                # distinct from the output seed, including in FP32.
+                scratch = x.new_zeros(x.shape, dtype=torch.float32)
+                accumulator = vtc.Duplicated(scratch, torch.zeros_like(scratch))
+                count = vtc.Const(torch.empty_like(x, dtype=torch.int32))
+                grid = _rowwise_grid(rows)
+                block = 128 if max(n, k) <= 64 else 256
+                args = (
+                    point,
+                    positions,
+                    source,
+                    accumulator,
+                    count,
+                    seed,
+                    rows,
+                    nr,
+                    n,
+                    k,
+                    src.shape[1],
+                    _ROWWISE_REDUCE_IDS[reduce],
+                    include,
+                    block,
+                    False,
+                )
             else:
                 raise NotImplementedError(route)
             zeroed = tuple(n for n, needed in zip(names, (nx, ns)) if needed)
             reverse = vtc.autodiff(entry, fast_math=True, zeroed_grad_args=zeroed)
-            reverse[grid](*args)
+            # Cross-warp synchronization in the reverse of the two
+            # debug_barriers is unreliable. Keep the forward dispatch
+            # unchanged and run its fused pullback within one warp.
+            options = {"num_warps": 1} if route == "atomic" else {}
+            reverse[grid](*args, **options)
         return dx, None, ds, None, None, None, None
 
 
@@ -3316,7 +3349,10 @@ def scatter_reduce_vtc(inp, dim, index, src, reduce, *, include_self=True):
         route = _select_rowwise_strategy(
             inp, dim, index, src, reduce, include_self, None
         )
-        if not (route == "gather" and reduce == "prod"):
+        if not (
+            (route == "gather" and reduce == "prod")
+            or (route == "atomic" and reduce in ("sum", "mean"))
+        ):
             raise NotImplementedError(
                 f"Unsupported scatter_reduce specialization {route} {reduce}"
             )

@@ -839,7 +839,18 @@ def test_vtc_scalar_scatter_reduce(include, reduce, values):
 @pytest.mark.scatter_reduce_backward
 @pytest.mark.parametrize("include", [True, False])
 @pytest.mark.parametrize("nx,ns", [(True, False), (False, True), (True, True)])
-@pytest.mark.parametrize("reduce,n,k", [("prod", 37, 29)])
+@pytest.mark.parametrize(
+    "reduce,n,k",
+    [
+        ("prod", 37, 29),
+        ("sum", 37, 29),
+        ("mean", 37, 29),
+        ("sum", 193, 129),
+        ("mean", 99, 67),
+        ("sum", 517, 521),
+        ("mean", 517, 521),
+    ],
+)
 def test_vtc_scatter_reduce_rows(include, nx, ns, reduce, n, k):
     from flag_gems.ops.scatter_reduce import scatter_reduce_vtc
 
