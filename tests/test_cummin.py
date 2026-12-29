@@ -156,7 +156,9 @@ def test_vtc_cummin_partial(abc):
 
 
 @pytest.mark.cummin
-@pytest.mark.parametrize("shape,dim", [((2048,), 0), ((2099,), 0)])
+@pytest.mark.parametrize(
+    "shape,dim", [((2048,), 0), ((2099,), 0), ((3, 1024, 5), 1), ((3, 1097, 5), 1)]
+)
 def test_vtc_cummin_staged(shape, dim):
     from flag_gems.ops.cummin import cummin_staged_backward_vtc
 
