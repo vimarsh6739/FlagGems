@@ -19,6 +19,7 @@ from typing import Optional, Tuple
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -49,8 +50,13 @@ def upsample_bilinear2d_kernel(
 ):
     pid_x = tle.program_id(axis=0)
     pid_y = tle.program_id(axis=1)
-    ow = (pid_x * BLOCK_X + tl.arange(0, BLOCK_X)) % OW
-    oh = (pid_y * BLOCK_Y + tl.arange(0, BLOCK_Y)) % OH
+    # Keep the wrapped source addresses but give each output one writer.
+    # A repeated store on a tail block would repeat its cotangent too.
+    col = pid_x * BLOCK_X + tl.arange(0, BLOCK_X)
+    row = pid_y * BLOCK_Y + tl.arange(0, BLOCK_Y)
+    valid = (row[:, None] < OH) & (col[None, :] < OW)
+    ow = col % OW
+    oh = row % OH
 
     # Compute the source coordinates
     if ALIGN_CORNERS:
@@ -127,7 +133,7 @@ def upsample_bilinear2d_kernel(
 
             # Store result
             offset_o = ((n * C + c) * OH + oh[:, None]) * OW + ow[None, :]
-            tl.store(ptr_o + offset_o, result)
+            tl.store(ptr_o + offset_o, result, mask=valid)
 
 
 def bilinear_reciprocal_scale(src_size, dst_size, align_corners, scale):
@@ -185,3 +191,68 @@ def upsample_bilinear2d(
             align_corners,
         )
     return output
+
+
+class _BilinearReverse:
+    fn = upsample_bilinear2d_kernel.fn
+    arg_names = ["seed", "point", "dx", *fn.arg_names[2:]]
+    reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("ptr_i",))
+
+    def run(self, seed, point, dx, *sizes, grid, warmup, **meta):
+        return self.reverse.run(
+            vtc.DuplicatedNoNeed.from_seed(seed),
+            vtc.Duplicated(point, dx),
+            *sizes,
+            grid=grid,
+            warmup=warmup,
+            **meta,
+        )
+
+
+_reverse = triton.autotune(
+    configs=runtime.get_tuned_config("upsample_bilinear2d"),
+    key=["N", "C", "OH", "OW"],
+    reset_to_zero=["dx"],
+)(_BilinearReverse())
+
+
+def upsample_bilinear2d_vjp(
+    grad_output,
+    output_size,
+    input_size,
+    align_corners=False,
+    scales_h=None,
+    scales_w=None,
+):
+    """Direct VJP for the FP32-opmath kernel. Scatter need not be deterministic."""
+    n, c, ih, iw = input_size
+    oh, ow = output_size
+    if grad_output.shape != (n, c, oh, ow) or min(ih, iw, oh, ow) <= 0:
+        raise ValueError("Gradient must match the output size")
+    if grad_output.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError("The forward kernel uses FP32 arithmetic")
+    point = grad_output.new_zeros(input_size, dtype=torch.float32)
+    dx = torch.zeros_like(point)
+    if dx.numel():
+        sh = bilinear_reciprocal_scale(ih, oh, align_corners, scales_h)
+        sw = bilinear_reciprocal_scale(iw, ow, align_corners, scales_w)
+        grid = lambda meta: (
+            triton.cdiv(ow, meta["BLOCK_X"]),
+            triton.cdiv(oh, meta["BLOCK_Y"]),
+        )
+        with torch_device_fn.device(point.device):
+            _reverse[grid](
+                grad_output.contiguous().float(),
+                point,
+                dx,
+                n,
+                c,
+                oh,
+                ow,
+                ih,
+                iw,
+                sh,
+                sw,
+                align_corners,
+            )
+    return dx.to(grad_output.dtype)

@@ -56,3 +56,28 @@ def test_upsample_bilinear2d(dtype, shape, scale, align_corners):
     # (fp32 ATen shows the same magnitude). reduce_dim=16 keeps ~2x headroom
     # over the observed worst-case diff so the test is not flaky on randn data.
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=16)
+
+
+@pytest.mark.upsample_bilinear2d_backward
+@pytest.mark.parametrize("corners", [True, False])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_upsample_bilinear2d_tail_vtc(corners, dtype):
+    from flag_gems.ops.upsample_bilinear2d import upsample_bilinear2d_vjp
+
+    x = torch.randn((2, 3, 7, 9), device=flag_gems.device, dtype=dtype)
+    size = (11, 13)
+    ref = x.cpu().double().requires_grad_()
+    y = flag_gems.upsample_bilinear2d(x, size, corners)
+    expected = torch.nn.functional.interpolate(
+        ref, size, mode="bilinear", align_corners=corners
+    )
+    torch.testing.assert_close(y.cpu(), expected.to(dtype))
+    seed = torch.randn_like(y)
+    before = seed.clone()
+    for g in (seed, torch.zeros_like(seed), seed):
+        dx = upsample_bilinear2d_vjp(g, size, x.shape, corners)
+        (gold,) = torch.autograd.grad(
+            expected, ref, g.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(dx.cpu(), gold.to(dtype))
+        assert torch.equal(seed, before)
