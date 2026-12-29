@@ -58,3 +58,9 @@ def _check(layout, dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_tril_inplace_tile(dtype):
     _check("tile", dtype)
+
+
+@pytest.mark.tril
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_tril_inplace_strided_tile(dtype):
+    _check("strided_tile", dtype)

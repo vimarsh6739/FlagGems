@@ -716,6 +716,9 @@ def _launch_tril_inplace_strided(
     block_n: int = 64,
     num_warps: int = 4,
     num_stages: int = 2,
+    *,
+    seed=None,
+    flat=_STRIDED_INPLACE_FLAT,
 ):
     M, N = input.shape[-2:]
     if input.numel() == 0:
@@ -741,7 +744,7 @@ def _launch_tril_inplace_strided(
     batch_strides.extend([0] * (6 - len(batch_strides)))
     stride_m, stride_n = input.stride()[-2:]
 
-    if _STRIDED_INPLACE_FLAT:
+    if flat:
         total = input.numel()
         block_size = 256
         grid = (triton.cdiv(total, block_size),)
@@ -774,8 +777,11 @@ def _launch_tril_inplace_strided(
 
     grid = (triton.cdiv(active_rows, block_m), triton.cdiv(N, block_n), batch)
     with torch_device_fn.device(input.device):
-        _tril_inplace_zero_strided_tile_kernel[grid](
+        _inplace_entry(
+            _tril_inplace_zero_strided_tile_kernel,
+            grid,
             input,
+            seed,
             int(diagonal),
             M,
             N,
@@ -1164,7 +1170,7 @@ def inplace_vjp(grad, point, diagonal=0, *, layout="tile"):
         or not torch.ops.aten.is_non_overlapping_and_dense(point)
     ):
         raise ValueError("Expected a non-overlapping dense floating matrix or batch")
-    if layout not in ("tile",):
+    if layout not in ("tile", "strided_tile"):
         raise ValueError("Unsupported in-place tril specialization")
     # The primal only stores constants. Reconstruct its exact address
     # map on private storage without reading or saving any primal values.
@@ -1174,4 +1180,11 @@ def inplace_vjp(grad, point, diagonal=0, *, layout="tile"):
         if not point.is_contiguous():
             raise ValueError("Expected a contiguous point")
         _launch_tril_inplace_contiguous(scratch, int(diagonal), seed=seed)
+
+    else:
+        if point.ndim > 8:
+            raise ValueError("At most six batch dimensions are supported")
+        _launch_tril_inplace_strided(
+            scratch, int(diagonal), seed=seed, flat=layout == "strided_flat"
+        )
     return seed
