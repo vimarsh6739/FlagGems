@@ -681,7 +681,7 @@ def prod_dim_kernel_non_inner(
     output_ptr,
     input_ptr,
     M,
-    N,
+    N: tl.constexpr,
     K,
     TILE_N: tl.constexpr,
     TILE_K: tl.constexpr,
@@ -911,7 +911,8 @@ def prod_dim_primal_vjp(grad, x, y, dim):
         primal = prod_dim_kernel_inner
         sizes = (m, n)
     else:
-        raise NotImplementedError("Expected an innermost dimension")
+        primal = prod_dim_kernel_non_inner
+        sizes = (m, n, k)
     fn = primal.jit_function
     saved = y.contiguous()
     params = dict(zip(fn.arg_names, (saved, point, *sizes)))
