@@ -449,3 +449,48 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.baddbmm_backward
+@pytest.mark.parametrize(
+    "needs",
+    [
+        (True, True, True),
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+    ],
+)
+def test_baddbmm_vtc_fp64_reference(needs):
+    def operand(shape, need):
+        data = torch.randn((*shape, 2), device=flag_gems.device)[..., 1]
+        return data.requires_grad_(need)
+
+    inputs = (
+        operand((23,), needs[0]),
+        operand((2, 41, 37), needs[-2]),
+        operand((2, 37, 23), needs[-1]),
+    )
+    refs = tuple(
+        v.detach().cpu().double().requires_grad_(v.requires_grad) for v in inputs
+    )
+    y = flag_gems.baddbmm(*inputs, alpha=0.75, beta=-0.5)
+    ref = torch.baddbmm(*refs, alpha=0.75, beta=-0.5)
+    torch.testing.assert_close(y.cpu(), ref.float(), rtol=1e-5, atol=1e-5)
+    grad = torch.randn((*y.shape, 2), device=y.device)[..., 0]
+    before = grad.clone()
+    for seed in (grad, torch.zeros_like(grad), grad):
+        got = torch.autograd.grad(
+            y, [x for x in inputs if x.requires_grad], seed, retain_graph=True
+        )
+        want = torch.autograd.grad(
+            ref,
+            [x for x in refs if x.requires_grad],
+            seed.cpu().double(),
+            retain_graph=True,
+        )
+        for dx, expected in zip(got, want):
+            torch.testing.assert_close(dx.cpu(), expected.float(), rtol=1e-5, atol=1e-5)
+    assert torch.equal(grad, before)
+    for x, r in zip(inputs, refs):
+        torch.testing.assert_close(x.cpu().double(), r)

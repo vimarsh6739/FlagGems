@@ -22,6 +22,7 @@ import triton.language as tl
 
 from flag_gems.ops.sum_to_size import sum_to_size
 from flag_gems.runtime import torch_device_fn as _baddbmm_autograd_torch_device_fn
+from flag_gems.utils.vtc_matmul import batch_vjp
 
 from .. import runtime
 from ..runtime import torch_device_fn
@@ -517,7 +518,7 @@ def baddbmm_kernel(
     beta,
     M,
     N,
-    K,
+    K: tl.constexpr,
     TILE_M: tl.constexpr,
     TILE_N: tl.constexpr,
     TILE_K: tl.constexpr,
@@ -593,8 +594,12 @@ def baddbmm_kernel(
                 mask_b = mask_k[:, None]
             else:
                 mask_b = mask_k[:, None] & mask_n[None, :]
-        a = tl.load(a_ptrs, mask=mask_a)
-        b = tl.load(b_ptrs, mask=mask_b)
+        a = tl.load(
+            a_ptrs, mask=mask_a, other=None if DIVISIBLE_M and DIVISIBLE_K else 0.0
+        )
+        b = tl.load(
+            b_ptrs, mask=mask_b, other=None if DIVISIBLE_N and DIVISIBLE_K else 0.0
+        )
         accumulator += tl.dot(a, b, allow_tf32=False)
         offs_k += TILE_K
         a_ptrs += TILE_K
@@ -611,7 +616,9 @@ def baddbmm_kernel(
         if not DIVISIBLE_N:
             mask_c &= offs_n[None, :] < N
 
-    bi = tl.load(bias_ptrs, mask=mask_c)
+    bi = tl.load(
+        bias_ptrs, mask=mask_c, other=None if DIVISIBLE_M and DIVISIBLE_N else 0.0
+    )
     out = accumulator * alpha + bi * beta
     o = out.to(bi.dtype)
     tl.store(o_ptrs, o, mask=mask_c)
@@ -703,7 +710,7 @@ class BaddbmmFunction(torch.autograd.Function):
 
 def baddbmm(bias, A, B, beta=1.0, alpha=1.0):
     logger.debug("GEMS BADDBMM")
-    return BaddbmmFunction.apply(
+    return _BaddbmmVTC.apply(
         bias,
         A,
         B,
@@ -724,3 +731,31 @@ def compute_bias_grad(grad, beta, bias):
         else (grad if grad.is_contiguous() else copy_tensor(grad))
     )
     return sum_to_size(scaled, bias.shape)
+
+
+class _BaddbmmVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, bias, a, b, beta, alpha):
+        ctx.save_for_backward(a, b, bias)
+        ctx.alpha = alpha
+        ctx.beta = beta
+        out = a.new_empty((a.shape[0], a.shape[1], b.shape[2]))
+        _baddbmm_launch(bias, a, b, beta, alpha, out)
+        return out
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        a, b, c = ctx.saved_tensors
+        needs = ctx.needs_input_grad
+        da, db, dc = batch_vjp(
+            baddbmm_kernel.jit_function,
+            grad,
+            a,
+            b,
+            (*needs[1:3], needs[0]),
+            bias=c,
+            alpha=ctx.alpha,
+            beta=ctx.beta,
+        )
+        return dc, da, db, None, None
