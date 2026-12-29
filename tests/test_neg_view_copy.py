@@ -388,7 +388,7 @@ def test_neg_view_copy_rejects_non_tensor():
 
 
 @pytest.mark.neg_view_copy
-@pytest.mark.parametrize("layout", ["dense"])
+@pytest.mark.parametrize("layout", ["dense", "transposed", "broadcast"])
 def test_neg_view_copy_vtc_layout(layout):
     x = torch.randn((37, 53), device=flag_gems.device)
     if layout == "transposed":

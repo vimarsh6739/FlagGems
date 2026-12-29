@@ -235,7 +235,7 @@ def _flat_block(dtype):
     return 1 << (elements.bit_length() - 1)
 
 
-def _launch_strided(src, dst, numel):
+def _launch_strided(src, dst, numel, *, reverse=False):
     dims = _joint_collapse(src.shape, src.stride(), dst.stride())
     if len(dims) > _MAX_RANK:
         raise RuntimeError(
@@ -251,7 +251,9 @@ def _launch_strided(src, dst, numel):
         out_strides[k] = outs
 
     grid = ((numel + _STRIDED_BLOCK - 1) // _STRIDED_BLOCK,)
-    _neg_strided_kernel[grid](
+    return _launch(
+        _neg_strided_kernel,
+        grid,
         src,
         dst,
         numel,
@@ -281,11 +283,12 @@ def _launch_strided(src, dst, numel):
         out_strides[7],
         IS_FLOAT=1 if src.dtype.is_floating_point else 0,
         BLOCK=_STRIDED_BLOCK,
+        reverse=reverse,
         num_warps=2,
     )
 
 
-def _flat(kernel, grid, src, dst, *args, reverse=False, **opts):
+def _launch(kernel, grid, src, dst, *args, reverse=False, **opts):
     if reverse:
         return linear_vjp(kernel, grid, dst, src, *args, **opts)
     kernel[grid](src, dst, *args, **opts)
@@ -301,7 +304,7 @@ def _negate(src, dst, *, reverse=False, strided=False):
         block, warps = _flat_launch(src.dtype)
         even = numel % block == 0
         grid = ((numel + block - 1) // block,)
-        return _flat(
+        return _launch(
             _neg_flat_kernel,
             grid,
             src,
@@ -315,8 +318,7 @@ def _negate(src, dst, *, reverse=False, strided=False):
             num_warps=warps,
         )
     else:
-        _launch_strided(src, dst, numel)
-    return dst
+        return _launch_strided(src, dst, numel, reverse=reverse)
 
 
 class _NegViewCopy(torch.autograd.Function):
@@ -330,15 +332,18 @@ class _NegViewCopy(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
-        if ctx.strided:
-            out = torch.empty(
-                grad_out.shape, dtype=grad_out.dtype, device=grad_out.device
-            )
-            return _negate(grad_out, out)
+        # The gradient belongs to the logical input. Use independent
+        # contiguous elements even for an expanded view. The view's
+        # autograd node handles its own storage aliases.
         point = grad_out.new_zeros(grad_out.shape)
         if not point.numel():
             return point
-        return _negate(point, grad_out.resolve_neg().contiguous(), reverse=True)
+        return _negate(
+            point,
+            grad_out.resolve_neg().contiguous(),
+            reverse=True,
+            strided=ctx.strided,
+        )
 
 
 def _neg_view_copy(self: torch.Tensor, *, out: torch.Tensor = None) -> torch.Tensor:
