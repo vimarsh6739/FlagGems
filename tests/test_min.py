@@ -338,3 +338,23 @@ def test_min_backward_grid_stride_and_large_grid_limit(monkeypatch):
     (grad,) = torch.autograd.grad(flag_gems.min(inp), inp)
     (ref_grad,) = torch.autograd.grad(torch.min(ref_inp), ref_inp)
     torch.testing.assert_close(grad, ref_grad, rtol=0, atol=0)
+
+
+@pytest.mark.min_backward
+@pytest.mark.parametrize("fill", [0.0, float("inf")])
+def test_vtc_min_single_ties(fill):
+    x = torch.full((73,), fill, device=flag_gems.device)
+    if fill == 0.0 or fill != fill:
+        x.zero_()
+        x[0] = x[1] = x[-1] = -32.0 if fill == 0.0 else fill
+    x.requires_grad_()
+    point = x.detach().cpu().double().requires_grad_()
+    out = flag_gems.min(x)
+    ref = point.min()
+    torch.testing.assert_close(out.cpu(), ref.float(), equal_nan=True)
+    seed = out.new_tensor(-3.75)
+    for dy in (seed, torch.zeros_like(seed), seed):
+        (grad,) = torch.autograd.grad(out, x, dy, retain_graph=True)
+        (gold,) = torch.autograd.grad(ref, point, dy.double().cpu(), retain_graph=True)
+        torch.testing.assert_close(grad.cpu(), gold.float())
+    torch.testing.assert_close(x.cpu(), point.float(), equal_nan=True)

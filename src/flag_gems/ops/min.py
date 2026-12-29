@@ -26,6 +26,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.limits import get_dtype_max
+from flag_gems.utils.vtc_extrema import flat_extremum, flat_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,8 @@ def min_kernel_1(
     mid,
     M,
     BLOCK_SIZE: tl.constexpr,
+    multiplicity=None,
+    peaks=None,
 ):
     pid = ext.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -46,7 +49,19 @@ def min_kernel_1(
     mask = offset < M
     max_value = get_dtype_max(inp.type.element_ty)
     inp_val = tl.load(inp_ptrs, mask=mask, other=max_value)
-    min_val = tl.min(inp_val)
+    if (
+        inp.type.element_ty.is_floating()
+        and inp.type.element_ty.primitive_bitwidth >= 16
+    ):
+        min_val, count, total, peak = flat_extremum(
+            inp_val, mask, None, None, offset, False
+        )
+        if multiplicity is not None:
+            tl.store(multiplicity + pid, count)
+            tl.store(peaks + pid, peak)
+            min_val = total
+    else:
+        min_val = tl.min(inp_val)
     mid_ptr = mid + pid
     tl.store(mid_ptr, min_val)
 
@@ -124,7 +139,7 @@ def min(inp):
     if runtime.device.vendor_name == "nvidia" and M <= 4096:
         out = torch.empty([], dtype=inp.dtype, device=inp.device)
         with torch_device_fn.device(inp.device):
-            min_kernel_1[(1,)](inp, out, M, triton.next_power_of_2(M))
+            min_kernel_1[(1,)](inp, out, M, triton.next_power_of_2(M), None, None)
         return out
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
     mid_size = triton.cdiv(M, block_size)
@@ -135,7 +150,7 @@ def min(inp):
     out = torch.empty([], dtype=dtype, device=inp.device)
 
     with torch_device_fn.device(inp.device):
-        min_kernel_1[(mid_size, 1, 1)](inp, mid, M, block_size)
+        min_kernel_1[(mid_size, 1, 1)](inp, mid, M, block_size, None, None)
         min_kernel_2[(1, 1, 1)](mid, out, mid_size, block_mid)
     return out
 
@@ -583,6 +598,8 @@ def _dim_plan(shape, dim):
 
 
 def _min_backward_global(grad_output, inp, result):
+    if runtime.device.vendor_name == "nvidia" and inp.numel() <= 4096:
+        return flat_vjp(min_kernel_1, inp, result, grad_output)
     """Adjoint of the global reduction: `evenly_distribute_backward`."""
     n_elements = inp.numel()
     out = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
