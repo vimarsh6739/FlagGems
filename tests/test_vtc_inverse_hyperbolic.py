@@ -132,3 +132,17 @@ def test_vtc_arccosh_flat_capped_grid(monkeypatch):
     monkeypatch.setattr(m, "_MAX_GRID", 2)
     _check("arccosh_flat", torch.float32, (48, 256))
     _check("arccosh_flat", torch.float16, (49, 257))
+
+
+@pytest.mark.arccosh_
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_arccosh_strided(dtype):
+    _check("arccosh_strided", dtype)
+
+
+@pytest.mark.arccosh_
+def test_vtc_arccosh_strided_capped_grid(monkeypatch):
+    m = import_module("flag_gems.ops.arccosh_")
+    monkeypatch.setattr(m, "_MAX_GRID", 2)
+    _check("arccosh_strided", torch.float32, (48, 256))
+    _check("arccosh_strided", torch.float16, (49, 257))

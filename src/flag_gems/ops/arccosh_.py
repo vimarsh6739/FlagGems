@@ -161,13 +161,14 @@ def _arccosh_strided(
     RANK: tl.constexpr,
     FAST: tl.constexpr,
     BLOCK: tl.constexpr,
+    STEPS: tl.constexpr,
 ):
     pid = tl.program_id(0)
     step = tl.num_programs(0) * BLOCK
     arange = tl.arange(0, BLOCK)
     base = pid * BLOCK
-    while base < n:
-        idx = base + arange
+    for k in range(STEPS):
+        idx = base + k * step + arange
         mask = idx < n
         rem = idx
         off = tl.zeros([BLOCK], dtype=tl.int32)
@@ -204,7 +205,6 @@ def _arccosh_strided(
         x = tl.load(ptr + off, mask=mask, other=1.0)
         y = _acosh_vec(x, FAST)
         tl.store(ptr + off, y.to(ptr.dtype.element_ty), mask=mask)
-        base += step
 
 
 # ---------------------------------------------------------------------------
@@ -313,7 +313,7 @@ def _launch_flat(t, n):
     )(t, n)
 
 
-def _launch_strided(t, spec):
+def _launch_strided(t, spec, shadow=None):
     n = t.numel()
     shapes = [1] * _MAX_RANK
     strides = [0] * _MAX_RANK
@@ -321,8 +321,13 @@ def _launch_strided(t, spec):
         shapes[k] = s
         strides[k] = st
     grid = (min(triton.cdiv(n, _BLOCK), _MAX_GRID),)
-    _arccosh_strided[grid](
-        t,
+    kernel = _arccosh_strided
+    point = t
+    if shadow is not None:
+        kernel = vtc.autodiff(kernel, fast_math=True, strong_zero=True)
+        point = vtc.Duplicated(t, shadow)
+    kernel[grid](
+        point,
         n,
         shapes[0],
         shapes[1],
@@ -340,6 +345,7 @@ def _launch_strided(t, spec):
         strides[5],
         strides[6],
         strides[7],
+        STEPS=triton.cdiv(n, grid[0] * _BLOCK),
         RANK=len(spec),
         FAST=(t.element_size() <= 2),
         BLOCK=_BLOCK,
@@ -410,4 +416,16 @@ def flat_vjp(grad, x):
             reverse[grid](
                 vtc.Duplicated(point, dx), x.numel(), *consts, num_warps=_NUM_WARPS
             )
+    return dx
+
+
+def strided_vjp(grad, x):
+    """Reverse the packed dimension/stride map on a non-overlapping view."""
+    spec = _collapse(x.shape, x.stride())
+    if len(spec) > _MAX_RANK:
+        raise ValueError("Use the rank-generic launch above the rank cap")
+    point, dx = _buffers(grad, x)
+    if x.numel():
+        with torch_device_fn.device(x.device):
+            _launch_strided(point, spec, dx)
     return dx
