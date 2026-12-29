@@ -72,6 +72,7 @@ def part_min_kernel(
     n_elements,
     BLOCK_SIZE: tl.constexpr,
     USE_OUT_INDICES: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     """Publishes the max (and its rightmost index) of one contiguous part.
 
@@ -82,30 +83,41 @@ def part_min_kernel(
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offset < n_elements
 
-    max_value = get_dtype_max(inp.type.element_ty)
-    safe = tl.minimum(offset, n_elements - 1)
-    inp_vals = tl.load(inp + safe)
-    inp_vals = tl.where(mask, inp_vals, max_value)
-    if (
-        tl.constexpr(inp_vals.dtype.is_int64())
-        or tl.constexpr(inp_vals.dtype.is_uint64())
-    ) or tl.constexpr(inp_vals.dtype.is_fp64()):
-        inp_vals = inp_vals
-    elif tl.constexpr(inp_vals.dtype.is_int()):
-        inp_vals = inp_vals.to(tl.int32)
+    if REUSE_INDEX:
+        selected = tl.load(partial_min_indices + pid)
     else:
-        inp_vals = inp_vals.to(tl.float32)
-    if tl.constexpr(USE_OUT_INDICES):
-        in_indices_vals = tl.load(in_indices + safe)
-        in_indices_vals = tl.where(mask, in_indices_vals, -1)
-    else:
-        in_indices_vals = offset
+        max_value = get_dtype_max(inp.type.element_ty)
+        safe = tl.minimum(offset, n_elements - 1)
+        inp_vals = tl.load(inp + safe)
+        if tl.constexpr(inp_vals.dtype.is_floating()):
+            inp_vals = tl.where(mask, inp_vals, float("inf"))
+        else:
+            inp_vals = tl.where(mask, inp_vals, max_value)
+        if (
+            tl.constexpr(inp_vals.dtype.is_int64())
+            or tl.constexpr(inp_vals.dtype.is_uint64())
+        ) or tl.constexpr(inp_vals.dtype.is_fp64()):
+            inp_vals = inp_vals
+        elif tl.constexpr(inp_vals.dtype.is_int()):
+            inp_vals = inp_vals.to(tl.int32)
+        else:
+            inp_vals = inp_vals.to(tl.float32)
+        if tl.constexpr(USE_OUT_INDICES):
+            in_indices_vals = tl.load(in_indices + safe)
+            in_indices_vals = tl.where(mask, in_indices_vals, -1)
+        else:
+            in_indices_vals = tl.where(mask, offset, -1)
 
-    part_min_via_min, part_min_indices_via_min = part_min_with_index(
-        inp_vals, in_indices_vals
-    )
-    tl.store(partial_min + pid, part_min_via_min)
-    tl.store(partial_min_indices + pid, part_min_indices_via_min)
+        part_min_via_min, part_min_indices_via_min = part_min_with_index(
+            inp_vals, in_indices_vals
+        )
+        selected = part_min_indices_via_min
+        tl.store(partial_min_indices + pid, selected)
+    if REUSE_INDEX or not USE_OUT_INDICES:
+        value = tl.load(inp + (selected))
+        tl.store(partial_min + pid, value)
+    else:
+        tl.store(partial_min + pid, part_min_via_min)
 
 
 @libentry()
