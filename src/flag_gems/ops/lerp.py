@@ -97,9 +97,9 @@ def lerp_backward(grad_output, input, end, weight):
             (True, True, False),
         )
 
-    grad_input = grad_output * (1 - weight)
-    grad_end = grad_output * weight
-    return grad_input, grad_end, None
+    return _lerp_vjp(
+        lerp_scalar_kernel_tail, grad_output, input, end, weight, (True, True, False)
+    )
 
 
 class LerpTensorOpFunction(torch.autograd.Function):
@@ -126,9 +126,7 @@ class LerpScalarOpFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         input, end = ctx.saved_tensors
-        if ctx.weight >= 0.5:
-            return lerp_backward(grad_output, input, end, ctx.weight)
-        fn = lerp_scalar_kernel_head
+        fn = lerp_scalar_kernel_head if ctx.weight < 0.5 else lerp_scalar_kernel_tail
         return _lerp_vjp(fn, grad_output, input, end, ctx.weight, ctx.needs_input_grad)
 
 

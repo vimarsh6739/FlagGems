@@ -193,7 +193,7 @@ def test_lerp_scalar_backward(shape, dtype):
 
 
 @pytest.mark.lerp_backward
-@pytest.mark.parametrize("mode", ["tensor", "head"])
+@pytest.mark.parametrize("mode", ["tensor", "head", "tail"])
 @pytest.mark.parametrize("active", ["all", "input", "end"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_lerp(mode, active, dtype):
