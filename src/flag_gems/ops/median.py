@@ -160,37 +160,43 @@ def median_small_flat_kernel(
     value,
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
+    saved=None,
 ):
-    offsets = tl.arange(0, BLOCK)
-    valid = offsets < WIDTH
-
-    if inp.dtype.element_ty.is_floating():
-        high = float("inf")
-    elif inp.dtype.element_ty is tl.int1:
-        high = True
+    if saved is not None:
+        median_value = tl.load(saved)
     else:
-        high = _get_iinfo_val(inp.dtype.element_ty, return_max=True)
+        offsets = tl.arange(0, BLOCK)
+        valid = offsets < WIDTH
 
-    data = tl.load(inp + offsets, mask=valid, other=high)
-    sortable = data
+        if inp.dtype.element_ty.is_floating():
+            high = float("inf")
+        elif inp.dtype.element_ty is tl.int1:
+            high = True
+        else:
+            high = _get_iinfo_val(inp.dtype.element_ty, return_max=True)
+
+        data = tl.load(inp + offsets, mask=valid, other=high)
+        sortable = data
+
+        if inp.dtype.element_ty.is_floating():
+            nan_mask = valid & (data != data)
+            sortable = tl.where(nan_mask, high, data)
+
+        ordered = tl.sort(sortable, descending=False)
+        rank = (WIDTH - 1) // 2
+        median_value = tl.sum(
+            tl.where(offsets == rank, ordered, tl.zeros_like(ordered)), axis=0
+        )
+
+        if inp.dtype.element_ty.is_floating():
+            nan_i32 = nan_mask.to(tl.int32)
+            has_nan = tl.max(nan_i32, axis=0) != 0
+            first_nan = tl.argmax(nan_i32, axis=0)
+            nan_value = tl.load(inp + first_nan, mask=has_nan, other=0.0)
+            median_value = tl.where(has_nan, nan_value, median_value)
 
     if inp.dtype.element_ty.is_floating():
-        nan_mask = valid & (data != data)
-        sortable = tl.where(nan_mask, high, data)
-
-    ordered = tl.sort(sortable, descending=False)
-    rank = (WIDTH - 1) // 2
-    median_value = tl.sum(
-        tl.where(offsets == rank, ordered, tl.zeros_like(ordered)), axis=0
-    )
-
-    if inp.dtype.element_ty.is_floating():
-        nan_i32 = nan_mask.to(tl.int32)
-        has_nan = tl.max(nan_i32, axis=0) != 0
-        first_nan = tl.argmax(nan_i32, axis=0)
-        nan_value = tl.load(inp + first_nan, mask=has_nan, other=0.0)
-        median_value = tl.where(has_nan, nan_value, median_value)
-
+        median_value = _median_representative(inp, median_value, WIDTH, BLOCK)
     tl.store(value, median_value)
 
 
@@ -1691,7 +1697,10 @@ def median_global_vjp(grad, x, value, *, entry=None):
         point = vtc.Duplicated(x, dx)
         selected = vtc.Const(value)
         out = vtc.DuplicatedNoNeed.from_seed(grad)
-        reverse[(1,)](point, out, None, n, block, False, True, selected)
+        if entry is median_small_flat_kernel:
+            reverse[(1,)](point, out, n, block, selected)
+        else:
+            reverse[(1,)](point, out, None, n, block, False, True, selected)
     return dx
 
 

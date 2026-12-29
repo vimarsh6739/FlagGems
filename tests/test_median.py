@@ -2138,7 +2138,12 @@ def test_median_backward_dim_non_contiguous(dtype, keepdim):
 @pytest.mark.median_backward
 @pytest.mark.parametrize(
     "dtype,direct",
-    [(torch.float32, False), (torch.float16, False), (torch.float64, False)],
+    [
+        (torch.float32, False),
+        (torch.float16, False),
+        (torch.float64, False),
+        (torch.float32, True),
+    ],
 )
 @pytest.mark.parametrize(
     "data",
