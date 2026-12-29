@@ -465,7 +465,7 @@ def mm_kernel_syrk(
     A,
     C,
     M,
-    K,
+    K: tl.constexpr,
     stride_am,
     stride_ak,
     stride_cm,
@@ -732,3 +732,30 @@ def mm_primal_vjp(grad_output, a, b, needs_input_grad=(True, True)):
     return tuple(
         g.to(p.dtype) if g is not None else None for p, g in zip((a, b), grads)
     )
+
+
+def syrk_primal_vjp(grad_output, a):
+    """One active argument for the real map A -> mm(A,A.T)."""
+    m, k = a.shape
+    if grad_output.shape != (m, m) or not a.is_floating_point():
+        raise ValueError("Expected a square seed for a real symmetric product")
+    x = a.resolve_neg().contiguous().to(torch.float32)
+    seed = grad_output.resolve_neg().contiguous().to(torch.float32)
+    dx = torch.zeros_like(x)
+    if m and k:
+        block = 32
+        rows = triton.cdiv(m, block)
+        grid = (rows * (rows + 1) // 2,)
+        fn = mm_kernel_syrk.jit_function
+        with torch_device_fn.device(a.device):
+            vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("A",))[grid](
+                vtc.Duplicated(x, dx),
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                m,
+                k,
+                *x.stride(),
+                *seed.stride(),
+                BLOCK_M=block,
+                BLOCK_K=32,
+            )
+    return dx.to(a.dtype)

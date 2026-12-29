@@ -1164,3 +1164,23 @@ def test_mm_vtc_activities(needs):
         and torch.equal(x.cpu().double(), a)
         and torch.equal(y.cpu().double(), b)
     )
+
+
+@pytest.mark.mm
+def test_syrk_vtc_asymmetric_seed():
+    from flag_gems.ops.mm import syrk_primal_vjp
+
+    x = torch.randn((67, 43), device=flag_gems.device)
+    ref = x.cpu().double().requires_grad_()
+    out = flag_gems.mm(x, x.t())
+    expected = ref @ ref.t()
+    torch.testing.assert_close(out.cpu(), expected.float(), rtol=1e-5, atol=1e-5)
+    g = torch.randn_like(out)
+    before = g.clone()
+    for seed in (g, torch.zeros_like(g), g):
+        dx = syrk_primal_vjp(seed, x)
+        (want,) = torch.autograd.grad(
+            expected, ref, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(dx.cpu(), want.float(), rtol=1e-5, atol=1e-5)
+    assert torch.equal(g, before) and torch.equal(x.cpu().double(), ref)
