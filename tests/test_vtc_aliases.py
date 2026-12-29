@@ -86,3 +86,12 @@ def test_vtc_absolute_complex():
         lambda a: torch.view_as_complex(a).abs(),
         lambda g: torch.view_as_real(m.complex_vjp(g, z, y)),
     )
+
+
+@pytest.mark.relu6
+def test_vtc_relu6():
+    m = import_module("flag_gems.ops.relu6")
+    x = sample(23, 53)
+    assert m.relu6(x.new_tensor([float("nan")])).item() == 0.0
+    y = m.relu6(x)
+    check((x,), y, torch.nn.functional.relu6, lambda g: m.primal_vjp(g, x))

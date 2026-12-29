@@ -32,8 +32,8 @@ def relu6_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     mask = offsets < n_elements
 
     x = tl.load(x_ptr + offsets, mask=mask)
-    y = tl.maximum(x, 0)
-    y = tl.minimum(y, 6)
+    # At both bounds the derivative belongs to the constant branch.
+    y = tl.where(x > 0, tl.where(x >= 6, 6, x), 0)
     tl.store(out_ptr + offsets, y, mask=mask)
 
 
@@ -57,3 +57,9 @@ def relu6(*args, **kwargs):
     with torch_device_fn.device(x_contig.device):
         relu6_kernel[grid](x_contig, out, n_elements, BLOCK_SIZE=1024)
     return out
+
+
+def primal_vjp(grad, x):
+    from flag_gems.utils.vtc_experimental import unary_vjp
+
+    return unary_vjp(relu6_kernel, grad, x)
