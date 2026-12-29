@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import libentry
+from flag_gems.utils.vtc_linear import tuned_linear_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +194,8 @@ def _col2im_impl(
     dilation: List[int],
     padding: List[int],
     stride: List[int],
+    *,
+    seed=None,
 ) -> torch.Tensor:
     """
     Combines an array of sliding local blocks into a large containing tensor.
@@ -256,14 +259,18 @@ def _col2im_impl(
     input = input.contiguous()
 
     # Allocate output
-    output = torch.empty(
-        (batch_size, channels, out_h, out_w),
-        device=input.device,
-        dtype=input.dtype,
+    output = (
+        seed.contiguous()
+        if seed is not None
+        else torch.empty(
+            (batch_size, channels, out_h, out_w),
+            device=input.device,
+            dtype=input.dtype,
+        )
     )
 
     if output.numel() == 0:
-        return output
+        return input if seed is not None else output
 
     # Launch kernel
     grid = lambda meta: (
@@ -271,9 +278,7 @@ def _col2im_impl(
         triton.cdiv(out_h, meta["BLOCK_H"]) * triton.cdiv(out_w, meta["BLOCK_W"]),
     )
 
-    col2im_kernel[grid](
-        input,
-        output,
+    args = (
         # Input strides
         input.stride(0),
         input.stride(1),
@@ -301,6 +306,9 @@ def _col2im_impl(
         dilation_w,
     )
 
+    if seed is not None:
+        return tuned_linear_vjp(col2im_kernel, grid, input, output, *args)
+    col2im_kernel[grid](input, output, *args)
     return output
 
 
@@ -310,7 +318,7 @@ class Col2ImFunction(torch.autograd.Function):
         # The VJP never reads the forward input, only its shape and dtype, so a
         # meta placeholder avoids both saving the tensor and the spurious
         # in-place-version error that save_for_backward(input) would introduce.
-        ctx.saved_meta = torch.empty(input.shape, dtype=input.dtype, device="meta")
+        ctx.input_shape = tuple(input.shape)
         ctx.bwd_args = (output_size, kernel_size, dilation, padding, stride)
         return _col2im_impl(input, output_size, kernel_size, dilation, padding, stride)
 
@@ -318,11 +326,10 @@ class Col2ImFunction(torch.autograd.Function):
     def backward(ctx, grad_output):
         # ``aten::col2im`` has no standalone backward operator, so the gradient
         # runs a Triton kernel from ``flag_gems.ops.col2im_backward``.
-        from flag_gems.ops.col2im_backward import col2im_backward
-
-        return (col2im_backward(grad_output, ctx.saved_meta, *ctx.bwd_args),) + (
-            None,
-        ) * 5
+        # The gather is linear. Its input need not be saved.
+        point = grad_output.new_zeros(ctx.input_shape)
+        dx = _col2im_impl(point, *ctx.bwd_args, seed=grad_output.resolve_neg())
+        return (dx,) + (None,) * 5
 
 
 def col2im(

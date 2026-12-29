@@ -130,3 +130,25 @@ def test_col2im_backward_expanded_grad(dtype):
     )
     (ref_in_grad,) = torch.autograd.grad(ref_out, ref_inp, to_reference(out_grad))
     gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=1)
+
+
+@pytest.mark.col2im_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_col2im_vtc_windows(dtype):
+    # Both tile extents cross the smallest available tuning choice.
+    shape = (2, 54, 187)
+    x = torch.randn(shape, device=flag_gems.device, dtype=dtype, requires_grad=True)
+    args = ([11, 17], [3, 3], [1, 1], [1, 1], [1, 1])
+    ref = x.detach().cpu().double().requires_grad_()
+    out = flag_gems.col2im(x, *args)
+    gold = torch.ops.aten.col2im(ref, *args)
+    torch.testing.assert_close(out.cpu(), gold.to(dtype))
+    g = torch.randn((*out.shape, 2), device=x.device, dtype=x.dtype)[..., 1]
+    before = g.clone()
+    for seed in (g, torch.zeros_like(g), g):
+        (actual,) = torch.autograd.grad(out, x, seed, retain_graph=True)
+        (expected,) = torch.autograd.grad(
+            gold, ref, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(actual.cpu(), expected.to(dtype))
+    assert torch.equal(g, before)
