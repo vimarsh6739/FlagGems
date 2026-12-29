@@ -94,10 +94,10 @@ def rrelu_train_kernel(
     x3 = tl.load(x_ptr + off_3, mask=off_3 < n_elements, other=0.0)
 
     # RReLU: out = x for x >= 0, otherwise x * u where u ~ U(lower, upper).
-    y0 = tl.where(x0 >= 0, x0, x0 * (lower_f + u0 * (upper_f - lower_f)))
-    y1 = tl.where(x1 >= 0, x1, x1 * (lower_f + u1 * (upper_f - lower_f)))
-    y2 = tl.where(x2 >= 0, x2, x2 * (lower_f + u2 * (upper_f - lower_f)))
-    y3 = tl.where(x3 >= 0, x3, x3 * (lower_f + u3 * (upper_f - lower_f)))
+    y0 = tl.where(x0 > 0, x0, x0 * (lower_f + u0 * (upper_f - lower_f)))
+    y1 = tl.where(x1 > 0, x1, x1 * (lower_f + u1 * (upper_f - lower_f)))
+    y2 = tl.where(x2 > 0, x2, x2 * (lower_f + u2 * (upper_f - lower_f)))
+    y3 = tl.where(x3 > 0, x3, x3 * (lower_f + u3 * (upper_f - lower_f)))
 
     tl.store(out_ptr + off_0, y0, mask=off_0 < n_elements)
     tl.store(out_ptr + off_1, y1, mask=off_1 < n_elements)
@@ -181,5 +181,30 @@ def eval_vjp(grad, x, lower, upper):
                 float(upper),
                 BLOCK_SIZE=EVAL_BLOCK_SIZE,
                 num_warps=EVAL_NUM_WARPS,
+            )
+    return dx
+
+
+def train_vjp(grad, x, lower, upper, seed, offset):
+    """Use the existing Philox launch arguments without an extra noise array."""
+    if grad.shape != x.shape or grad.dtype != x.dtype or grad.device != x.device:
+        raise ValueError("Expected matching seed and point")
+    point = x.resolve_neg().contiguous()
+    dx = torch.zeros_like(point)
+    n = x.numel()
+    if n:
+        with torch_device_fn.device(x.device):
+            reverse = vtc.autodiff(
+                rrelu_train_kernel, fast_math=True, zeroed_grad_args=("x_ptr",)
+            )
+            reverse[(triton.cdiv(n, 4096),)](
+                vtc.Duplicated(point, dx),
+                vtc.DuplicatedNoNeed.from_seed(grad.resolve_neg().contiguous()),
+                n,
+                float(lower),
+                float(upper),
+                seed,
+                offset,
+                BLOCK=1024,
             )
     return dx
