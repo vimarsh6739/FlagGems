@@ -99,10 +99,15 @@ def rem_ts(x, y, PORTABLE: tl.constexpr):
     return _remainder(x, y, PORTABLE)
 
 
-@pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "DEFAULT")])
+@_ordinary
+@pointwise_dynamic(
+    is_tensor=[False, True, False],
+    dtypes=[None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "DEFAULT")],
+)
 @triton.jit
-def rem_st(x, y):
-    return _remainder(x, y)
+def rem_st(x, y, PORTABLE: tl.constexpr):
+    return _remainder(x, y, PORTABLE)
 
 
 def _reverse(fn, g, x, y, needs):
@@ -136,7 +141,10 @@ class RemainderFunction(torch.autograd.Function):
     def forward(ctx, self, other):
         ctx.other_is_tensor = isinstance(other, torch.Tensor)
         ctx.self_is_tensor = isinstance(self, torch.Tensor)
-        if ctx.other_is_tensor:
+        if not ctx.self_is_tensor:
+            ctx.dividend = self
+            ctx.save_for_backward(other)
+        elif ctx.other_is_tensor:
             ctx.save_for_backward(self, other)
         else:
             ctx.divisor = other
@@ -145,6 +153,14 @@ class RemainderFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
+        if not ctx.self_is_tensor:
+            return _reverse(
+                rem_st,
+                grad_output,
+                ctx.dividend,
+                ctx.saved_tensors[0],
+                ctx.needs_input_grad,
+            )
         if not ctx.other_is_tensor:
             return _reverse(
                 rem_ts,
@@ -158,10 +174,9 @@ class RemainderFunction(torch.autograd.Function):
 
 def remainder(A, B):
     logger.debug("GEMS REMAINDER")
-    if (
-        torch.is_grad_enabled()
-        and isinstance(A, torch.Tensor)
-        and (A.requires_grad or (isinstance(B, torch.Tensor) and B.requires_grad))
+    if torch.is_grad_enabled() and (
+        (isinstance(A, torch.Tensor) and A.requires_grad)
+        or (isinstance(B, torch.Tensor) and B.requires_grad)
     ):
         return RemainderFunction.apply(A, B)
     return _remainder_impl(A, B)

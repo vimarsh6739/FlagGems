@@ -449,7 +449,7 @@ def test_evas_remainder_wide_integer(monkeypatch, capturing):
 
 
 @pytest.mark.remainder_backward
-@pytest.mark.parametrize("form", ["tt", "ts"])
+@pytest.mark.parametrize("form", ["tt", "ts", "st"])
 def test_vtc_remainder(form):
     a = torch.tensor(
         [0.7, -0.7, 0.0, 1.0, -1.0, 2.0, -3.0, 4.0],
