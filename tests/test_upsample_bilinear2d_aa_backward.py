@@ -123,3 +123,24 @@ def test_upsample_bilinear2d_aa_backward(
         atol = 2e-2
 
     utils.gems_assert_close(res_out, ref_out, dtype, atol=atol)
+
+
+@pytest.mark.parametrize("size", [(13, 17)])
+@pytest.mark.parametrize("align", [False, True])
+def test_vtc_resample(size, align):
+    torch.manual_seed(137)
+    x = torch.randn(2, 3, 7, 9, device=flag_gems.device)
+    a = x.cpu().double().requires_grad_()
+    z = torch.nn.functional.interpolate(
+        a, size=size, mode="bilinear", align_corners=align, antialias=True
+    )
+    y = flag_gems._upsample_bilinear2d_aa(x, size, align)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=5e-6, atol=8e-6)
+    g = torch.randn(*y.shape, 2, device=x.device)[..., 1]
+    old = g.clone()
+    for seed in (g, torch.zeros_like(g), g):
+        ref = torch.autograd.grad(z, a, seed.cpu().double(), retain_graph=True)[0]
+        got = flag_gems._upsample_bilinear2d_aa_backward(seed, size, x.shape, align)
+        torch.testing.assert_close(got.cpu(), ref.float(), rtol=6e-6, atol=8e-6)
+    assert torch.equal(g, old)
+    assert torch.equal(x.cpu(), a.detach().float())

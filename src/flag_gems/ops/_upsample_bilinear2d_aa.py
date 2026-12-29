@@ -45,10 +45,10 @@ _ENFLAME = tl.constexpr(device.vendor_name == "enflame")
 def upsample_bilinear2d_aa_kernel(
     ptr_o,
     ptr_i,
-    N,
-    C,
-    OH,
-    OW,
+    N: tl.constexpr,
+    C: tl.constexpr,
+    OH: tl.constexpr,
+    OW: tl.constexpr,
     IH,
     IW,
     reciprocal_scale_h,
@@ -77,13 +77,16 @@ def upsample_bilinear2d_aa_kernel(
     oh_limit = OH + zero64
     ow_limit = OW + zero64
     tiles_x = (ow_limit + BLOCK_X - 1) // BLOCK_X
-    num_tiles = tiles_x * ((oh_limit + BLOCK_Y - 1) // BLOCK_Y)
+    # A fixed trip count covers the capped grid. The last pass can
+    # include extra programs, already masked by the output height.
+    passes: tl.constexpr = tl.cdiv(tl.cdiv(OH, BLOCK_Y) * tl.cdiv(OW, BLOCK_X), 65535)
 
     # Bilinear interpolation uses 2x2 support window when upsampling
     support_w = 1.0
     support_h = 1.0
 
-    for tile in range(pid, num_tiles, stride):
+    for step in range(passes):
+        tile = pid + step * stride
         tile_x = tile % tiles_x
         tile_y = tile // tiles_x
         oh = tile_y * BLOCK_Y + tl.arange(0, BLOCK_Y)

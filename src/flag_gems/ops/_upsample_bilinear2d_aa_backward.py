@@ -22,6 +22,13 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops._upsample_bilinear2d_aa import (
+    _MAX_GRID_X,
+    bilinear_scale_params,
+    upsample_bilinear2d_aa_kernel,
+)
+from flag_gems.utils.vtc_resize import resize_vjp
+
 logger = logging.getLogger(__name__)
 
 _WEIGHT_CACHE_MAX_ENTRIES = 128
@@ -515,6 +522,41 @@ def _upsample_bilinear2d_aa_backward(
     NC = N * C
     if NC == 0 or H_in == 0 or W_in == 0 or H_out == 0 or W_out == 0:
         return grad_output.new_zeros(input_size)
+
+    shape = (N, C, H_in, W_in)
+    sh, nh, dh, eh = bilinear_scale_params(H_in, H_out, align_corners, scales_h)
+    sw, nw, dw, ew = bilinear_scale_params(W_in, W_out, align_corners, scales_w)
+
+    def grid(meta):
+        return (
+            min(
+                triton.cdiv(W_out, meta["BLOCK_X"])
+                * triton.cdiv(H_out, meta["BLOCK_Y"]),
+                _MAX_GRID_X,
+            ),
+        )
+
+    if sh < 1.0 and sw < 1.0:
+        return resize_vjp(
+            upsample_bilinear2d_aa_kernel,
+            grid,
+            grad_output,
+            shape,
+            N,
+            C,
+            H_out,
+            W_out,
+            H_in,
+            W_in,
+            sh,
+            sw,
+            nh,
+            dh,
+            nw,
+            dw,
+            eh,
+            ew,
+        )
 
     if _should_use_gemm_path(
         grad_output.device.type, NC, H_in, W_in, H_out, W_out, align_corners
