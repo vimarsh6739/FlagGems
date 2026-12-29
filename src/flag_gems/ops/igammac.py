@@ -16,6 +16,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 import flag_gems
 from flag_gems.runtime import torch_device_fn
@@ -63,6 +64,7 @@ def igammac_kernel(
     ASYM_K: tl.constexpr,
     ASYM_N: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    REVERSE: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
     block_start = pid * BLOCK_SIZE
@@ -133,30 +135,43 @@ def igammac_kernel(
     # that flips the sign of log(1+s)-s for tiny |s|, plus any fp64 log1p
     # backend issue.
     sigma = (x_f - a_f) / a_f
-    lam = x_f / a_f
-    if COMPUTE_DTYPE == tl.float64:
-        # Taylor series for log(1+s)-s = sum_{n>=2} (-1)^(n+1) s^n / n,
-        # which converges quickly in the asym activation region (|s| < 0.3)
-        # and avoids the log(1+s) rounding that flips the sign of
-        # log(1+s)-s for tiny |s|, plus any fp64 log1p backend issue.
-        sigma_pow = sigma * sigma
-        log1p_minus_sigma = sigma * 0.0
-        for n in range(2, 32):
-            if n % 2 == 0:
-                log1p_minus_sigma = log1p_minus_sigma - sigma_pow / n
-            else:
-                log1p_minus_sigma = log1p_minus_sigma + sigma_pow / n
-            sigma_pow = sigma_pow * sigma
-        eta2 = -2.0 * log1p_minus_sigma
+    if REVERSE:
+        # Factor sigma squared out of the existing 31-term expansion
+        # before taking the square root. This keeps the sign and the
+        # smooth value at x == a. It also avoids a libdevice log1p
+        # call with no reverse rule. The asymptotic path is selected
+        # only for |sigma| below 0.32.
+        power = tl.full((BLOCK_SIZE,), 1.0, COMPUTE_DTYPE)
+        scale = power
+        for n in range(3, 32):
+            power = -sigma * power
+            scale += 2.0 * power / n
+        eta = sigma * tl.sqrt(scale)
     else:
-        # log1p keeps relative precision where log(1+sigma)-sigma cancels
-        # for small |sigma| in float32.
-        eta2 = -2.0 * (tl_extra_shim.log1p(sigma) - sigma)
-    eta = tl.where(
-        lam > 1.0,
-        tl.sqrt(eta2),
-        tl.where(lam < 1.0, -tl.sqrt(eta2), 0.0),
-    )
+        lam = x_f / a_f
+        if COMPUTE_DTYPE == tl.float64:
+            # Taylor series for log(1+s)-s = sum_{n>=2} (-1)^(n+1) s^n / n,
+            # which converges quickly in the asym activation region (|s| < 0.3)
+            # and avoids the log(1+s) rounding that flips the sign of
+            # log(1+s)-s for tiny |s|, plus any fp64 log1p backend issue.
+            sigma_pow = sigma * sigma
+            log1p_minus_sigma = sigma * 0.0
+            for n in range(2, 32):
+                if n % 2 == 0:
+                    log1p_minus_sigma = log1p_minus_sigma - sigma_pow / n
+                else:
+                    log1p_minus_sigma = log1p_minus_sigma + sigma_pow / n
+                sigma_pow = sigma_pow * sigma
+            eta2 = -2.0 * log1p_minus_sigma
+        else:
+            # log1p keeps relative precision where log(1+sigma)-sigma cancels
+            # for small |sigma| in float32.
+            eta2 = -2.0 * (tl_extra_shim.log1p(sigma) - sigma)
+        eta = tl.where(
+            lam > 1.0,
+            tl.sqrt(eta2),
+            tl.where(lam < 1.0, -tl.sqrt(eta2), 0.0),
+        )
 
     q_asym = 0.5 * (1.0 - tl.math.erf(eta * tl.sqrt(a_f * 0.5)))
     poly_sum = 0.0
@@ -896,7 +911,7 @@ def _get_d(dtype):
     return D_COEFFS[dtype]
 
 
-def _launch_igammac(out: torch.Tensor, a: torch.Tensor, x: torch.Tensor):
+def _launch_igammac(out: torch.Tensor, a: torch.Tensor, x: torch.Tensor, ctx=None):
     if not a.is_floating_point():
         a = a.to(torch.get_default_dtype())
     if not x.is_floating_point():
@@ -917,7 +932,7 @@ def _launch_igammac(out: torch.Tensor, a: torch.Tensor, x: torch.Tensor):
     n_elements = out_contig.numel()
     if n_elements > 0:
         grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
-        igammac_kernel[grid](
+        launch = igammac_kernel[grid](
             a_contig,
             x_contig,
             out_contig,
@@ -930,6 +945,9 @@ def _launch_igammac(out: torch.Tensor, a: torch.Tensor, x: torch.Tensor):
             ASYM_N=_ASYM_N,
         )
 
+        if ctx is not None:
+            # Reuse the forward autotuner's exact launch configuration.
+            ctx.selected = dict(launch[1])
     if out_was_noncontig:
         out.copy_(out_contig)
     return out
@@ -1072,7 +1090,9 @@ def igammac(a: torch.Tensor, x: torch.Tensor, *, out: torch.Tensor = None):
     return IgammacFunction.apply(a, x)
 
 
-def _igammac_forward(a: torch.Tensor, x: torch.Tensor, *, out: torch.Tensor = None):
+def _igammac_forward(
+    a: torch.Tensor, x: torch.Tensor, *, out: torch.Tensor = None, ctx=None
+):
     if a.device.type != flag_gems.device:
         raise ValueError(
             f"igammac: first input tensor must be on {flag_gems.device} device"
@@ -1111,10 +1131,64 @@ def _igammac_forward(a: torch.Tensor, x: torch.Tensor, *, out: torch.Tensor = No
             raise ValueError(
                 "igammac_out: input and output must have the same number of elements"
             )
-    _launch_igammac(out, a, x)
+    _launch_igammac(out, a, x, ctx)
     return out
 
 
 def igammac_out(a: torch.Tensor, x: torch.Tensor, out: torch.Tensor):
     logger.debug("GEMS IGAMMAC_OUT")
     return _igammac_forward(a, x, out=out)
+
+
+class _PositiveVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a, x):
+        ctx.save_for_backward(a, x)
+        return _igammac_forward(a, x, ctx=ctx)
+
+    @staticmethod
+    def backward(ctx, grad):
+        a, x = ctx.saved_tensors
+        n = x.numel()
+        dx = x.new_zeros(x.shape)
+        if n:
+            # An inactive continued fraction can have a zero divisor,
+            # or an inactive series can overflow. Preserve zero activity.
+            reverse = vtc.autodiff(
+                igammac_kernel.jit_function,
+                fast_math=True,
+                strong_zero=True,
+                zeroed_grad_args=("x_ptr",),
+            )
+            with torch_device_fn.device(x.device):
+                meta = dict(
+                    COMPUTE_DTYPE=(
+                        tl.float64 if x.dtype == torch.float64 else tl.float32
+                    ),
+                    SERIES_ITERS=50,
+                    CF_ITERS=50,
+                    ASYM_K=_ASYM_K,
+                    ASYM_N=_ASYM_N,
+                )
+                meta.update(ctx.selected)
+                meta["REVERSE"] = True
+                reverse[(triton.cdiv(n, meta["BLOCK_SIZE"]),)](
+                    vtc.Const(a.contiguous()),
+                    vtc.Duplicated(x.contiguous(), dx),
+                    vtc.DuplicatedNoNeed.from_seed(grad),
+                    vtc.Const(_get_d(x.dtype)),
+                    n,
+                    **meta,
+                )
+        return None, dx
+
+
+def igammac_vtc(a, x):
+    """Differentiate the positive finite kernel in x. Requires a,x > 0.
+
+    This entry differentiates the numerical approximation. The separate
+    backward-data API also has a prescribed endpoint convention at zero.
+    """
+    if a.dtype != x.dtype or x.dtype not in _SUPPORTED_DTYPES or x.shape != a.shape:
+        raise NotImplementedError("igammac_vtc needs matching FP32 or FP64 inputs")
+    return _PositiveVTC.apply(a, x)
