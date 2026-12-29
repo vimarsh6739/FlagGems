@@ -39,3 +39,20 @@ def test_accuracy__upsample_nearest_exact1d(shape, dtype, factor):
     res_out = flag_gems._upsample_nearest_exact1d(x, out_size, None)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.upsample_nearest_exact1d
+@pytest.mark.parametrize("width", [5, 6, 17])
+def test_actual_nearest_exact1d_gather_vjp(width):
+    from flag_gems.ops._upsample_nearest_exact1d import nearest_exact1d_primal_vjp
+
+    x = torch.arange(3.0, device=flag_gems.device).view(1, 1, 3)
+    y = flag_gems._upsample_nearest_exact1d(x, [width], None)
+    dy = torch.arange(1.0, width + 1.0, device=x.device).view_as(y)
+    ref = x.cpu().double().requires_grad_()
+    # This upstream definition uses floor(j * IW / OW), without +0.5.
+    out = torch.nn.functional.interpolate(ref, size=width, mode="nearest")
+    (dx,) = torch.autograd.grad(out, ref, dy.cpu().double())
+    torch.testing.assert_close(y.cpu(), out.float(), rtol=0, atol=0)
+    actual = nearest_exact1d_primal_vjp(dy, x.shape)
+    torch.testing.assert_close(actual.cpu(), dx.float(), rtol=0, atol=0)

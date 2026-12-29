@@ -19,6 +19,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 import flag_gems
 
@@ -258,3 +259,39 @@ def _upsample_nearest_exact1d_vec(*args, **kwargs):
     return _launch_upsample_nearest_exact1d_kernel(
         in_t, out_t, output_size=out_w, scale=scale_w
     )
+
+
+_reverse = vtc.autodiff(
+    _upsample_nearest_exact1d_kernel, fast_math=True, zeroed_grad_args=("in_ptr",)
+)
+
+
+def nearest_exact1d_primal_vjp(grad_output, input_size, scale=None):
+    """Differentiate the actual gather, including at noninteger scale.
+
+    ATen's standalone nearest-exact backward uses a different (half-pixel)
+    convention from this primal. Do not change that independent API.
+    """
+    n, c, iw = input_size
+    if grad_output.ndim != 3 or grad_output.shape[:2] != (n, c):
+        raise ValueError("inconsistent nearest1d shape")
+    ow = grad_output.shape[-1]
+    dtype = torch.float64 if grad_output.dtype == torch.float64 else torch.float32
+    point = torch.zeros(input_size, device=grad_output.device, dtype=dtype)
+    dx = torch.zeros_like(point)
+    if grad_output.numel():
+        seed = grad_output.contiguous().to(dtype)
+        _reverse[(triton.cdiv(ow, 256), n * c)](
+            vtc.Duplicated(point, dx),
+            vtc.DuplicatedNoNeed.from_seed(seed),
+            n,
+            c,
+            iw,
+            ow,
+            *point.stride(),
+            *seed.stride(),
+            use_scales=scale is not None,
+            scale_w=1.0 if scale is None else float(scale),
+            BLOCK_W=256,
+        )
+    return dx.to(grad_output.dtype)
