@@ -586,7 +586,10 @@ def _mean_dim_comm(ctx, inp, dim, keepdim, *, dtype, out=None):
                 )
             elif K > 1:
                 grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
-                mean_dim_kernel_non_inner[grid](
+                launch_reduction(
+                    ctx,
+                    mean_dim_kernel_non_inner,
+                    grid,
                     out,
                     inp,
                     M,
