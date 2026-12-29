@@ -432,6 +432,8 @@ def _class_tiled_loss_kernel(
     ACC_FP64: tl.constexpr,
     BLOCK_C: tl.constexpr,
     BLOCK_T: tl.constexpr,
+    SINGLE_TILE: tl.constexpr = False,
+    CLASS_CAP: tl.constexpr = 0,
 ):
     """Accumulate one partial per class tile, skipping empty comparison tiles."""
     pid = tl.program_id(0)
@@ -440,7 +442,9 @@ def _class_tiled_loss_kernel(
     tile_start = pid * tiles_per_program
     tile_end = tl.minimum(tile_start + tiles_per_program, total_tiles)
 
-    for tile in range(tile_start, tile_end):
+    count = 1 if SINGLE_TILE else tile_end - tile_start
+    for relative in range(count):
+        tile = tile_start + relative
         row = tile // class_tiles
         class_tile = tile - row * class_tiles
         row_base = row * n_classes
@@ -458,7 +462,9 @@ def _class_tiled_loss_kernel(
         else:
             partial = tl.zeros((), dtype=tl.float32)
 
-        if tl.sum(non_target.to(tl.int32), axis=0) != 0:
+        # In the single-tile reverse avoid a nested conditional tape.
+        # The pair mask already zeros a fully selected class tile.
+        if SINGLE_TILE or tl.sum(non_target.to(tl.int32), axis=0) != 0:
             class_values = tl.load(
                 input_ptr + row_base + class_offsets,
                 mask=class_mask,
@@ -468,7 +474,8 @@ def _class_tiled_loss_kernel(
                 class_values = class_values.to(tl.float32)
             target_length = tl.load(target_lengths_ptr + row)
 
-            for target_start in range(0, n_classes, BLOCK_T):
+            limit = tl.minimum(n_classes, CLASS_CAP) if SINGLE_TILE else n_classes
+            for target_start in range(0, limit, BLOCK_T):
                 target_offsets = target_start + tl.arange(0, BLOCK_T)[:, None]
                 active_target = target_offsets < target_length
                 target_ids = tl.load(
@@ -946,11 +953,11 @@ def _tiles_vjp(seed, rows, tiles, cols, dtype):
     return grad
 
 
-def _partial_loss_vjp(seed, x, target, membership, dtype):
+def _partial_loss_vjp(seed, x, target, membership, dtype, by_class=False):
     rows, cols = _backward_row_class(x)
     classes = triton.cdiv(cols, _LOSS_CLASS_BLOCK)
     targets = triton.cdiv(cols, _BACKEND_LOSS_TARGET_BLOCK)
-    tiles = classes * targets
+    tiles = classes if by_class else classes * targets
     total = rows * tiles
     # Replay only the first pass of validation. Duplicate targets and
     # sentinels make the prefix length impossible to infer from membership.
@@ -963,6 +970,11 @@ def _partial_loss_vjp(seed, x, target, membership, dtype):
     upstream = _tiles_vjp(seed, rows, tiles, cols, dtype)
     fn = _tiled_loss_kernel.jit_function
     sizes = (cols, classes, targets, total)
+    options = {}
+    if by_class:
+        options["CLASS_CAP"] = triton.next_power_of_2(cols)
+        fn = _class_tiled_loss_kernel.jit_function
+        sizes = (cols, classes, total)
     point = pack_operand(x, dtype)
     dx = torch.zeros_like(point)
     reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("input_ptr",))
@@ -973,6 +985,7 @@ def _partial_loss_vjp(seed, x, target, membership, dtype):
         vtc.Const(lengths),
         vtc.DuplicatedNoNeed.from_seed(upstream),
         *sizes,
+        **options,
         SINGLE_TILE=True,
         ACC_FP64=dtype == torch.float64,
         BLOCK_C=_LOSS_CLASS_BLOCK,
@@ -1040,7 +1053,12 @@ def multilabel_margin_loss_forward_backward(
             )
         return pack_operand(
             _partial_loss_vjp(
-                pack_operand(seed, dtype), point, target, is_target, dtype
+                pack_operand(seed, dtype),
+                point,
+                target,
+                is_target,
+                dtype,
+                by_class=_IS_ASCEND and reduction == 2,
             ),
             input.dtype,
         )

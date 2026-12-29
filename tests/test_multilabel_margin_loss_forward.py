@@ -606,3 +606,10 @@ def test_vtc_multilabel_tiles(classes):
         torch.testing.assert_close(dx.cpu(), ref.float(), rtol=3e-6, atol=1e-6)
         assert torch.equal(g, before)
         assert torch.equal(mask, original)
+
+        from flag_gems.ops.multilabel_margin_loss_forward import _partial_loss_vjp
+
+        by_class = _partial_loss_vjp(g, x, labels, mask, torch.float32, by_class=True)
+        torch.testing.assert_close(by_class.cpu(), ref.float(), rtol=3e-6, atol=1e-6)
+        assert torch.equal(g, before)
+        assert torch.equal(mask, original)
