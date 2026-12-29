@@ -26,147 +26,25 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.limits import get_dtype_max
-from flag_gems.utils.vtc_extrema import equal_extremum, row_vjp
+from flag_gems.utils.vtc_extrema import (
+    equal_extremum,
+    full_vjp,
+    merge_extrema,
+    partial_extremum,
+    partial_storage,
+    row_vjp,
+)
 from flag_gems.utils.vtc_reduce import launch_reduction
 
 logger = logging.getLogger(__name__)
 
 
-@triton.jit
-def _logical_offset(linear, shapes: tl.constexpr, strides: tl.constexpr):
-    offset = linear * 0
-    for axis in tl.static_range(len(shapes) - 1, -1, -1):
-        coordinate = linear % shapes[axis]
-        linear = linear // shapes[axis]
-        offset += coordinate * strides[axis]
-    return offset
-
-
-@libentry()
-@triton.jit
-def amin_backward_kernel(
-    grad_output,
-    inp,
-    output,
-    grad_input,
-    M,
-    N: tl.constexpr,
-    BATCH_SHAPES: tl.constexpr,
-    BATCH_INPUT_STRIDES: tl.constexpr,
-    BATCH_RESULT_STRIDES: tl.constexpr,
-    BATCH_GRAD_STRIDES: tl.constexpr,
-    BATCH_OUTPUT_STRIDES: tl.constexpr,
-    REDUCE_SHAPES: tl.constexpr,
-    REDUCE_INPUT_STRIDES: tl.constexpr,
-    REDUCE_OUTPUT_STRIDES: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    row = tl.program_id(0)
-    row_mask = row < M
-    input_base = _logical_offset(row, BATCH_SHAPES, BATCH_INPUT_STRIDES)
-    result_offset = _logical_offset(row, BATCH_SHAPES, BATCH_RESULT_STRIDES)
-    grad_offset = _logical_offset(row, BATCH_SHAPES, BATCH_GRAD_STRIDES)
-    output_base = _logical_offset(row, BATCH_SHAPES, BATCH_OUTPUT_STRIDES)
-    minimum = tl.load(output + result_offset, mask=row_mask)
-
-    count = 0
-    nan_count = 0
-    for start in range(0, N, BLOCK_N):
-        reduced = start + tl.arange(0, BLOCK_N)
-        mask = row_mask & (reduced < N)
-        input_offset = input_base + _logical_offset(
-            reduced, REDUCE_SHAPES, REDUCE_INPUT_STRIDES
-        )
-        value = tl.load(inp + input_offset, mask=mask)
-        count += tl.sum((value == minimum).to(tl.int32), axis=0)
-        nan_count += tl.sum((value != value).to(tl.int32), axis=0)
-
-    grad = tl.load(grad_output + grad_offset, mask=row_mask).to(tl.float32)
-    count = tl.where(nan_count > 0, 0, count)
-    scaled_grad = grad / count
-    for start in range(0, N, BLOCK_N):
-        reduced = start + tl.arange(0, BLOCK_N)
-        mask = row_mask & (reduced < N)
-        input_offset = input_base + _logical_offset(
-            reduced, REDUCE_SHAPES, REDUCE_INPUT_STRIDES
-        )
-        output_offset = output_base + _logical_offset(
-            reduced, REDUCE_SHAPES, REDUCE_OUTPUT_STRIDES
-        )
-        value = tl.load(inp + input_offset, mask=mask)
-        result = tl.where(value == minimum, scaled_grad, 0.0)
-        # A NaN minimum compares unequal to every input value. PyTorch's
-        # scale_grad_by_count consequently returns NaN for the whole group.
-        result = tl.where(count == 0, float("nan"), result)
-        tl.store(grad_input + output_offset, result, mask=mask)
-
-
-def _contiguous_strides(shape):
-    strides = [0] * len(shape)
-    stride = 1
-    for axis in range(len(shape) - 1, -1, -1):
-        strides[axis] = stride
-        stride *= shape[axis]
-    return tuple(strides)
-
-
 def amin_backward(grad_output, inp, output, dim=None, keepdim=False, *, _launch=None):
-    """Compute the tie-aware amin input gradient in one Triton launch."""
+    """Reverse either the row kernel or the full reduction."""
     logger.debug("GEMS AMIN_BACKWARD")
     if dim is not None and (isinstance(dim, int) or len(dim)):
         return row_vjp(amin_kernel, inp, dim, (output,), (grad_output,), _launch)
-    if dim is None or (not isinstance(dim, int) and len(dim) == 0):
-        reduce_dims = tuple(range(inp.ndim))
-    elif isinstance(dim, int):
-        reduce_dims = (dim % inp.ndim,)
-    else:
-        reduce_dims = tuple(axis % inp.ndim for axis in dim)
-
-    batch_dims = tuple(axis for axis in range(inp.ndim) if axis not in reduce_dims)
-    batch_shapes = tuple(inp.shape[axis] for axis in batch_dims)
-    reduce_shapes = tuple(inp.shape[axis] for axis in reduce_dims)
-    contiguous_strides = _contiguous_strides(inp.shape)
-    batch_input_strides = tuple(inp.stride(axis) for axis in batch_dims)
-    reduce_input_strides = tuple(inp.stride(axis) for axis in reduce_dims)
-    batch_output_strides = tuple(contiguous_strides[axis] for axis in batch_dims)
-    reduce_output_strides = tuple(contiguous_strides[axis] for axis in reduce_dims)
-    if keepdim:
-        batch_result_strides = tuple(output.stride(axis) for axis in batch_dims)
-        batch_grad_strides = tuple(grad_output.stride(axis) for axis in batch_dims)
-    else:
-        batch_result_strides = tuple(
-            output.stride(axis) for axis in range(len(batch_dims))
-        )
-        batch_grad_strides = tuple(
-            grad_output.stride(axis) for axis in range(len(batch_dims))
-        )
-
-    M = math.prod(batch_shapes)
-    N = math.prod(reduce_shapes)
-    grad_input = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
-    # A 512-element tile keeps register pressure modest while amortizing the
-    # two passes (tie count and gradient write) over each reduction group.
-    block_n = min(512, triton.next_power_of_2(N))
-    with torch_device_fn.device(inp.device):
-        amin_backward_kernel[(M,)](
-            grad_output,
-            inp,
-            output,
-            grad_input,
-            M,
-            N=N,
-            BATCH_SHAPES=batch_shapes,
-            BATCH_INPUT_STRIDES=batch_input_strides,
-            BATCH_RESULT_STRIDES=batch_result_strides,
-            BATCH_GRAD_STRIDES=batch_grad_strides,
-            BATCH_OUTPUT_STRIDES=batch_output_strides,
-            REDUCE_SHAPES=reduce_shapes,
-            REDUCE_INPUT_STRIDES=reduce_input_strides,
-            REDUCE_OUTPUT_STRIDES=reduce_output_strides,
-            BLOCK_N=block_n,
-            num_warps=4,
-        )
-    return grad_input
+    return full_vjp(amin_kernel_1, amin_kernel_2, inp, (output,), (grad_output,))
 
 
 class AminFunction(torch.autograd.Function):
@@ -202,6 +80,7 @@ def amin_kernel_1(
     mid,
     M,
     BLOCK_SIZE: tl.constexpr,
+    multiplicity,
 ):
     pid = tle.program_id(0)
 
@@ -210,21 +89,34 @@ def amin_kernel_1(
     mask = offset < M
     max_value = get_dtype_max(inp.type.element_ty)
     inp_val = tl.load(inp_ptrs, mask=mask, other=max_value)
-    amin_val = tl.min(inp_val)
+    if (
+        inp.type.element_ty.is_floating()
+        and inp.type.element_ty.primitive_bitwidth >= 16
+    ):
+        amin_val, count = partial_extremum(inp_val, mask, max_value, False)
+        tl.store(multiplicity + pid, count)
+    else:
+        amin_val = tl.min(inp_val)
     mid_ptr = mid + pid
     tl.store(mid_ptr, amin_val)
 
 
 @libentry()
 @triton.jit
-def amin_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
+def amin_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr, multiplicity):
     offset = tl.arange(0, BLOCK_MID)
     mid_ptrs = mid + offset
     mask = offset < mid_size
     max_value = get_dtype_max(mid.type.element_ty)
     mid_val = tl.load(mid_ptrs, mask=mask, other=max_value)
-    amin_val = tl.min(mid_val)
-    tl.store(out, amin_val)
+    if (
+        mid.type.element_ty.is_floating()
+        and mid.type.element_ty.primitive_bitwidth >= 16
+    ):
+        mean = merge_extrema(mid_val, multiplicity, offset, mask, False)
+        tl.store(out, mean)
+    else:
+        tl.store(out, tl.min(mid_val))
 
 
 @libentry()
@@ -279,7 +171,8 @@ def _amin_impl(inp, dim=None, keepdim=False, ctx=None):
         mid_size = triton.cdiv(M, block_size)
         block_mid = triton.next_power_of_2(mid_size)
         dtype = inp.dtype
-        mid = torch.empty((mid_size,), dtype=dtype, device=inp.device)
+        inp = inp.resolve_neg().contiguous()
+        (mid,), (counts,) = partial_storage(inp, mid_size, 1)
         if not keepdim:
             out = torch.empty([], dtype=dtype, device=inp.device)
         else:
@@ -293,9 +186,10 @@ def _amin_impl(inp, dim=None, keepdim=False, ctx=None):
                 mid,
                 M,
                 block_size,
+                counts,
             )
             amin_kernel_2[(1, 1)](
-                mid, out, mid_size, block_mid
+                mid, out, mid_size, block_mid, counts
             )  # max block size is 128k, so mid does not requires int64 index
         return out
     else:
@@ -344,7 +238,8 @@ def amin_(inp, dim=None, keepdim=False):
         mid_size = triton.cdiv(M, block_size)
         block_mid = triton.next_power_of_2(mid_size)
         dtype = inp.dtype
-        mid = torch.empty((mid_size,), dtype=dtype, device=inp.device)
+        packed = inp.resolve_neg().contiguous()
+        (mid,), (counts,) = partial_storage(inp, mid_size, 1)
         if not keepdim:
             out = torch.empty([], dtype=dtype, device=inp.device)
         else:
@@ -354,12 +249,13 @@ def amin_(inp, dim=None, keepdim=False):
             out = torch.empty(shape, dtype=dtype, device=inp.device)
         with torch_device_fn.device(inp.device):
             amin_kernel_1[(mid_size, 1)](
-                inp,
+                packed,
                 mid,
                 M,
                 block_size,
+                counts,
             )
-            amin_kernel_2[(1, 1)](mid, out, mid_size, block_mid)
+            amin_kernel_2[(1, 1)](mid, out, mid_size, block_mid, counts)
         inp.copy_(out.expand(inp.shape) if keepdim else out)
         return inp
     else:
