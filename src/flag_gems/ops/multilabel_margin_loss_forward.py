@@ -19,10 +19,12 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.vtc import pack_operand
 
 logger = logging.getLogger(__name__)
 
@@ -272,15 +274,27 @@ def _fused_row_loss_kernel(
     row_start = pid * rows_per_program
     row_end = tl.minimum(row_start + rows_per_program, n_rows)
 
-    for row in range(row_start, row_end):
+    # Each reverse program owns exactly one row.
+    count = 1 if target_lengths_ptr is None else row_end - row_start
+    for relative in range(count):
+        row = row_start + relative
         row_base = row * n_classes
-        target_length = tl.load(target_lengths_ptr + row)
+        if target_lengths_ptr is None:
+            # The public output has membership but not multiplicity.
+            # Find the sentinel again for this bounded row.
+            offsets = tl.arange(0, 256)
+            ids = tl.load(
+                target_ptr + row_base + offsets, mask=offsets < n_classes, other=-1
+            )
+            target_length = tl.min(tl.where(ids == -1, offsets, n_classes), 0)
+        else:
+            target_length = tl.load(target_lengths_ptr + row)
         if ACC_FP64:
             row_acc = tl.zeros((), dtype=tl.float64)
         else:
             row_acc = tl.zeros((), dtype=tl.float32)
 
-        for class_start in range(0, n_classes, BLOCK_C):
+        for class_start in range(0, tl.minimum(n_classes, 256), BLOCK_C):
             class_offsets_1d = class_start + tl.arange(0, BLOCK_C)
             if SKIP_EMPTY_CLASS_TILE:
                 class_offsets = class_offsets_1d
@@ -306,7 +320,7 @@ def _fused_row_loss_kernel(
                 class_has_non_target = tl.sum(non_target.to(tl.int32), axis=0) != 0
 
             if class_has_non_target:
-                for target_start in range(0, n_classes, BLOCK_T):
+                for target_start in range(0, tl.minimum(n_classes, 256), BLOCK_T):
                     target_offsets = target_start + tl.arange(0, BLOCK_T)[:, None]
                     active_target = target_offsets < target_length
                     target_ids = tl.load(
@@ -1049,6 +1063,32 @@ def _backward_block(rows, n_classes):
     return _BACKWARD_BLOCK_CANDIDATES[-1]
 
 
+def _fused_row_vjp(seed, x, target, membership):
+    rows, cols = _backward_row_class(x)
+    assert 0 < cols <= _FUSED_CLASS_LIMIT
+    dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+    point = pack_operand(x, dtype)
+    dx = torch.zeros_like(point)
+    fn = _fused_row_loss_kernel.jit_function
+    reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("input_ptr",))
+    reverse[(rows,)](
+        vtc.Duplicated(point, dx),
+        vtc.Const(pack_operand(target)),
+        vtc.Const(pack_operand(membership)),
+        None,
+        vtc.DuplicatedNoNeed.from_seed(pack_operand(seed, dtype)),
+        rows,
+        cols,
+        1.0,
+        ACC_FP64=dtype == torch.float64,
+        ATOMIC_REDUCE=False,
+        SKIP_EMPTY_CLASS_TILE=False,
+        BLOCK_C=_LOSS_CLASS_BLOCK,
+        BLOCK_T=_BACKEND_LOSS_TARGET_BLOCK,
+    )
+    return pack_operand(dx, x.dtype)
+
+
 def multilabel_margin_loss_forward_backward(
     grad_output: torch.Tensor,
     input: torch.Tensor,
@@ -1094,6 +1134,14 @@ def multilabel_margin_loss_forward_backward(
             "multilabel_margin_loss_forward_backward: expected one grad per row"
         )
 
+    if n_classes <= _FUSED_CLASS_LIMIT and (reduction == 0 or input.ndim <= 1):
+        with torch_device_fn.device(input.device):
+            return _fused_row_vjp(
+                grad_output.expand(rows) if grad_output.ndim == 0 else grad_output,
+                input,
+                target,
+                is_target,
+            )
     grad_input = torch.empty_like(input, memory_format=torch.preserve_format)
     xrs, xcs = _backward_strides(input)
     trs, tcs = _backward_strides(target)

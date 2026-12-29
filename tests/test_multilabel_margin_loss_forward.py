@@ -526,3 +526,32 @@ def test_multilabel_margin_loss_forward_backward_single_kernel():
     ]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.multilabel_margin_loss_forward
+@pytest.mark.parametrize("n", [37, 128, 239])
+def test_vtc_row_loss(n):
+    x = (
+        torch.randn((7, n), device=flag_gems.device)
+        .mul(4)
+        .round()
+        .div(4)
+        .requires_grad_()
+    )
+    labels = torch.full_like(x, -1, dtype=torch.long)
+    labels[:6, :4] = torch.tensor([0, 0, 2, 5], device=x.device)
+    labels[1, 1] = -1
+    out, mask = flag_gems.multilabel_margin_loss_forward(x, labels, 0)
+    saved = mask.clone()
+    r = x.detach().cpu().double().requires_grad_()
+    ref, member = torch.ops.aten.multilabel_margin_loss_forward(r, labels.cpu(), 0)
+    torch.testing.assert_close(out.cpu(), ref.float(), rtol=3e-6, atol=1e-6)
+    assert torch.equal(mask.cpu(), member.float())
+    seed = torch.randn_like(out)
+    for g in (seed, torch.zeros_like(seed), -seed, seed):
+        before = g.clone()
+        (got,) = torch.autograd.grad(out, x, g, retain_graph=True)
+        (want,) = torch.autograd.grad(ref, r, g.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(got.cpu(), want.float(), rtol=3e-6, atol=1e-6)
+        assert torch.equal(g, before)
+        assert torch.equal(mask, saved)
