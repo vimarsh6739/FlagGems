@@ -125,3 +125,33 @@ def test_linalg_vector_norm_backward_noncontiguous(ord_value, dtype):
     _check_backward(inp, ord_value, 1, False, dtype)
     _check_backward(inp, ord_value, 0, True, dtype)
     _check_backward(inp, ord_value, None, False, dtype)
+
+
+@pytest.mark.linalg_vector_norm_backward
+@pytest.mark.parametrize("p,full", [(2, False)])
+@pytest.mark.parametrize("layout", ["dense", "transposed", "ties"])
+def test_vector_norm_vtc(p, full, layout):
+    from flag_gems.ops.vector_norm import vector_norm_vtc
+
+    x = torch.randn(19, 73, dtype=torch.float32, device=flag_gems.device)
+    if layout == "transposed":
+        x = x.t()
+    if layout == "ties":
+        x.zero_()
+        x[1:] = 2
+        x[1:, 0] = -2
+        x[-1, -1] = 0
+    dim = None if full else 1
+    x.requires_grad_()
+    a = x.detach().cpu().double().requires_grad_()
+    ref = torch.linalg.vector_norm(a, p, dim)
+    out = vector_norm_vtc(x, p, dim)
+    torch.testing.assert_close(out.cpu(), ref.float())
+    g = torch.randn_like(out)
+    before = g.clone(), out.clone()
+    for seed in (g, torch.zeros_like(g), g):
+        (dx,) = torch.autograd.grad(out, x, seed, retain_graph=True)
+        (gold,) = torch.autograd.grad(ref, a, seed.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(dx.cpu(), gold.float(), rtol=1e-5, atol=1e-6)
+    assert torch.equal(before[0], g) and torch.equal(before[1], out)
+    assert torch.equal(x.cpu().double(), a)

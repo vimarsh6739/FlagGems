@@ -19,6 +19,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -729,3 +730,64 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
     """Historical forward entry point, including backend override dispatch."""
     logger.debug("GEMS VECTOR_NORM")
     return linalg_vector_norm(x, ord, dim, keepdim, dtype)
+
+
+def _norm_pullback(primal, grid, x, y, seed, *sizes, **options):
+    fn = primal.jit_function
+    dx = torch.zeros_like(x)
+    reverse = vtc.autodiff(
+        fn,
+        fast_math=True,
+        strong_zero=True,
+        zeroed_grad_args=(fn.arg_names[0],),
+        saved_output_args=(fn.arg_names[1],),
+    )
+    reverse[grid](vtc.Duplicated(x, dx), vtc.Duplicated(y, seed), *sizes, **options)
+    return dx
+
+
+def _norm_rows_vjp(x, y, grad, p, rows, n):
+    available = {2: l2_norm_kernel}
+    if p not in available:
+        raise NotImplementedError(f"No row-wise VTC norm for order {p}")
+    # Preserve the forward tuner. Use independent backward tiles.
+    block = min(triton.next_power_of_2(n), 1024)
+
+    return _norm_pullback(
+        available[p], (rows,), x, y, grad, rows, n, BLOCK_M=1, BLOCK_N=block
+    )
+
+
+class _VTCVectorNorm(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, p, dims, keepdim, dtype):
+        result, norm, x, n, rows, order = _vector_norm_impl(x, p, dims, keepdim, dtype)
+        ctx.save_for_backward(x, norm)
+        ctx.layout = (
+            p,
+            n,
+            rows,
+            tuple(order.index(i) for i in range(len(order))),
+            not dims or len(dims) == x.ndim,
+        )
+        return result
+
+    @staticmethod
+    def backward(ctx, seed):
+        x, y = ctx.saved_tensors
+        p, n, rows, inv, full = ctx.layout
+        grad = seed.resolve_neg().contiguous().reshape_as(y)
+        with torch_device_fn.device(x.device):
+            if not x.numel():
+                dx = torch.zeros_like(x)
+            elif full:
+                raise NotImplementedError("Only row norms are integrated")
+            else:
+                dx = _norm_rows_vjp(x, y, grad, p, rows, n)
+        return dx.permute(inv), None, None, None, None
+
+
+def vector_norm_vtc(x, ord=2, dim=None, keepdim=False, dtype=None):
+    """VTC path with the original forward, point and saved norm."""
+    dims = _normalize_reduce_dim(x, dim)
+    return _VTCVectorNorm.apply(x, ord, dims, keepdim, dtype)
