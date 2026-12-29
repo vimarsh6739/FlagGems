@@ -4,7 +4,9 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -118,6 +120,10 @@ def max_unpool3d(
         return MaxUnpool3dFunction.apply(
             input, indices, kernel_size, stride, padding, output_size
         )
+    return _forward(input, indices, kernel_size, stride, padding, output_size, None)
+
+
+def _forward(input, indices, kernel_size, stride, padding, output_size, ctx):
     input = input.contiguous()
     indices = indices.contiguous()
 
@@ -154,7 +160,7 @@ def max_unpool3d(
 
     grid = lambda meta: (triton.cdiv(numel, meta["BLOCK_SIZE"]),)
 
-    max_unpool3d_kernel[grid](
+    _, selected = max_unpool3d_kernel[grid](
         input,
         indices,
         output,
@@ -179,6 +185,8 @@ def max_unpool3d(
         numel,
     )
 
+    if ctx is not None:
+        ctx.launch = (grid(selected), selected)
     return output
 
 
@@ -194,10 +202,12 @@ class MaxUnpool3dFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, input, indices, kernel_size, stride, padding, output_size):
-        output = max_unpool3d(input, indices, kernel_size, stride, padding, output_size)
+        ctx.launch = None
+        output = _forward(
+            input, indices, kernel_size, stride, padding, output_size, ctx
+        )
         if ctx.needs_input_grad[0]:
             ctx.save_for_backward(indices)
-            ctx.meta = _unpool3d_backward_meta(indices, output)
         return output
 
     @staticmethod
@@ -205,8 +215,32 @@ class MaxUnpool3dFunction(torch.autograd.Function):
         if not ctx.needs_input_grad[0]:
             return (None,) * 6
         (indices,) = ctx.saved_tensors
-        grad_input = _unpool3d_backward_launch(grad_output, indices, ctx.meta)
-        return (grad_input, None, None, None, None, None)
+        # Index selection is passive. The scatter is linear, so evaluate
+        # it at a zero point without retaining the pooled values.
+        indices = indices.contiguous()
+        x = grad_output.new_zeros(indices.shape)
+        dx = torch.zeros_like(x)
+        if ctx.launch is not None and x.numel():
+            grid, meta = ctx.launch
+            seed = grad_output.resolve_neg().contiguous()
+            reverse = vtc.autodiff(
+                max_unpool3d_kernel.jit_function,
+                fast_math=True,
+                zeroed_grad_args=("input_ptr",),
+            )
+            with torch_device_fn.device(x.device):
+                reverse[grid](
+                    vtc.Duplicated(x, dx),
+                    vtc.Const(indices),
+                    vtc.DuplicatedNoNeed.from_seed(seed),
+                    *x.stride()[:2],
+                    *seed.stride(),
+                    *x.shape,
+                    *grad_output.shape[-3:],
+                    x.numel(),
+                    **meta,
+                )
+        return dx, None, None, None, None, None
 
 
 @libentry()

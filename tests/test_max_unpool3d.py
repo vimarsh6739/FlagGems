@@ -149,3 +149,35 @@ def test_max_unpool3d_backward(shape, kernel_size, stride, padding, dtype):
     # the same public ABI the KernelGen seed and catalog use.
     direct_grad = flag_gems.max_unpool3d_backward(grad_out, indices)
     utils.gems_assert_close(direct_grad, ref_grad, dtype)
+
+
+@pytest.mark.parametrize("shape", [(1, 2, 8, 11, 7), (2, 3, 18, 23, 13)])
+def test_vtc_max_unpool3d(shape):
+    from flag_gems.ops.max_unpool3d import max_unpool3d
+
+    torch.manual_seed(547)
+    values, indices = torch.nn.functional.max_pool3d(
+        torch.randn(shape), 2, 2, return_indices=True
+    )
+    ref = values.double().requires_grad_()
+    z = torch.nn.functional.max_unpool3d(ref, indices, 2, 2, output_size=shape)
+    x = values.to(flag_gems.device).requires_grad_()
+    idx = indices.to(x.device)
+    y = max_unpool3d(x, idx, 2, output_size=shape[-3:])
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=0, atol=0)
+    seed = torch.randn(*reversed(z.shape), device=x.device).permute(
+        *reversed(range(z.ndim))
+    )
+    before = seed.clone()
+    want = torch.autograd.grad(z, ref, seed.cpu().double())[0]
+    for g in (seed, torch.zeros_like(seed), seed):
+        got = torch.autograd.grad(y, x, g, retain_graph=True)[0]
+        torch.testing.assert_close(
+            got.cpu(),
+            want.float() if g is seed else torch.zeros_like(values),
+            rtol=0,
+            atol=0,
+        )
+    assert torch.equal(seed, before)
+    assert torch.equal(idx.cpu(), indices)
+    assert torch.equal(x.cpu(), values)
