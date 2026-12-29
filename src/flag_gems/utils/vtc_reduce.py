@@ -85,3 +85,20 @@ def dim_reduction_vjp(ctx, seed):
         else:
             _reverse(fn, "input_ptr")[grid](out, inp, *sizes, **meta)
     return contiguous_cast(dx, ctx.input_dtype)
+
+
+def reduction_vjp_at(launch, seed, point):
+    """Pull back a reduction whose VJP depends on the actual input."""
+    from flag_gems.utils.vtc import pack_operand
+
+    fn, grid, sizes, meta = launch
+    out_first = fn.arg_names[0] == "output_ptr"
+    active = fn.arg_names[int(out_first)]
+    point = pack_operand(point)
+    dx = torch.zeros_like(point)
+    inp = vtc.Duplicated(point, dx)
+    out = vtc.DuplicatedNoNeed.from_seed(pack_operand(seed))
+    args = (out, inp) if out_first else (inp, out)
+    with torch_device_fn.device(point.device):
+        _reverse(fn, active)[grid](*args, *sizes, **meta)
+    return dx

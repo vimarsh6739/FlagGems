@@ -27,6 +27,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.vtc_reduce import launch_reduction, reduction_vjp_at
 
 
 @triton.jit
@@ -233,7 +234,7 @@ def nansum_kernel_2(
     tl.store(out, _sum)
 
 
-def _nansum_global(inp, *, dtype=None):
+def _nansum_global(inp, *, dtype=None, _ctx=None):
     if dtype is None:
         dtype = _nansum_out_dtype(inp.dtype)
         if inp.dtype == torch.bool:
@@ -535,7 +536,7 @@ def nansum_dim_kernel_inner(
     output_ptr,
     input_ptr,
     M,
-    N,
+    N: tl.constexpr,
     TILE_M: tl.constexpr,
     TILE_N: tl.constexpr,
 ):
@@ -588,7 +589,7 @@ def _squeeze_dims(result, dims):
     return result
 
 
-def nansum_dim(inp, dim=None, keepdim=False, *, dtype=None):
+def nansum_dim(inp, dim=None, keepdim=False, *, dtype=None, _ctx=None):
     if dtype is None:
         dtype = _nansum_out_dtype(inp.dtype)
         if inp.dtype == torch.bool:
@@ -597,11 +598,11 @@ def nansum_dim(inp, dim=None, keepdim=False, *, dtype=None):
     dims = _normalize_dims(dim, inp.ndim)
 
     if inp.ndim == 0:
-        return _nansum_global(inp, dtype=dtype)
+        return _nansum_global(inp, dtype=dtype, _ctx=_ctx)
 
     # dim=[] -> reduce all
     if len(dims) == 0:
-        result = _nansum_global(inp, dtype=dtype)
+        result = _nansum_global(inp, dtype=dtype, _ctx=_ctx)
         if keepdim:
             result = result.reshape([1] * inp.ndim)
         return result
@@ -619,7 +620,7 @@ def nansum_dim(inp, dim=None, keepdim=False, *, dtype=None):
 
     # full-dimensional reduction -> delegate to global
     if len(dims) == inp.ndim:
-        result = _nansum_global(inp, dtype=dtype)
+        result = _nansum_global(inp, dtype=dtype, _ctx=_ctx)
         if keepdim:
             result = result.reshape([1] * inp.ndim)
         return result
@@ -663,7 +664,7 @@ def nansum_dim(inp, dim=None, keepdim=False, *, dtype=None):
                 )
             else:
                 grid = lambda meta: (triton.cdiv(M, meta["TILE_M"]), 1, 1)
-                nansum_dim_kernel_inner[grid](out, inp, M, N)
+                launch_reduction(_ctx, nansum_dim_kernel_inner, grid, out, inp, M, N)
 
         return out if keepdim else _squeeze_dims(out, dims)
 
@@ -699,12 +700,12 @@ def nansum_dim(inp, dim=None, keepdim=False, *, dtype=None):
     return out if keepdim else _squeeze_dims(out, dims)
 
 
-def nansum_impl(inp, dim=None, keepdim=False, *, dtype=None):
+def nansum_impl(inp, dim=None, keepdim=False, *, dtype=None, _ctx=None):
     logger.debug("GEMS NANSUM")
     if dim is None:
-        result = _nansum_global(inp, dtype=dtype)
+        result = _nansum_global(inp, dtype=dtype, _ctx=_ctx)
         return result.reshape([1] * inp.ndim) if keepdim else result
-    return nansum_dim(inp, dim=dim, keepdim=keepdim, dtype=dtype)
+    return nansum_dim(inp, dim=dim, keepdim=keepdim, dtype=dtype, _ctx=_ctx)
 
 
 class NansumFunction(torch.autograd.Function):
@@ -719,3 +720,37 @@ class NansumFunction(torch.autograd.Function):
         (inp,) = ctx.saved_tensors
         grad = ctx.backward_plan(inp, grad_output)
         return grad, None, None, None
+
+
+class _NansumVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim, dtype):
+        ctx.save_for_backward(inp)
+        ctx.order = None
+        ctx.launch = None
+        ctx.first = None
+        y = nansum_impl(inp, dim, keepdim, dtype=dtype, _ctx=ctx)
+        if inp.numel() and ctx.launch is None:
+            raise NotImplementedError("Nansum launch has no VTC rule")
+        return y
+
+    @staticmethod
+    def backward(ctx, seed):
+        (x,) = ctx.saved_tensors
+        if not x.numel():
+            return torch.empty_like(x), None, None, None
+        return reduction_vjp_at(ctx.launch, seed, x), None, None, None
+
+
+def nansum_vtc(inp, dim=None, keepdim=False, *, dtype=None):
+    """Nansum with generated gradients for finite output cotangents.
+
+    At a masked input VTC differentiates selection to zero. The general
+    PyTorch operation additionally supports nonfinite cotangents, which
+    require IEEE multiplication by a zero mask there.
+    """
+    if not inp.is_floating_point() or (
+        dtype is not None and not dtype.is_floating_point
+    ):
+        raise TypeError("Expected a real floating-point reduction")
+    return _NansumVTC.apply(inp, dim, keepdim, dtype)

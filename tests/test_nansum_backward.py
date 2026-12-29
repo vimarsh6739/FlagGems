@@ -467,3 +467,28 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.nansum_backward
+@pytest.mark.parametrize("shape,dim", [((7, 23), -1)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_nansum_vtc(shape, dim, dtype):
+    from flag_gems.ops.nansum import nansum_vtc
+
+    base = torch.randn(*shape, device=flag_gems.device, dtype=dtype)
+    base.view(-1)[::9] = float("nan")
+    x = base.transpose(0, -1).requires_grad_()
+    ref = x.detach().cpu().double().requires_grad_()
+    value = nansum_vtc(x, dim=dim, keepdim=True, dtype=torch.float32)
+    expected = torch.nansum(ref, dim=dim, keepdim=True)
+    torch.testing.assert_close(value.cpu(), expected.float())
+    grad = torch.randn((*value.shape, 2), device=x.device)[..., 0]
+    before = grad.clone()
+    for g in (grad, torch.zeros_like(grad), grad):
+        (dx,) = torch.autograd.grad(value, x, g, retain_graph=True)
+        (want,) = torch.autograd.grad(
+            expected, ref, g.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(dx.cpu(), want.to(dtype), rtol=0, atol=0)
+    torch.testing.assert_close(x.cpu().double(), ref, equal_nan=True)
+    assert torch.equal(before, grad)
