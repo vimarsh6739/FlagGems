@@ -395,3 +395,23 @@ def test_avg_pool3d_backward_aliased_operands(caplog):
     assert result.data_ptr() != inp.data_ptr()
     gems_assert_equal(inp, before)
     gems_assert_equal(result, before)
+
+
+@pytest.mark.avg_pool3d_backward
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_avg_pool3d_overlapping_ceil_vtc(dtype):
+    x = torch.ones((1, 2, 4, 4, 4), device=flag_gems.device, dtype=dtype)
+    args = (3, 2, 0, True, True, None)
+    y = flag_gems.avg_pool3d(x, *args)
+    point = x.cpu().double().requires_grad_()
+    gold = torch.nn.functional.avg_pool3d(point, *args)
+    torch.testing.assert_close(y.cpu(), gold.to(dtype))
+    seed = torch.linspace(
+        -1.0, 1.0, y.numel(), device=x.device, dtype=dtype
+    ).reshape_as(y)
+    before = seed.clone()
+    for g in (seed, torch.zeros_like(seed), seed):
+        dx = flag_gems.avg_pool3d_backward(g, x, *args)
+        (ref,) = torch.autograd.grad(gold, point, g.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(dx.cpu(), ref.to(dtype))
+        assert torch.equal(seed, before)

@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import libentry
+from flag_gems.utils.vtc_pool import PoolReverse
 
 logger = logging.getLogger(__name__)
 
@@ -183,8 +184,7 @@ def avg_pool3d_forward_kernel(
     )
 
 
-@libentry()
-@triton.autotune(
+avg_pool3d_backward_kernel = triton.autotune(
     configs=[
         triton.Config({"BLOCK_H": 16, "BLOCK_W": 16}, num_stages=4, num_warps=4),
         triton.Config({"BLOCK_H": 32, "BLOCK_W": 16}, num_stages=3, num_warps=4),
@@ -194,164 +194,8 @@ def avg_pool3d_forward_kernel(
         triton.Config({"BLOCK_H": 32, "BLOCK_W": 64}, num_stages=2, num_warps=8),
     ],
     key=["in_h", "in_w", "kernel_d", "kernel_h", "kernel_w"],
-)
-@triton.jit
-def avg_pool3d_backward_kernel(
-    grad_output_ptr,
-    grad_input_ptr,
-    # Input/Output shapes
-    in_c,
-    in_d,
-    in_h,
-    in_w,
-    out_d,
-    out_h,
-    out_w,
-    # Strides for grad_input
-    in_stride_n,
-    in_stride_c,
-    in_stride_d,
-    in_stride_h,
-    in_stride_w,
-    # Strides for grad_output
-    out_stride_n,
-    out_stride_c,
-    out_stride_d,
-    out_stride_h,
-    out_stride_w,
-    # Pooling parameters
-    kernel_d: tl.constexpr,
-    kernel_h: tl.constexpr,
-    kernel_w: tl.constexpr,
-    stride_d: tl.constexpr,
-    stride_h: tl.constexpr,
-    stride_w: tl.constexpr,
-    padding_d: tl.constexpr,
-    padding_h: tl.constexpr,
-    padding_w: tl.constexpr,
-    # AvgPool specific parameters
-    COUNT_INCLUDE_PAD: tl.constexpr,
-    divisor_override,
-    # Tiling meta-parameters
-    BLOCK_H: tl.constexpr,
-    BLOCK_W: tl.constexpr,
-):
-    # Input-centric backward: iterate over input positions, gather from output.
-    # Uses tl.store (not atomic_add), safe with autotune.
-    # Grid: (N*C, in_d * cdiv(in_h, BLOCK_H) * cdiv(in_w, BLOCK_W))
-    pid_nc = tl.program_id(0)
-    pid_dhw = tl.program_id(1)
-
-    num_w_blocks = tl.cdiv(in_w, BLOCK_W)
-    num_h_blocks = tl.cdiv(in_h, BLOCK_H)
-    num_hw_blocks = num_h_blocks * num_w_blocks
-
-    d_in_idx = pid_dhw // num_hw_blocks
-    hw_remainder = pid_dhw % num_hw_blocks
-    h_block_idx = hw_remainder // num_w_blocks
-    w_block_idx = hw_remainder % num_w_blocks
-
-    n_idx = pid_nc // in_c
-    c_idx = pid_nc % in_c
-
-    grad_input_base = grad_input_ptr + n_idx * in_stride_n + c_idx * in_stride_c
-    grad_output_base = grad_output_ptr + n_idx * out_stride_n + c_idx * out_stride_c
-
-    h_in_offsets = h_block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
-    w_in_offsets = w_block_idx * BLOCK_W + tl.arange(0, BLOCK_W)
-
-    grad_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
-
-    for kd in range(kernel_d):
-        d_out_num = d_in_idx + padding_d - kd
-        d_out_valid = (d_out_num >= 0) & ((d_out_num % stride_d) == 0)
-        d_out = d_out_num // stride_d
-        d_out_valid = d_out_valid & (d_out >= 0) & (d_out < out_d)
-
-        for kh in range(kernel_h):
-            for kw in range(kernel_w):
-                h_out_num = h_in_offsets[:, None] + padding_h - kh
-                w_out_num = w_in_offsets[None, :] + padding_w - kw
-
-                h_valid = (h_out_num >= 0) & ((h_out_num % stride_h) == 0)
-                w_valid = (w_out_num >= 0) & ((w_out_num % stride_w) == 0)
-
-                h_out = h_out_num // stride_h
-                w_out = w_out_num // stride_w
-
-                out_mask = (
-                    d_out_valid & h_valid & w_valid & (h_out < out_h) & (w_out < out_w)
-                )
-
-                if divisor_override != 0:
-                    divisor = tl.full(
-                        (BLOCK_H, BLOCK_W), divisor_override, dtype=tl.float32
-                    )
-                elif COUNT_INCLUDE_PAD:
-                    # Count positions within padded boundary (ceil_mode)
-                    d_start_bwd = d_out * stride_d - padding_d
-                    d_pc = tl.minimum(
-                        d_start_bwd + kernel_d, in_d + padding_d
-                    ) - tl.maximum(d_start_bwd, -padding_d)
-                    d_pc = tl.maximum(d_pc, 0)
-
-                    h_start_bwd = h_out * stride_h - padding_h
-                    h_pc = tl.minimum(
-                        h_start_bwd + kernel_h, in_h + padding_h
-                    ) - tl.maximum(h_start_bwd, -padding_h)
-                    h_pc = tl.maximum(h_pc, 0)
-
-                    w_start_bwd = w_out * stride_w - padding_w
-                    w_pc = tl.minimum(
-                        w_start_bwd + kernel_w, in_w + padding_w
-                    ) - tl.maximum(w_start_bwd, -padding_w)
-                    w_pc = tl.maximum(w_pc, 0)
-
-                    divisor = (d_pc * h_pc * w_pc).to(tl.float32)
-                else:
-                    d_start = d_out * stride_d - padding_d
-                    d_count = tl.minimum(d_start + kernel_d, in_d) - tl.maximum(
-                        d_start, 0
-                    )
-                    d_count = tl.maximum(d_count, 0)
-
-                    h_start = h_out * stride_h - padding_h
-                    h_count = tl.minimum(h_start + kernel_h, in_h) - tl.maximum(
-                        h_start, 0
-                    )
-                    h_count = tl.maximum(h_count, 0)
-
-                    w_start = w_out * stride_w - padding_w
-                    w_count = tl.minimum(w_start + kernel_w, in_w) - tl.maximum(
-                        w_start, 0
-                    )
-                    w_count = tl.maximum(w_count, 0)
-
-                    divisor = (d_count * h_count * w_count).to(tl.float32)
-
-                divisor = tl.where(divisor == 0, 1.0, divisor)
-
-                grad_out_ptr = (
-                    grad_output_base
-                    + d_out * out_stride_d
-                    + h_out * out_stride_h
-                    + w_out * out_stride_w
-                )
-                grad_out_val = tl.load(grad_out_ptr, mask=out_mask, other=0.0)
-                grad_acc += tl.where(out_mask, grad_out_val / divisor, 0.0)
-
-    grad_input_store_ptr = (
-        grad_input_base
-        + d_in_idx * in_stride_d
-        + h_in_offsets[:, None] * in_stride_h
-        + w_in_offsets[None, :] * in_stride_w
-    )
-    in_write_mask = (h_in_offsets[:, None] < in_h) & (w_in_offsets[None, :] < in_w)
-    tl.store(
-        grad_input_store_ptr,
-        grad_acc.to(grad_input_ptr.type.element_ty),
-        mask=in_write_mask,
-    )
+    reset_to_zero=["dx"],
+)(PoolReverse(avg_pool3d_forward_kernel))
 
 
 def _parse_pool3d_params(kernel_size, stride, padding):
@@ -576,21 +420,31 @@ def avg_pool3d_backward(
         grad_output.shape[4],
     )
 
-    grad_input = torch.empty_like(input)
-
+    dilation_d, dilation_h, dilation_w = 1, 1, 1
+    # Match the primal's FP32 accumulation. Overlapping windows need
+    # a zero shadow for each trial and a single cast after accumulation.
+    point = input.contiguous().float()
+    grad_input = torch.zeros_like(point)
     if grad_output.numel() == 0:
-        grad_input = grad_input.zero_()
-        return grad_input.squeeze(0) if unbatched else grad_input
+        result = grad_input.to(input.dtype)
+        return result.squeeze(0) if unbatched else result
 
-    # Input-centric grid: iterate over input positions
     grid = lambda meta: (
         in_n * in_c,
-        in_d * triton.cdiv(in_h, meta["BLOCK_H"]) * triton.cdiv(in_w, meta["BLOCK_W"]),
+        out_d
+        * triton.cdiv(out_h, meta["BLOCK_H"])
+        * triton.cdiv(out_w, meta["BLOCK_W"]),
     )
 
     avg_pool3d_backward_kernel[grid](
-        grad_output,
+        point,
         grad_input,
+        grad_output.float(),
+        point.stride(0),
+        point.stride(1),
+        point.stride(2),
+        point.stride(3),
+        point.stride(4),
         in_c,
         in_d,
         in_h,
@@ -598,16 +452,6 @@ def avg_pool3d_backward(
         out_d,
         out_h,
         out_w,
-        grad_input.stride(0),
-        grad_input.stride(1),
-        grad_input.stride(2),
-        grad_input.stride(3),
-        grad_input.stride(4),
-        grad_output.stride(0),
-        grad_output.stride(1),
-        grad_output.stride(2),
-        grad_output.stride(3),
-        grad_output.stride(4),
         kernel_d,
         kernel_h,
         kernel_w,
@@ -617,8 +461,12 @@ def avg_pool3d_backward(
         padding_d,
         padding_h,
         padding_w,
+        dilation_d,
+        dilation_h,
+        dilation_w,
         COUNT_INCLUDE_PAD=count_include_pad,
         divisor_override=divisor_override if divisor_override is not None else 0.0,
     )
 
-    return grad_input.squeeze(0) if unbatched else grad_input
+    result = grad_input.to(input.dtype)
+    return result.squeeze(0) if unbatched else result
