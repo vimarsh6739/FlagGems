@@ -125,7 +125,7 @@ def test_upsample_bilinear2d_aa_backward(
     utils.gems_assert_close(res_out, ref_out, dtype, atol=atol)
 
 
-@pytest.mark.parametrize("size", [(13, 17)])
+@pytest.mark.parametrize("size", [(13, 17), (5, 7)])
 @pytest.mark.parametrize("align", [False, True])
 def test_vtc_resample(size, align):
     torch.manual_seed(137)
