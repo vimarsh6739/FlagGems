@@ -134,3 +134,24 @@ def test_convolution_overrideable_backward(
         dtype,
         reduce_dim=_backward_reduction_dim(kernel, transposed, groups),
     )
+
+
+@pytest.mark.convolution_overrideable_backward
+@pytest.mark.parametrize("channels,groups", [(17, 1), (34, 2)])
+def test_vtc_overrideable_channel_tile(channels, groups):
+    x = torch.randn(2, channels, 5, 7, device=flag_gems.device)
+    w = torch.randn(channels, 5, 3, 2, device=x.device)
+    st, pad, dl, extra = (2, 1), (1, 1), (1, 2), (1, 0)
+    a = x.cpu().double().requires_grad_()
+    y = torch.nn.functional.conv_transpose2d(
+        a, w.cpu().double(), None, st, pad, extra, groups, dl
+    )
+    g = torch.randn(y.shape, device=x.device)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        dx = flag_gems.convolution_overrideable_backward(
+            seed, x, w, st, pad, dl, True, extra, groups
+        )
+        expected = torch.autograd.grad(y, a, seed.cpu().double(), retain_graph=True)[0]
+        torch.testing.assert_close(dx.cpu().double(), expected, rtol=3e-5, atol=3e-5)
+        assert torch.equal(seed, old)
