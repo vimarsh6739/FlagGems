@@ -26,10 +26,18 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def relu6_forward(x):
-    return tl.minimum(tl.maximum(x, 0), 6)
+    # Saturation includes the two boundary values.
+    return tl.where(x > 0, tl.where(x >= 6, 6, x), 0)
 
 
 def relu6_(A):
     logger.debug("GEMS RELU6_")
     out = relu6_forward(A, out0=A)
     return out
+
+
+def primal_vjp(grad, x):
+    """Point before overwrite. The generated tensor kernel has separate pointers."""
+    from flag_gems.utils.vtc import pointwise_vjp
+
+    return pointwise_vjp(relu6_forward, grad, x)[0]
