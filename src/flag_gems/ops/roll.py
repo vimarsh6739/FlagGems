@@ -91,6 +91,18 @@ def roll_backward(grad: torch.Tensor, shifts, dims=None) -> torch.Tensor:
                     shift,
                     BLOCK=1024,
                 )
+            block = _single_block(seed, n)
+            return linear_vjp(
+                _roll_single_dim_kernel.jit_function,
+                (triton.cdiv(n, block),),
+                seed,
+                seed.new_zeros(seed.shape),
+                n,
+                seed.shape[d],
+                shift,
+                seed.stride(d),
+                BLOCK=block,
+            )
     inverse_shifts = tuple(-shift for shift in reversed(_as_tuple(shifts)))
     inverse_dims = None
     if dims is not None and not _is_empty_sequence(dims):
@@ -396,6 +408,10 @@ def _launch_roll_last_dim_kernel(
     _roll_last_dim_kernel[grid](inp, out, numel, width, shift, BLOCK=1024)
 
 
+def _single_block(inp, numel):
+    return 512 if inp.dtype is torch.float32 and numel <= (1 << 18) else 1024
+
+
 def _launch_roll_single_dim_kernel(
     inp: torch.Tensor,
     out: torch.Tensor,
@@ -407,9 +423,7 @@ def _launch_roll_single_dim_kernel(
         return
 
     numel = out.numel()
-    block = 1024
-    if inp.dtype is torch.float32 and numel <= (1 << 18):
-        block = 512
+    block = _single_block(inp, numel)
     grid = lambda meta: (triton.cdiv(numel, meta["BLOCK"]),)
     _roll_single_dim_kernel[grid](
         inp,
