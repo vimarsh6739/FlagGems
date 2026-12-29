@@ -83,3 +83,24 @@ def test_affine_grid_generator_backward_3d(shape, dtype, align_corners):
     res_out = flag_gems.affine_grid_generator_backward(grad_output, size, align_corners)
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=D * H * W * 3)
+
+
+@pytest.mark.parametrize(
+    "shape,align", [((3, 2, 11, 17), True), ((2, 3, 9, 25), False)]
+)
+def test_vtc_affine_grid(shape, align):
+    torch.manual_seed(502)
+    arg = torch.randn(shape[0], 3, 2, device=flag_gems.device).mT
+    before = arg.clone()
+    a = arg.cpu().double().requires_grad_()
+    y = flag_gems.affine_grid_generator(arg, shape, align)
+    z = torch.nn.functional.affine_grid(a, shape, align_corners=align)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=2e-6, atol=2e-6)
+    seed = torch.randn(*y.shape, 2, device=arg.device)[..., 0]
+    old = seed.clone()
+    for g in (seed, torch.zeros_like(seed), seed):
+        got = flag_gems.affine_grid_generator_backward(g, shape, align)
+        expected = torch.autograd.grad(z, a, g.cpu().double(), retain_graph=True)[0]
+        torch.testing.assert_close(got.cpu(), expected.float(), rtol=5e-6, atol=3e-5)
+    assert torch.equal(arg, before)
+    assert torch.equal(seed, old)

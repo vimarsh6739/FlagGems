@@ -69,40 +69,57 @@ def affine_grid_generator_kernel(
     # theta[n, 1, 0], theta[n, 1, 1], theta[n, 1, 2]
     theta_base = n * THETA_STRIDE0
 
+    # The last partial block can address a non-existent batch item.
+    # Guard each read as well as the output store so its reverse is safe.
+    coord_dtype: tl.constexpr = (
+        tl.float64 if theta_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
     theta_00 = tl.load(
-        theta_ptr + theta_base + 0 * THETA_STRIDE1 + 0 * THETA_STRIDE2
-    ).to(tl.float32)
+        theta_ptr + theta_base + 0 * THETA_STRIDE1 + 0 * THETA_STRIDE2,
+        mask=mask,
+        other=0.0,
+    ).to(coord_dtype)
     theta_01 = tl.load(
-        theta_ptr + theta_base + 0 * THETA_STRIDE1 + 1 * THETA_STRIDE2
-    ).to(tl.float32)
+        theta_ptr + theta_base + 0 * THETA_STRIDE1 + 1 * THETA_STRIDE2,
+        mask=mask,
+        other=0.0,
+    ).to(coord_dtype)
     theta_02 = tl.load(
-        theta_ptr + theta_base + 0 * THETA_STRIDE1 + 2 * THETA_STRIDE2
-    ).to(tl.float32)
+        theta_ptr + theta_base + 0 * THETA_STRIDE1 + 2 * THETA_STRIDE2,
+        mask=mask,
+        other=0.0,
+    ).to(coord_dtype)
     theta_10 = tl.load(
-        theta_ptr + theta_base + 1 * THETA_STRIDE1 + 0 * THETA_STRIDE2
-    ).to(tl.float32)
+        theta_ptr + theta_base + 1 * THETA_STRIDE1 + 0 * THETA_STRIDE2,
+        mask=mask,
+        other=0.0,
+    ).to(coord_dtype)
     theta_11 = tl.load(
-        theta_ptr + theta_base + 1 * THETA_STRIDE1 + 1 * THETA_STRIDE2
-    ).to(tl.float32)
+        theta_ptr + theta_base + 1 * THETA_STRIDE1 + 1 * THETA_STRIDE2,
+        mask=mask,
+        other=0.0,
+    ).to(coord_dtype)
     theta_12 = tl.load(
-        theta_ptr + theta_base + 1 * THETA_STRIDE1 + 2 * THETA_STRIDE2
-    ).to(tl.float32)
+        theta_ptr + theta_base + 1 * THETA_STRIDE1 + 2 * THETA_STRIDE2,
+        mask=mask,
+        other=0.0,
+    ).to(coord_dtype)
 
     # Compute normalized coordinates
     # align_corners=True: normalized = 2.0 * coord / (size - 1) - 1.0
     # align_corners=False: normalized = (2.0 * coord + 1.0) / size - 1.0
-    h_float = h.to(tl.float32)
-    w_float = w.to(tl.float32)
-    H_float = H.to(tl.float32)
-    W_float = W.to(tl.float32)
+    h_float = h.to(coord_dtype)
+    w_float = w.to(coord_dtype)
+    H_float = H.to(coord_dtype)
+    W_float = W.to(coord_dtype)
 
     if align_corners:
         # Use step-based formula matching PyTorch's internal computation pattern,
         # allowing Triton to generate FMA instructions for better precision.
-        step_x = 2.0 / (W_float - 1.0)
-        step_y = 2.0 / (H_float - 1.0)
-        norm_x = w_float * step_x - 1.0
-        norm_y = h_float * step_y - 1.0
+        step_x = 2.0 / tl.maximum(W_float - 1.0, 1.0)
+        step_y = 2.0 / tl.maximum(H_float - 1.0, 1.0)
+        norm_x = tl.where(W > 1, w_float * step_x - 1.0, 0.0)
+        norm_y = tl.where(H > 1, h_float * step_y - 1.0, 0.0)
     else:
         step_x = 2.0 / W_float
         step_y = 2.0 / H_float

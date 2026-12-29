@@ -19,197 +19,13 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.affine_grid_generator import affine_grid_generator_kernel
+from flag_gems.utils.vtc_linear import linear_vjp
+
 logger = logging.getLogger(__name__)
 
 
-@triton.jit
-def _affine_grid_generator_backward_2d_kernel(
-    grad_output_ptr,
-    grad_theta_ptr,
-    N,
-    H,
-    W,
-    align_corners: tl.constexpr,
-    BLOCK_W: tl.constexpr,
-):
-    """
-    Each program computes all 6 grad_theta elements for one batch element.
-    Uses the separable structure: x depends only on w, y depends only on h.
-
-    grad_theta[n,0,0] = sum_h sum_w grad[n,h,w,0] * x(w)
-    grad_theta[n,0,1] = sum_h sum_w grad[n,h,w,0] * y(h)
-    grad_theta[n,0,2] = sum_h sum_w grad[n,h,w,0]
-    grad_theta[n,1,0] = sum_h sum_w grad[n,h,w,1] * x(w)
-    grad_theta[n,1,1] = sum_h sum_w grad[n,h,w,1] * y(h)
-    grad_theta[n,1,2] = sum_h sum_w grad[n,h,w,1]
-
-    Strategy: iterate over h, for each h tile over w with BLOCK_W.
-    This gives better numerical stability since we accumulate along W first.
-    """
-    acc_dtype = (
-        tl.float64 if grad_output_ptr.type.element_ty == tl.float64 else tl.float32
-    )
-    batch_id = tl.program_id(0)
-
-    # Accumulators for all 6 output elements
-    acc_00 = tl.zeros((), dtype=acc_dtype)  # grad[...,0] * x
-    acc_01 = tl.zeros((), dtype=acc_dtype)  # grad[...,0] * y
-    acc_02 = tl.zeros((), dtype=acc_dtype)  # grad[...,0] * 1
-    acc_10 = tl.zeros((), dtype=acc_dtype)  # grad[...,1] * x
-    acc_11 = tl.zeros((), dtype=acc_dtype)  # grad[...,1] * y
-    acc_12 = tl.zeros((), dtype=acc_dtype)  # grad[...,1] * 1
-
-    # Base offset for this batch
-    batch_offset = batch_id * H * W * 2
-
-    # Precompute x coordinates for all w positions
-    # We tile over w with BLOCK_W
-    num_w_tiles = tl.cdiv(W, BLOCK_W)
-
-    for h in range(H):
-        # y coordinate for this row
-        h_f = h.to(acc_dtype)
-        if align_corners:
-            y_val = (
-                2.0 * h_f / (H - 1) - 1.0 if H > 1 else tl.zeros((), dtype=acc_dtype)
-            )
-        else:
-            y_val = (2.0 * h_f + 1.0) / H - 1.0
-
-        # Row base offset
-        row_offset = batch_offset + h * W * 2
-
-        # Accumulate along W in tiles
-        row_sum_g0 = tl.zeros([BLOCK_W], dtype=acc_dtype)
-        row_sum_g1 = tl.zeros([BLOCK_W], dtype=acc_dtype)
-        row_sum_g0x = tl.zeros([BLOCK_W], dtype=acc_dtype)
-        row_sum_g1x = tl.zeros([BLOCK_W], dtype=acc_dtype)
-
-        for w_tile in range(num_w_tiles):
-            w_offs = w_tile * BLOCK_W + tl.arange(0, BLOCK_W)
-            w_mask = w_offs < W
-
-            # x coordinates
-            if align_corners:
-                x_coords = (
-                    2.0 * w_offs.to(acc_dtype) / (W - 1) - 1.0
-                    if W > 1
-                    else tl.zeros([BLOCK_W], dtype=acc_dtype)
-                )
-            else:
-                x_coords = (2.0 * w_offs.to(acc_dtype) + 1.0) / W - 1.0
-
-            # Load grad_output[n, h, w, 0] and grad_output[n, h, w, 1]
-            ptrs_0 = grad_output_ptr + row_offset + w_offs * 2
-            ptrs_1 = grad_output_ptr + row_offset + w_offs * 2 + 1
-
-            g0 = tl.load(ptrs_0, mask=w_mask, other=0.0).to(acc_dtype)
-            g1 = tl.load(ptrs_1, mask=w_mask, other=0.0).to(acc_dtype)
-
-            row_sum_g0 += g0
-            row_sum_g1 += g1
-            row_sum_g0x += g0 * x_coords
-            row_sum_g1x += g1 * x_coords
-
-        # Reduce the row sums
-        s_g0 = tl.sum(row_sum_g0, axis=0)
-        s_g1 = tl.sum(row_sum_g1, axis=0)
-        s_g0x = tl.sum(row_sum_g0x, axis=0)
-        s_g1x = tl.sum(row_sum_g1x, axis=0)
-
-        # Accumulate into final results
-        acc_00 += s_g0x
-        acc_01 += s_g0 * y_val
-        acc_02 += s_g0
-        acc_10 += s_g1x
-        acc_11 += s_g1 * y_val
-        acc_12 += s_g1
-
-    # Store results
-    out_base = batch_id * 6
-    tl.store(grad_theta_ptr + out_base + 0, acc_00)
-    tl.store(grad_theta_ptr + out_base + 1, acc_01)
-    tl.store(grad_theta_ptr + out_base + 2, acc_02)
-    tl.store(grad_theta_ptr + out_base + 3, acc_10)
-    tl.store(grad_theta_ptr + out_base + 4, acc_11)
-    tl.store(grad_theta_ptr + out_base + 5, acc_12)
-
-
-@triton.jit
-def _affine_grid_backward_2d_per_elem_kernel(
-    grad_output_ptr,
-    grad_theta_ptr,
-    N,
-    H,
-    W,
-    align_corners: tl.constexpr,
-    BLOCK_W: tl.constexpr,
-):
-    """
-    Per-element kernel: grid=(N*6,), each program computes one grad_theta element.
-    Better parallelism for small N with large H*W.
-    """
-    acc_dtype = (
-        tl.float64 if grad_output_ptr.type.element_ty == tl.float64 else tl.float32
-    )
-    pid = tl.program_id(0)
-    batch_id = pid // 6
-    elem_id = pid % 6
-    i = elem_id // 3  # output channel (0 or 1)
-    j = elem_id % 3  # coord index (0=x, 1=y, 2=ones)
-
-    batch_offset = batch_id * H * W * 2
-    num_w_tiles = tl.cdiv(W, BLOCK_W)
-
-    acc = tl.zeros((), dtype=acc_dtype)
-
-    for h in range(H):
-        # Always compute y_val
-        h_f = h.to(acc_dtype)
-        if align_corners:
-            y_val = (
-                2.0 * h_f / (H - 1) - 1.0 if H > 1 else tl.zeros((), dtype=acc_dtype)
-            )
-        else:
-            y_val = (2.0 * h_f + 1.0) / H - 1.0
-
-        row_offset = batch_offset + h * W * 2
-
-        row_acc = tl.zeros([BLOCK_W], dtype=acc_dtype)
-
-        for w_tile in range(num_w_tiles):
-            w_offs = w_tile * BLOCK_W + tl.arange(0, BLOCK_W)
-            w_mask = w_offs < W
-
-            # Load grad_output[n, h, w, i]
-            ptrs = grad_output_ptr + row_offset + w_offs * 2 + i
-            g = tl.load(ptrs, mask=w_mask, other=0.0).to(acc_dtype)
-
-            # x coordinates
-            if align_corners:
-                x_coords = (
-                    2.0 * w_offs.to(acc_dtype) / (W - 1) - 1.0
-                    if W > 1
-                    else tl.zeros([BLOCK_W], dtype=acc_dtype)
-                )
-            else:
-                x_coords = (2.0 * w_offs.to(acc_dtype) + 1.0) / W - 1.0
-
-            # Select: j==0 -> g*x, j==1 -> g (multiply by y later), j==2 -> g
-            # We compute g*x when j==0, otherwise just g
-            contrib = tl.where(j == 0, g * x_coords, g)
-            row_acc += contrib
-
-        row_sum = tl.sum(row_acc, axis=0)
-
-        # For j==1, multiply by y_val; otherwise use as-is
-        contrib_h = tl.where(j == 1, row_sum * y_val, row_sum)
-        acc += contrib_h
-
-    out_offset = batch_id * 6 + elem_id
-    tl.store(grad_theta_ptr + out_offset, acc)
-
-
+# Only the 2D operator has a corresponding FlagGems primal.
 @triton.jit
 def _affine_grid_generator_backward_3d_kernel(
     grad_output_ptr,
@@ -381,41 +197,28 @@ def affine_grid_generator_backward(grad_output, size, align_corners):
     if len(size) == 4:
         # 2D case: size = [N, C, H, W], grad_output = [N, H, W, 2]
         H, W = size[2], size[3]
-        grad_theta = torch.empty(
-            N, 2, 3, device=grad_output.device, dtype=grad_output.dtype
-        )
-
-        # Choose BLOCK_W: cover W in as few tiles as possible
-        BLOCK_W = min(triton.next_power_of_2(W), 1024)
-        if BLOCK_W < 32:
-            BLOCK_W = 32
-
-        # Use per-element parallelism when N is small and HW is large
-        # This gives better GPU utilization for cases like N=1, H=1024, W=1024
-        if N <= 4 and H * W > 4096:
-            grid = (N * 6,)
-            _affine_grid_backward_2d_per_elem_kernel[grid](
-                grad_output,
-                grad_theta,
-                N,
-                H,
-                W,
-                align_corners,
-                BLOCK_W=BLOCK_W,
-            )
-        else:
-            grid = (N,)
-            _affine_grid_generator_backward_2d_kernel[grid](
-                grad_output,
-                grad_theta,
-                N,
-                H,
-                W,
-                align_corners,
-                BLOCK_W=BLOCK_W,
-            )
+        if tuple(grad_output.shape) != (N, H, W, 2):
+            raise ValueError("grad_output must have shape (N,H,W,2)")
+        # The coordinates depend only on the grid. Use a zero evaluation
+        # point and retain FP32 accumulation for half precision outputs.
+        dtype = torch.float64 if grad_output.dtype == torch.float64 else torch.float32
+        point = grad_output.new_zeros((N, 2, 3), dtype=dtype)
+        seed = grad_output.to(dtype)
+        grad_theta = linear_vjp(
+            affine_grid_generator_kernel.jit_function,
+            (triton.cdiv(N * H * W * 2, 128),),
+            seed,
+            point,
+            N,
+            H,
+            W,
+            align_corners,
+            *seed.stride(),
+            *point.stride(),
+            BLOCK_SIZE=128,
+            output_first=True,
+        ).to(grad_output.dtype)
     else:
-        # 3D case: size = [N, C, D, H, W], grad_output = [N, D, H, W, 3]
         D, H, W = size[2], size[3], size[4]
         grad_theta = torch.empty(
             N, 3, 4, device=grad_output.device, dtype=grad_output.dtype
