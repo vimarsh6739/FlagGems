@@ -52,3 +52,51 @@ def test_igamma_backward(shape, dtype):
     h = 1e-6
     fd = (torch.igamma(a_cpu, x_cpu + h) - torch.igamma(a_cpu, x_cpu - h)) / (2.0 * h)
     utils.gems_assert_close(res_dx, fd * g_cpu, dtype, atol=1e-4)
+
+
+@pytest.mark.igamma_backward
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_igamma_positive(dtype):
+    from flag_gems.ops.igamma import igamma_vtc
+
+    a = (
+        torch.tensor(
+            [0.125, 0.25, 0.5, 1, 1.5, 2, 3, 4, 2.5, 3.5, 0.75, 4.125],
+            device=flag_gems.device,
+            dtype=dtype,
+        )
+        .repeat(3, 1)
+        .T
+    )
+    x = (
+        torch.tensor(
+            [0.125, 0.875, 4.75, 1, 2.5, 1, 2, 3, 6.25, 0.5, 30, 1000],
+            device=a.device,
+            dtype=dtype,
+        )
+        .repeat(3, 1)
+        .T.requires_grad_()
+    )
+    old_a = a.clone()
+    old_x = x.detach().clone()
+    y = igamma_vtc(a, x)
+    ref = x.detach().cpu().double().requires_grad_()
+    z = torch.igamma(a.cpu().double(), ref)
+    tol = {
+        torch.float32: 3e-6,
+        torch.float64: 1e-11,
+        torch.float16: 2e-3,
+        torch.bfloat16: 8e-3,
+    }[dtype]
+    torch.testing.assert_close(y.cpu().double(), z, rtol=tol, atol=tol)
+    saved = y.detach().clone()
+    g = torch.randn_like(y)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        (got,) = torch.autograd.grad(y, x, seed, retain_graph=True)
+        (want,) = torch.autograd.grad(z, ref, seed.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(got.cpu().double(), want, rtol=tol, atol=tol)
+        assert torch.equal(seed, old)
+        assert torch.equal(y, saved)
+        assert torch.equal(x, old_x)
+        assert torch.equal(a, old_a)

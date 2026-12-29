@@ -18,6 +18,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 import flag_gems
 from flag_gems.runtime import torch_device_fn
@@ -38,6 +39,7 @@ def igamma_kernel(
     out_ptr,
     n_elements,
     BLOCK_SIZE: tl.constexpr,
+    REVERSE: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
     block_start = pid * BLOCK_SIZE
@@ -114,7 +116,9 @@ def igamma_kernel(
     # lane of the block satisfies x < a + 1 (block-uniform test, mirroring what a
     # SIMT library does when a whole warp takes the same branch).
     result = series_res
-    if tl.max(x_f32 - a_f32) >= 1.0:
+    # Avoid carrying an active loop tape across an scf.if in
+    # reverse. The original per-lane selection remains in force.
+    if REVERSE or tl.max(x_f32 - a_f32) >= 1.0:
         fpmin = 1e-30
         b = x_f32 + 1.0 - a_f32
         c = b * 0.0 + 1.0e30
@@ -312,3 +316,50 @@ def _igamma_forward(a, x):
     with torch_device_fn.device(a.device):
         igamma_kernel[grid](a, x, output, n_elements, BLOCK_SIZE=block_size)
     return output
+
+
+class _PositiveVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a, x):
+        ctx.save_for_backward(a, x)
+        return _igamma_forward(a, x)
+
+    @staticmethod
+    def backward(ctx, grad):
+        a, x = ctx.saved_tensors
+        n = x.numel()
+        dx = x.new_zeros(x.shape)
+        if n:
+            # An inactive continued fraction can have a zero divisor,
+            # or an inactive series can overflow. Preserve zero activity.
+            reverse = vtc.autodiff(
+                igamma_kernel,
+                fast_math=True,
+                strong_zero=True,
+                zeroed_grad_args=("x_ptr",),
+            )
+            with torch_device_fn.device(x.device):
+                reverse[(triton.cdiv(n, 512),)](
+                    vtc.Const(a.contiguous()),
+                    vtc.Duplicated(x.contiguous(), dx),
+                    vtc.DuplicatedNoNeed.from_seed(grad),
+                    n,
+                    BLOCK_SIZE=512,
+                    REVERSE=True,
+                )
+        return None, dx
+
+
+def igamma_vtc(a, x):
+    """Differentiate the positive finite kernel in x. Requires a,x > 0.
+
+    This entry differentiates the numerical approximation. The separate
+    backward-data API also has a prescribed endpoint convention at zero.
+    """
+    if (
+        a.dtype != x.dtype
+        or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or x.shape != a.shape
+    ):
+        raise NotImplementedError("igamma_vtc needs matching FP16, BF16 or FP32 inputs")
+    return _PositiveVTC.apply(a, x)
