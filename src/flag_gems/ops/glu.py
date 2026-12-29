@@ -20,11 +20,13 @@ from functools import lru_cache
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.triton_version_utils import HAS_TLE
+from flag_gems.utils.vtc import _BoundEntry, _reverse
 
 logger = logging.getLogger(__name__)
 exp = tl_extra_shim.exp
@@ -54,7 +56,7 @@ def _next_pow2(x: int) -> int:
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def glu_kernel(a, b):
-    sigmoid_b = 1 / (1 + exp(-b.to(tl.float32)))
+    sigmoid_b = 1 / (1 + tl.exp(-b.to(tl.float32)))
     result = a * sigmoid_b
     return result
 
@@ -424,8 +426,22 @@ def glu(self, dim=-1):
 def glu_backward(grad_output, self, dim=-1):
     assert self.shape[dim] % 2 == 0, "Split dimension must be even"
     logger.debug("GEMS GLU_BACKWARD")
-    a, b = torch.chunk(self, 2, dim=dim)
-    grad_input = torch.empty_like(self, memory_format=torch.contiguous_format)
-    grad_a, grad_b = torch.chunk(grad_input, 2, dim=dim)
-    glu_backward_kernel(grad_output, a, b, out0=grad_a, out1=grad_b)
-    return grad_input
+    # Match primal and shadow view strides, including a split on an inner axis.
+    a, b = torch.chunk(self.contiguous(), 2, dim=dim)
+    grad = torch.zeros_like(self, memory_format=torch.contiguous_format)
+    if not self.numel():
+        return grad
+    da, db = torch.chunk(grad, 2, dim=dim)
+    seed = grad_output.expand_as(a).contiguous()
+    primal = glu_kernel.materialize(a.ndim)
+    reverse = _reverse(primal.jit_function, (0, 1), False)
+    entry = _BoundEntry(
+        reverse,
+        (
+            vtc.Duplicated(a, da),
+            vtc.Duplicated(b, db),
+            vtc.DuplicatedNoNeed.from_seed(seed),
+        ),
+    )
+    primal.wrapper(a, b, out0=seed, _entry=entry)
+    return grad

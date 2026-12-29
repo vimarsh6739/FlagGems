@@ -71,3 +71,18 @@ def test_glu_large_last_dim(shape, dtype):
     ref_out = torch.nn.functional.glu(ref_inp, dim=-1)
     res_out = flag_gems.glu(res_inp, dim=-1)
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.glu_backward
+@pytest.mark.parametrize("dim", [0, 1, -1])
+def test_glu_split_vjp(dim):
+    torch.manual_seed(42)
+    x = torch.randn(12, 30, 62, device=flag_gems.device).transpose(1, 2)
+    ref = x.cpu().double().requires_grad_()
+    y = torch.nn.functional.glu(ref, dim)
+    dy = torch.randn(y.shape, device=x.device)
+    saved = dy.clone()
+    (expected,) = torch.autograd.grad(y, ref, dy.cpu().double())
+    actual = flag_gems.glu_backward(dy, x, dim)
+    torch.testing.assert_close(actual.cpu().double(), expected, atol=2e-6, rtol=3e-6)
+    assert torch.equal(saved, dy)
