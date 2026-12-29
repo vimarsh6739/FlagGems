@@ -18,8 +18,10 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops.div import true_divide as _div_true_divide
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +58,7 @@ def _div_flat_kernel(
     B_SCALAR: tl.constexpr,
     INT64: tl.constexpr,
     NUM_CTAS: tl.constexpr,
+    STEPS: tl.constexpr = 0,
 ):
     pid = tl.program_id(0)
     if INT64:
@@ -67,9 +70,13 @@ def _div_flat_kernel(
         base = pid * BLOCK
         step = tl.num_programs(0) * BLOCK
 
-    for start in range(base, n, step):
+    # The forward keeps the exact per-program trip count. For AD
+    # use a host-known upper bound and mask the final partial wave.
+    trips = STEPS if STEPS else 1 + (n - 1 - base) // step
+    for k in range(trips):
+        start = base + k * step
         offs = start + arange
-        mask = offs < n
+        mask = (offs >= 0) & (offs < n)
 
         if A_SCALAR:
             a = a_val
@@ -361,3 +368,79 @@ def true_divide_tensor(A, B):
     """Canonical Tensor overload for element-wise true division."""
     logger.debug("GEMS TRUE_DIVIDE")
     return true_divide(A, B)
+
+
+def _bind_inputs(x, y, grad, needs):
+    shape = torch.broadcast_shapes(x.shape, y.shape)
+    if (
+        grad.shape != shape
+        or grad.device != x.device
+        or y.device != x.device
+        or len(needs) != 2
+    ):
+        raise ValueError("Expected matching tensor inputs and an output cotangent")
+    if (
+        x.dtype != y.dtype
+        or x.dtype != grad.dtype
+        or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        raise TypeError("Expected equal real floating dtypes")
+    points = []
+    parts = []
+    bindings = []
+    zeroed = []
+    for t, on, key in zip((x, y), needs, ("a_ptr", "b_ptr")):
+        # The general kernel indexes by physical offset. Preserve
+        # non-overlapping input strides for the zeroed shadows too.
+        point = t.resolve_neg()
+        if on and not torch.ops.aten.is_non_overlapping_and_dense(point):
+            # Distinct logical entries need distinct adjoints even
+            # when the caller passed an already expanded view.
+            point = point.contiguous()
+        if t.shape != shape and t.dtype != torch.float32:
+            point = point.float()
+        points.append(point)
+        if on:
+            shadow = torch.empty_strided(
+                point.shape, point.stride(), device=t.device, dtype=point.dtype
+            ).zero_()
+            parts.append(shadow)
+            bindings.append(vtc.Duplicated(point, shadow))
+            zeroed.append(key)
+        else:
+            parts.append(None)
+            bindings.append(vtc.Const(point))
+    seed = grad.resolve_neg().contiguous()
+    bindings.append(vtc.DuplicatedNoNeed.from_seed(seed))
+    return points, parts, bindings, tuple(zeroed)
+
+
+def flat_vjp(grad, x, y, needs=(True, True)):
+    """Reverse the persistent flat specialization for two contiguous tensors."""
+    if x.shape != y.shape or not x.is_contiguous() or not y.is_contiguous():
+        raise ValueError("Expected two contiguous inputs of equal shape")
+    _, parts, args, zeroed = _bind_inputs(x, y, grad, needs)
+    n = x.numel()
+    if n and zeroed:
+        block = _FLAT_BLOCK
+        while block > n:
+            block //= 2
+        grid = (min(triton.cdiv(n, block), _FLAT_CTAS),)
+        with torch_device_fn.device(x.device):
+            reverse = vtc.autodiff(
+                _div_flat_kernel, fast_math=True, zeroed_grad_args=zeroed
+            )
+            reverse[grid](
+                *args,
+                n,
+                0.0,
+                0.0,
+                A_SCALAR=False,
+                B_SCALAR=False,
+                INT64=n > _INT32_MAX,
+                BLOCK=block,
+                NUM_CTAS=_FLAT_CTAS,
+                STEPS=triton.cdiv(n, grid[0] * block),
+                num_warps=1,
+            )
+    return tuple(parts)
