@@ -203,3 +203,14 @@ def acosh_(A):
     acosh_func(A, out0=A)
     torch.autograd.graph.increment_version(A)
     return A
+
+
+def acosh_primal_vjp(grad_output, x):
+    """Differentiate the real smooth domain x > 1.
+
+    The independent ATen formula specifies gradients even outside the
+    real domain, where the original primal explicitly returns NaN.
+    """
+    from flag_gems.utils.vtc import pointwise_vjp
+
+    return pointwise_vjp(acosh_func, grad_output.float(), x.float())[0].to(x.dtype)

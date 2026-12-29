@@ -644,3 +644,23 @@ def test_acosh_inplace_backward_fused_kernel_count(dtype):
     ]
     backward = [(name, count) for name, count in launches if "acosh_backward" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
+
+
+@pytest.mark.acosh_backward
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_acosh_primal_vjp(dtype):
+    from flag_gems.ops.acosh import acosh_primal_vjp
+
+    x = torch.randn(13, 71, dtype=dtype, device=flag_gems.device)
+    x = x.abs() + 1.125
+    ref = x.cpu().double().requires_grad_()
+    y = flag_gems.acosh(x)
+    expected = torch.acosh(ref)
+    torch.testing.assert_close(y.cpu(), expected.to(dtype))
+    dy = torch.randn_like(x)
+    for seed in (dy, torch.zeros_like(dy), dy):
+        gold = torch.autograd.grad(
+            expected, ref, seed.cpu().double(), retain_graph=True
+        )[0]
+        dx = acosh_primal_vjp(seed, x)
+        torch.testing.assert_close(dx.cpu(), gold.to(dtype))
