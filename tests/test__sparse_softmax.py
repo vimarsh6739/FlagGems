@@ -770,7 +770,8 @@ def test_vtc_sparse_softmax_weight(single):
 
 
 @pytest.mark.sparse_softmax
-def test_vtc_sparse_softmax_scalar_scatter():
+@pytest.mark.parametrize("dense", [(), (3, 2)])
+def test_vtc_sparse_softmax_scatter(dense):
     from flag_gems.ops._sparse_softmax import _plan, _SparseSoftmax
 
     ids = (
@@ -778,13 +779,13 @@ def test_vtc_sparse_softmax_scalar_scatter():
         .T.contiguous()
         .to(flag_gems.device)
     )
-    cfg = _plan((251, 7), 2, 0, (), ids.shape[1], ids, torch.float32, True)
+    cfg = _plan((251, 7) + dense, 2, 0, dense, ids.shape[1], ids, torch.float32, True)
     assert not cfg["contig"]
-    values = torch.randn(ids.shape[1], device=ids.device, requires_grad=True)
+    values = torch.randn(ids.shape[1], *dense, device=ids.device, requires_grad=True)
     before = values.detach().clone()
     ref = values.detach().double().cpu().requires_grad_()
     actual = _SparseSoftmax.apply(values, cfg)
-    expected = ref.view(251, 7).softmax(0).flatten()
+    expected = ref.view(251, 7, *dense).softmax(0).reshape_as(ref)
     torch.testing.assert_close(actual.cpu().double(), expected, atol=3e-6, rtol=3e-6)
     g = torch.randn_like(actual)
     for seed in (g, torch.zeros_like(g), -g, g):

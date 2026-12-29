@@ -460,55 +460,6 @@ def _dense_softmax_kernel(
 # backward kernels
 # ---------------------------------------------------------------------------
 @triton.jit
-def _bw_group_kernel(
-    slot_ptr, g_ptr, o_ptr, sbuf_ptr, total, BLOCK: tl.constexpr, ACC64: tl.constexpr
-):
-    """Accumulate ``g*out`` per reduce group and dense position.
-
-    ``slot_ptr`` is the per-element compact slot (length ``total``); for
-    ``m > 1`` its group space is the (reduce group, dense position) pair, so
-    the sum is taken per position as the backward requires instead of across
-    positions.
-    """
-    pid = tl.program_id(0)
-    e = pid * BLOCK + tl.arange(0, BLOCK)
-    msk = e < total
-    g = tl.load(slot_ptr + e, mask=msk, other=0)
-    gg = tl.load(g_ptr + e, mask=msk, other=0.0)
-    oo = tl.load(o_ptr + e, mask=msk, other=0.0)
-    if ACC64:
-        p = gg.to(tl.float64) * oo.to(tl.float64)
-    else:
-        p = gg * oo
-    tl.atomic_add(sbuf_ptr + g, p, mask=msk)
-
-
-@triton.jit
-def _bw_write_kernel(
-    slot_ptr,
-    s_ptr,
-    g_ptr,
-    o_ptr,
-    dv_ptr,
-    total,
-    BLOCK: tl.constexpr,
-    ACC64: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    e = pid * BLOCK + tl.arange(0, BLOCK)
-    msk = e < total
-    g = tl.load(slot_ptr + e, mask=msk, other=0)
-    s = tl.load(s_ptr + g, mask=msk, other=0.0)
-    gg = tl.load(g_ptr + e, mask=msk, other=0.0)
-    oo = tl.load(o_ptr + e, mask=msk, other=0.0)
-    if ACC64:
-        dv = oo.to(tl.float64) * (gg.to(tl.float64) - s)
-    else:
-        dv = oo * (gg - s)
-    tl.store(dv_ptr + e, dv, mask=msk)
-
-
-@triton.jit
 def _bw_entry_kernel(
     g_ptr, o_ptr, dv_ptr, total, BLOCK: tl.constexpr, ACC64: tl.constexpr
 ):
@@ -651,12 +602,12 @@ class _SparseSoftmax(torch.autograd.Function):
                     _singleton_backward(grad_out, out_values, dv, values)
                 elif cfg["contig"] and cfg["group_bw"]:
                     _run_backward(cfg, grad_out, out_values, dv, values)
-                elif cfg["m"] == 1 and cfg["group_bw"]:
+                elif cfg["group_bw"]:
                     _scatter_backward(cfg, grad_out, dv, values)
                 else:
-                    # The separate payload scatter kernels and
-                    # ATen's entry-local negative dimension contract.
-                    _case_a_backward(cfg, grad_out, out_values, dv)
+                    # ATen specifies an entry-local surrogate for negative
+                    # sparse dimensions. It is not the group softmax VJP.
+                    _entry_backward(cfg, grad_out, out_values, dv)
             else:
                 _case_b_backward(cfg, grad_out, out_values, dv, values)
         return dv, None
@@ -757,8 +708,18 @@ def _scatter_backward(cfg, grad_out, dv, values):
     mx = values.new_full((cfg["G"],), float("-inf"))
     sums = torch.zeros_like(mx)
     weights = torch.empty_like(values)
-    maximum, exponential = _scatter_max1_kernel, _scatter_sum1_kernel
-    normalize = _normalize1_kernel if cfg["m"] == 1 else _normalize_kernel
+    if cfg["m"] == 1:
+        maximum, exponential, normalize = (
+            _scatter_max1_kernel,
+            _scatter_sum1_kernel,
+            _normalize1_kernel,
+        )
+    else:
+        maximum, exponential, normalize = (
+            _scatter_max_kernel,
+            _scatter_sum_kernel,
+            _normalize_kernel,
+        )
     maximum[grid](slots, values, mx, total, **opts)
     exponential[grid](slots, values, mx, sums, weights, total, **opts)
     dsums, dweights = _weight_vjp(normalize, slots, sums, weights, grad_out)
@@ -829,44 +790,10 @@ def _run_backward(cfg, grad_out, out_values, dv, values):
     )
 
 
-def _case_a_backward(cfg, grad_out, out_values, dv):
-    device = grad_out.device
-    nnz = cfg["nnz"]
-    m = cfg["m"]
-    acc64 = cfg["acc64"]
-    total = nnz * m
-    BLOCK = 1024
-    grid = (triton.cdiv(total, BLOCK),)
-    if not cfg["group_bw"]:
-        _bw_entry_kernel[grid](
-            grad_out.reshape(nnz, m),
-            out_values.reshape(nnz, m),
-            dv.reshape(nnz, m),
-            total,
-            BLOCK=BLOCK,
-            ACC64=acc64,
-        )
-        return
-    duck = torch.float64 if acc64 else torch.float32
-    sbuf = torch.zeros(cfg["G"], dtype=duck, device=device)
-    _bw_group_kernel[grid](
-        cfg["slot"],
-        grad_out.reshape(nnz, m),
-        out_values.reshape(nnz, m),
-        sbuf,
-        total,
-        BLOCK=BLOCK,
-        ACC64=acc64,
-    )
-    _bw_write_kernel[grid](
-        cfg["slot"],
-        sbuf,
-        grad_out.reshape(nnz, m),
-        out_values.reshape(nnz, m),
-        dv.reshape(nnz, m),
-        total,
-        BLOCK=BLOCK,
-        ACC64=acc64,
+def _entry_backward(cfg, grad_out, out_values, dv):
+    total = grad_out.numel()
+    _bw_entry_kernel[(triton.cdiv(total, 1024),)](
+        grad_out, out_values, dv, total, BLOCK=1024, ACC64=cfg["acc64"]
     )
 
 
