@@ -105,8 +105,6 @@ _R0_SINGLE_TILE_MAX = 4096
 # fall back to the split grid, which tiles the class axis at _BLOCK_C instead.
 _R0_SINGLE_TILE_BLOCK_CAP = 2048
 _R0_SINGLE_TILE_BLOCK_CAP_FP64 = 1024
-_GRAD_BLOCK_D = 32
-_GRAD_BLOCK_K = 64
 
 
 # ---------------------------------------------------------------------------
@@ -253,7 +251,7 @@ def _finish_kernel(
 def _reduce_rows_kernel(
     rows_ptr,
     out_ptr,
-    N,
+    N: tl.constexpr,
     MEAN: tl.constexpr,
     ACC64: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -271,121 +269,6 @@ def _reduce_rows_kernel(
     if MEAN:
         total = total / N
     tl.store(out_ptr, total.to(out_ptr.dtype.element_ty))
-
-
-# ---------------------------------------------------------------------------
-# backward kernels
-# ---------------------------------------------------------------------------
-@libentry()
-@triton.jit
-def _membership_kernel(
-    t_ptr,
-    m_ptr,
-    C,
-    trs,
-    tcs,
-    BLOCK_T: tl.constexpr,
-    BLOCK_C: tl.constexpr,
-):
-    """Multiplicity of every class id inside the active target prefix of a row."""
-    row = tl.program_id(0)
-    bt = row * trs
-    stop = C
-    for t0 in range(0, C, BLOCK_T):
-        offs = t0 + tl.arange(0, BLOCK_T)
-        m = offs < C
-        tb = tl.load(t_ptr + bt + offs * tcs, mask=m, other=-1)
-        stop = tl.minimum(stop, tl.min(tl.where(m & (tb < 0), offs, C), axis=0))
-    for c0 in range(0, C, BLOCK_C):
-        offs = c0 + tl.arange(0, BLOCK_C)
-        cm = offs < C
-        cnt = tl.zeros((BLOCK_C,), dtype=tl.int32)
-        for t0 in range(0, stop, BLOCK_T):
-            jj = t0 + tl.arange(0, BLOCK_T)
-            jm = jj < stop
-            ids = tl.load(t_ptr + bt + jj * tcs, mask=jm, other=-2)
-            cnt += tl.sum(
-                ((ids[:, None] == offs[None, :]) & jm[:, None]).to(tl.int32), axis=0
-            )
-        tl.store(m_ptr + row * C + offs, cnt, mask=cm)
-
-
-@libentry()
-@triton.jit
-def _grad_kernel(
-    x_ptr,
-    m_ptr,
-    g_ptr,
-    go_ptr,
-    C,
-    srs,
-    scs,
-    gos,
-    n_mean,
-    ACC64: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    """d(loss)/dx for one (row, class tile), written once in the output dtype.
-
-    Each class ``d`` of the tile gets its own complete reduction over the whole
-    class axis, so the tile is the only writer of its slice and no atomics or
-    zero-initialised buffer are needed:
-
-    * ``d`` in ``S``: ``-m[d] * #{k in NT : 1 - x[d] + x[k] > 0}``.  The ``m[d]``
-      factor is what makes a duplicated target id contribute once per *entry*,
-      matching the native kernel, which walks the target prefix and subtracts
-      the hinge count again for every repeat of the id.
-    * ``d`` in ``NT``: ``sum_{k in S} m[k] * [1 - x[k] + x[d] > 0]``, i.e. one
-      count per active target entry, duplicates included.
-
-    Both reductions are evaluated for every ``d`` and selected at the end, which
-    keeps the tile branch-free.  The hinge is compared in the input element type,
-    as in the forward kernel, and the accumulator is ``at::acc_type``.
-
-    ``n_mean`` is the row count for reduction 1 and 1 otherwise; the ``1/(C *
-    n_mean)`` scale is formed here rather than passed in, because a host-side
-    Python float binds to an fp32 kernel slot and would cap the fp64 gradient at
-    fp32 precision.
-    """
-    row = tl.program_id(0)
-    pid_d = tl.program_id(1)
-    bx = row * srs
-    rb = row * C
-    if ACC64:
-        acc_ty: tl.constexpr = tl.float64
-    else:
-        acc_ty: tl.constexpr = tl.float32
-    # tl.full rather than ``.to``: a value Triton specialises to a literal 1
-    # arrives as a Python int, which has no ``.to``.  Forming the scale here
-    # rather than taking it as a host float matters for fp64, whose gradient
-    # would otherwise be capped at the fp32 precision of the argument slot.
-    scale = 1.0 / (tl.full((), 1.0, dtype=acc_ty) * C * n_mean)
-    # ``gos`` is 0 for a scalar upstream gradient, so the same expression reads
-    # the single element for reductions 1 and 2 and the per-row element for
-    # reduction 0, at whatever stride the caller's view has.
-    factor = tl.load(go_ptr + row * gos).to(acc_ty)
-    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
-    cm_d = offs_d < C
-    md = tl.load(m_ptr + rb + offs_d, mask=cm_d, other=0)
-    xd = tl.load(x_ptr + bx + offs_d * scs, mask=cm_d, other=0.0)
-    cnt_t = tl.zeros((BLOCK_D,), dtype=acc_ty)
-    cnt_n = tl.zeros((BLOCK_D,), dtype=acc_ty)
-    for k0 in range(0, C, BLOCK_K):
-        offs_k = k0 + tl.arange(0, BLOCK_K)
-        cm_k = offs_k < C
-        mk = tl.load(m_ptr + rb + offs_k, mask=cm_k, other=0)
-        xk = tl.load(x_ptr + bx + offs_k * scs, mask=cm_k, other=0.0)
-        nt_k = cm_k & (mk == 0)
-        is_t_k = cm_k & (mk > 0)
-        # d plays the target, k the non-target class.
-        hit_t = (((1.0 - xd)[:, None] + xk[None, :]) > 0.0) & nt_k[None, :]
-        # k plays the target, d the non-target class.
-        hit_n = (((1.0 - xk)[None, :] + xd[:, None]) > 0.0) & is_t_k[None, :]
-        cnt_t += tl.sum(tl.where(hit_t, 1.0, 0.0), axis=1)
-        cnt_n += tl.sum(tl.where(hit_n, mk.to(acc_ty)[None, :], 0.0), axis=1)
-    g = tl.where(md > 0, -md.to(acc_ty) * cnt_t, cnt_n) * (scale * factor)
-    tl.store(g_ptr + rb + offs_d, g.to(g_ptr.dtype.element_ty), mask=cm_d)
 
 
 # ---------------------------------------------------------------------------
@@ -543,8 +426,6 @@ def _launch_backward(self, target, reduction, grad_out):
     single = not reduced and classes <= min(_R0_SINGLE_TILE_MAX, cap)
     block = triton.next_power_of_2(classes) if single else _BLOCK_C
     tiles = triton.cdiv(classes, block)
-    if reduced:
-        return _remaining_backward(self, target, reduction, grad_out)
     with torch_device_fn.device(self.device):
         precision = torch.float64 if acc64 else torch.float32
         seed = grad_out.contiguous().to(precision)
@@ -566,6 +447,15 @@ def _launch_backward(self, target, reduction, grad_out):
             )
             return grad
 
+        if reduced:
+            seed = linear(
+                _reduce_rows_kernel,
+                (1,),
+                (rows,),
+                rows,
+                MEAN=reduction == 1,
+                BLOCK=_REDUCE_BLOCK,
+            )
         if tiles > 1:
             seed = linear(
                 _finish_kernel,
@@ -600,55 +490,6 @@ def _launch_backward(self, target, reduction, grad_out):
             ),
         )
         return dx.to(self.dtype)
-
-
-def _remaining_backward(self, target, reduction, grad_out):
-    """Gradient of the loss w.r.t. ``self``, produced by the kernels above.
-
-    ``g`` is allocated in the input dtype and each class tile stores its slice
-    exactly once, so the gradient needs no accumulator buffer, no atomics and no
-    host-side cast.  ``grad_out`` is read through its own stride rather than
-    being made contiguous first, so a strided upstream gradient costs no copy.
-    """
-    rows, n_classes = _row_col(self)
-    acc64 = self.dtype == torch.float64
-    device = self.device
-    srs, scs = _strides2d(self)
-    trs, tcs = _strides2d(target)
-    # Passed as an integer so the kernel can build the scale in its own
-    # accumulator precision; a host float would arrive as fp32.
-    n_mean = rows if reduction == 1 else 1
-    # A 0-dim upstream gradient (reductions 1 and 2, and rank<=1 at reduction 0)
-    # is read by every row, which stride 0 expresses directly; a per-row one is
-    # read at its own stride, so a strided view costs no copy.
-    gos = grad_out.stride(0) if grad_out.dim() == 1 else 0
-    with torch_device_fn.device(device):
-        mult = torch.empty((rows, n_classes), dtype=torch.int32, device=device)
-        _membership_kernel[(rows,)](
-            target,
-            mult,
-            n_classes,
-            trs,
-            tcs,
-            BLOCK_T=_BLOCK_T,
-            BLOCK_C=_BLOCK_C,
-        )
-        g = torch.empty((rows, n_classes), dtype=self.dtype, device=device)
-        _grad_kernel[(rows, triton.cdiv(n_classes, _GRAD_BLOCK_D))](
-            self,
-            mult,
-            g,
-            grad_out,
-            n_classes,
-            srs,
-            scs,
-            gos,
-            n_mean,
-            ACC64=acc64,
-            BLOCK_D=_GRAD_BLOCK_D,
-            BLOCK_K=_GRAD_BLOCK_K,
-        )
-    return g.reshape(self.shape)
 
 
 class _MMLFunction(torch.autograd.Function):
