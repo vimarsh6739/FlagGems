@@ -18,6 +18,9 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
+
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -322,3 +325,41 @@ def binary_cross_entropy_out(
         result = _bce_reduced(input, target, weight, red, n_elements)
     out.copy_(result.reshape(out.shape))
     return out
+
+
+def _probability_vjp(kernel, grad, x, target, weight=None, *, reduced=False):
+    """Differentiate smooth probabilities in the interior of the interval.
+
+    The independent ATen helper clips a denominator even where the primal
+    clamps logarithms. It is not the pullback of this kernel at the ends.
+    """
+    n = x.numel()
+    if target.numel() != n or grad.numel() != (1 if reduced else n):
+        raise ValueError("Expected a matching target and output cotangent")
+    point = x.contiguous().float()
+    dx = torch.zeros_like(point)
+    if n:
+        args = [vtc.Duplicated(point, dx), vtc.Const(target.contiguous())]
+        if weight is not None:
+            w = weight.expand_as(x) if weight.numel() == 1 else weight
+            if w.numel() != n:
+                raise ValueError("Expected scalar or full weight")
+            args.append(vtc.Const(w.contiguous()))
+        seed = grad.contiguous().float()
+        if reduced:
+            # The primal accumulates into the zero-initialized scalar.
+            args.append(vtc.Duplicated(torch.zeros_like(seed), seed.clone()))
+        else:
+            args.append(vtc.DuplicatedNoNeed.from_seed(seed))
+        reverse = vtc.autodiff(
+            kernel, fast_math=True, strong_zero=True, zeroed_grad_args=("x_ptr",)
+        )
+        with torch_device_fn.device(x.device):
+            reverse[(triton.cdiv(n, 1024),)](*args, n, BLOCK_SIZE=1024)
+    return dx.to(x.dtype)
+
+
+def bce_vjp(grad_output, x, target):
+    return _probability_vjp(
+        _binary_cross_entropy_elementwise_kernel, grad_output, x, target, reduced=False
+    )
