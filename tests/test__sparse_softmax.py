@@ -760,3 +760,32 @@ def test_vtc_sparse_softmax_weight():
         for got, r in zip((ds, dw), want):
             torch.testing.assert_close(got.cpu().double(), r, atol=1e-5, rtol=3e-6)
         assert torch.equal(seed, old)
+
+
+@pytest.mark.sparse_softmax
+def test_vtc_sparse_softmax_scalar_scatter():
+    from flag_gems.ops._sparse_softmax import _plan, _SparseSoftmax
+
+    ids = (
+        torch.cartesian_prod(torch.arange(251), torch.arange(7))
+        .T.contiguous()
+        .to(flag_gems.device)
+    )
+    cfg = _plan((251, 7), 2, 0, (), ids.shape[1], ids, torch.float32, True)
+    assert not cfg["contig"]
+    values = torch.randn(ids.shape[1], device=ids.device, requires_grad=True)
+    before = values.detach().clone()
+    ref = values.detach().double().cpu().requires_grad_()
+    actual = _SparseSoftmax.apply(values, cfg)
+    expected = ref.view(251, 7).softmax(0).flatten()
+    torch.testing.assert_close(actual.cpu().double(), expected, atol=3e-6, rtol=3e-6)
+    g = torch.randn_like(actual)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        (got,) = torch.autograd.grad(actual, values, seed, retain_graph=True)
+        (want,) = torch.autograd.grad(
+            expected, ref, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(got.cpu().double(), want, rtol=3e-6, atol=3e-6)
+        assert torch.equal(values, before)
+        assert torch.equal(seed, old)

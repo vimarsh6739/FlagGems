@@ -651,8 +651,10 @@ class _SparseSoftmax(torch.autograd.Function):
                     _singleton_backward(grad_out, out_values, dv, values)
                 elif cfg["contig"] and cfg["group_bw"]:
                     _run_backward(cfg, grad_out, out_values, dv, values)
+                elif cfg["m"] == 1 and cfg["group_bw"]:
+                    _scatter_backward(cfg, grad_out, dv, values)
                 else:
-                    # The separate scatter kernels and
+                    # The separate payload scatter kernels and
                     # ATen's entry-local negative dimension contract.
                     _case_a_backward(cfg, grad_out, out_values, dv)
             else:
@@ -743,6 +745,36 @@ def _case_a_forward(cfg, values, out_values):
         ACC64=acc64,
     )
     _normalize_kernel[grid](slots, sumbuf, flat_out, total, BLOCK=BLOCK, ACC64=acc64)
+
+
+def _scatter_backward(cfg, grad_out, dv, values):
+    # Replay just the two discarded intermediates. The maximum is an
+    # arbitrary, passive shift shared across each normalization group.
+    slots = cfg["slot"]
+    total = values.numel()
+    grid = (triton.cdiv(total, 1024),)
+    opts = dict(BLOCK=1024, ACC64=cfg["acc64"])
+    mx = values.new_full((cfg["G"],), float("-inf"))
+    sums = torch.zeros_like(mx)
+    weights = torch.empty_like(values)
+    maximum, exponential, normalize = (
+        _scatter_max1_kernel,
+        _scatter_sum1_kernel,
+        _normalize1_kernel,
+    )
+    maximum[grid](slots, values, mx, total, **opts)
+    exponential[grid](slots, values, mx, sums, weights, total, **opts)
+    dsums, dweights = _weight_vjp(normalize, slots, sums, weights, grad_out)
+    reverse = vtc.autodiff(exponential, fast_math=True, zeroed_grad_args=("v_ptr",))
+    reverse[grid](
+        vtc.Const(slots),
+        vtc.Duplicated(values, dv),
+        vtc.Const(mx),
+        vtc.Duplicated(torch.zeros_like(sums), dsums),
+        vtc.DuplicatedNoNeed.from_seed(dweights),
+        total,
+        **opts,
+    )
 
 
 def _weight_vjp(kernel, slot, sums, weights, grad_out):
