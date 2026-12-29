@@ -17,10 +17,13 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops.sum import sum as gems_sum
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.reduction_helpers import contiguous_cast
+from flag_gems.utils.vtc import _BoundEntry, _reverse
 
 logger = logging.getLogger(__name__)
 
@@ -207,3 +210,37 @@ def fill_scalar_(self, value):
     _fill_scalar_(self, value)
     torch.autograd.graph.increment_version(self)
     return self
+
+
+def fill_tensor_value_vjp(grad):
+    """First-order VJP for a same-device, same-dtype tensor fill.
+
+    The floating scalar is the only active argument. Its Jacobian is
+    independent of its value. Widen the seed for the atomic sum
+    and accumulate into a single scalar at the matching precision.
+    """
+    dtype = (
+        torch.float64 if grad.dtype in (torch.float32, torch.float64) else torch.float32
+    )
+    dv = grad.new_zeros((), dtype=dtype)
+    if grad.numel():
+        with torch_device_fn.device(grad.device):
+            seed = contiguous_cast(grad.resolve_neg(), dtype).reshape(-1)
+            point = torch.zeros_like(dv)
+
+            # Carry exactly the same zero stride as the scalar in the
+            # generated wrapper. Its shadow is one scalar shared by
+            # all tiles, not an expanded array of per-element partials.
+            carrier = torch.zeros_like(seed)
+            primal = fill_tensor_func.materialize(1)
+            entry = _BoundEntry(
+                _reverse(primal.jit_function, (1,), False),
+                (
+                    vtc.Const(carrier),
+                    vtc.Duplicated(point, dv),
+                    vtc.DuplicatedNoNeed.from_seed(seed),
+                ),
+            )
+            primal.wrapper(carrier, point.expand_as(seed), out0=seed, _entry=entry)
+
+    return contiguous_cast(dv, grad.dtype)

@@ -417,3 +417,29 @@ def test_evas_fill_word_offset_limit():
     flag_gems.fill_scalar_(x, value)
     for start in (0, (1 << 29) - 1, n - 2):
         utils.gems_assert_equal(x[start : start + 2], torch.full((2,), value))
+
+
+@pytest.mark.fill_backward
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("n", [0, 3017, 16384])
+def test_vtc_fill_tensor_value(dtype, n):
+    from flag_gems.ops.fill import fill_tensor, fill_tensor_value_vjp
+
+    torch.manual_seed(211)
+    x = torch.randn(n, device=flag_gems.device, dtype=dtype)
+    val = torch.randn((), device=x.device, dtype=dtype)
+    g = torch.randn(n * 2, device=x.device, dtype=dtype)[::2]
+    before = [t.clone() for t in (x, val, g)]
+    a = val.cpu().double().requires_grad_()
+    target = torch.fill(x.cpu().double(), a)
+    assert torch.equal(fill_tensor(x, val).cpu().double(), target)
+    for seed in (g, torch.zeros_like(g), g):
+        got = fill_tensor_value_vjp(seed)
+        (want,) = torch.autograd.grad(target, a, seed.cpu().double(), retain_graph=True)
+        threshold = {torch.float32: 3e-6, torch.float16: 0.002, torch.bfloat16: 0.008}[
+            dtype
+        ]
+        assert got.shape == val.shape and got.dtype == val.dtype
+        assert (got.cpu().double() - want).abs() <= threshold * want.abs()
+    for v, w in zip((x, val, g), before):
+        assert torch.equal(v, w)
