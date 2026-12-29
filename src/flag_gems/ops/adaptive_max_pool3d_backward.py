@@ -19,7 +19,13 @@ import torch
 import triton
 import vtc
 
-from flag_gems.ops.adaptive_max_pool3d import _compute_max_win, _kernel_direct
+from flag_gems.ops.adaptive_max_pool3d import (
+    _COOP_THREADS,
+    IS_METAX,
+    _compute_max_win,
+    _kernel_cooperative,
+    _kernel_direct,
+)
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.vtc import pack_operand
 
@@ -35,6 +41,37 @@ def _spatial(x, indices, seed):
     point = vtc.Duplicated(x, dx)
     out = vtc.DuplicatedNoNeed.from_seed(seed)
     idx = vtc.Const(indices)
+    flat = (od, oh, ow) == (1, 1, 1) and d * h * w >= 4
+    cooperative = total <= 64 and wd * wh * ww >= 1024 and not (od == 1 and 1 < d <= 16)
+    if flat or cooperative:
+        fn = _kernel_cooperative.jit_function
+        rev = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("in_ptr",))
+        if flat:
+            c, d, h, w = 1, d * h * w, 1, 1
+            wd, wh, ww = d + 1, 1, 1
+        rev[(total,)](
+            point,
+            None,
+            None,
+            out,
+            idx,
+            c,
+            d,
+            h,
+            w,
+            od,
+            oh,
+            ow,
+            total,
+            _COOP_THREADS,
+            wd,
+            wh,
+            ww,
+            True,
+            IS_METAX,
+            True,
+        )
+        return dx
     # The standalone ATen schema carries the positions but no selected
     # config. Preserve the actual indexing scheme with one channel per block.
     fn = _kernel_direct.jit_function

@@ -193,6 +193,7 @@ def _kernel_cooperative(
     MAX_WIN_W,
     RETURN_INDICES: tl.constexpr,
     REDUCE_IN_F32: tl.constexpr = False,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     """Cooperative: one block per output element, T threads scan via chunks."""
     pid = tl.program_id(0)
@@ -239,79 +240,93 @@ def _kernel_cooperative(
     in_base = in_ptr + n_idx * in_c * in_d * in_h * in_w + c_idx * in_d * in_h * in_w
     chunk_size = (win_elems + COOP_THREADS - 1) // COOP_THREADS
 
-    maxv = tl.full((COOP_THREADS,), min_val, dtype=dtype)
-    maxi = tl.full((COOP_THREADS,), 0, dtype=tl.int64)
-    for i in range(MAX_CHUNK):
-        flat_pos = tid * chunk_size + i
-        in_chunk = i < chunk_size
-        kd = flat_pos // hw_win
-        rem_k = flat_pos % hw_win
-        kh = rem_k // win_w
-        kw = rem_k % win_w
-        d_in = d_start + kd
-        h_in = h_start + kh
-        w_in = w_start + kw
-        d_ok = (kd < win_d) & (d_in < in_d)
-        h_ok = (kh < win_h) & (h_in < in_h)
-        w_ok = (kw < win_w) & (w_in < in_w)
-        elem_ok = d_ok & h_ok & w_ok
-        # Use raw coords — the load mask (in_chunk & elem_ok) prevents
-        # actual memory access for invalid positions.  Safe-clamping to 0
-        # (tl.where) would produce addresses that alias real memory at d=0,
-        # leaking window-external values into the reduction.
-        ptr = in_base + d_in * in_h * in_w + h_in * in_w + w_in
-        load_mask = in_chunk & elem_ok
-        v = tl.load(ptr, mask=load_mask, other=min_val, cache_modifier=".ca")
-        f_idx = d_in * in_h * in_w + h_in * in_w + w_in
-        better = (v > maxv) | (v != v)
-        maxv = tl.where(
-            in_chunk, tl.where(elem_ok, tl.where(better, v, maxv), maxv), maxv
-        )
-        maxi = tl.where(
-            in_chunk, tl.where(elem_ok, tl.where(better, f_idx, maxi), maxi), maxi
-        )
+    if not REUSE_INDEX:
+        maxv = tl.full((COOP_THREADS,), min_val, dtype=dtype)
+        maxi = tl.full((COOP_THREADS,), 0, dtype=tl.int64)
+        for i in range(MAX_CHUNK):
+            flat_pos = tid * chunk_size + i
+            in_chunk = i < chunk_size
+            kd = flat_pos // hw_win
+            rem_k = flat_pos % hw_win
+            kh = rem_k // win_w
+            kw = rem_k % win_w
+            d_in = d_start + kd
+            h_in = h_start + kh
+            w_in = w_start + kw
+            d_ok = (kd < win_d) & (d_in < in_d)
+            h_ok = (kh < win_h) & (h_in < in_h)
+            w_ok = (kw < win_w) & (w_in < in_w)
+            elem_ok = d_ok & h_ok & w_ok
+            # Use raw coords — the load mask (in_chunk & elem_ok) prevents
+            # actual memory access for invalid positions.  Safe-clamping to 0
+            # (tl.where) would produce addresses that alias real memory at d=0,
+            # leaking window-external values into the reduction.
+            ptr = in_base + d_in * in_h * in_w + h_in * in_w + w_in
+            load_mask = in_chunk & elem_ok
+            v = tl.load(ptr, mask=load_mask, other=min_val, cache_modifier=".ca")
+            f_idx = d_in * in_h * in_w + h_in * in_w + w_in
+            better = (v > maxv) | (v != v)
+            maxv = tl.where(
+                in_chunk, tl.where(elem_ok, tl.where(better, v, maxv), maxv), maxv
+            )
+            maxi = tl.where(
+                in_chunk, tl.where(elem_ok, tl.where(better, f_idx, maxi), maxi), maxi
+            )
 
-    tl.store(scratch_vals_ptr + pid * COOP_THREADS + tid, maxv)
-    if RETURN_INDICES:
-        tl.store(scratch_idxs_ptr + pid * COOP_THREADS + tid, maxi)
+        tl.store(scratch_vals_ptr + pid * COOP_THREADS + tid, maxv)
+        if RETURN_INDICES:
+            tl.store(scratch_idxs_ptr + pid * COOP_THREADS + tid, maxi)
 
-    tl.debug_barrier()
+        tl.debug_barrier()
 
-    lane0 = tid == 0
-    # Vectorized reduction over the COOP_THREADS per-thread partials — this
-    # replaces the old `for i in range(COOP_THREADS)` serial loop (a
-    # constexpr-trip-count loop Triton warns about).
-    scr = tl.arange(0, COOP_THREADS)
-    v_all = tl.load(scratch_vals_ptr + pid * COOP_THREADS + scr)
-    # NaN must win (v != v), same as the per-chunk scan above; otherwise a
-    # NaN in the window is dropped and the pooled output silently loses it.
-    # Map NaN → +inf so tl.max picks it (and its index).
-    v_eff = tl.where(v_all != v_all, float("inf"), v_all)
-    max_v = tl.max(v_eff, axis=0)
-    # First occurrence (smallest scan index) among the maxima — matches the
-    # serial loop's strict-> update (ties keep the earlier element).
-    is_max = v_eff == max_v
-    first_i = tl.min(tl.where(is_max, scr, COOP_THREADS), axis=0)
-    # Fill with explicit zeros (NOT 0 * v_all): the masked-out scratch slots
-    # hold -inf, and 0 * -inf = NaN would poison the reduction sum.
-    if REDUCE_IN_F32:
-        final_v = tl.sum(
-            tl.where(
-                scr == first_i,
-                v_all.to(tl.float32),
-                tl.zeros_like(v_all).to(tl.float32),
-            ),
-            axis=0,
-        ).to(v_all.dtype)
+        lane0 = tid == 0
+        # Vectorized reduction over the COOP_THREADS per-thread partials — this
+        # replaces the old `for i in range(COOP_THREADS)` serial loop (a
+        # constexpr-trip-count loop Triton warns about).
+        scr = tl.arange(0, COOP_THREADS)
+        v_all = tl.load(scratch_vals_ptr + pid * COOP_THREADS + scr)
+        # NaN must win (v != v), same as the per-chunk scan above; otherwise a
+        # NaN in the window is dropped and the pooled output silently loses it.
+        # Map NaN → +inf so tl.max picks it (and its index).
+        v_eff = tl.where(v_all != v_all, float("inf"), v_all)
+        max_v = tl.max(v_eff, axis=0)
+        # First occurrence (smallest scan index) among the maxima — matches the
+        # serial loop's strict-> update (ties keep the earlier element).
+        is_max = v_eff == max_v
+        first_i = tl.min(tl.where(is_max, scr, COOP_THREADS), axis=0)
+        # Fill with explicit zeros (NOT 0 * v_all): the masked-out scratch slots
+        # hold -inf, and 0 * -inf = NaN would poison the reduction sum.
+        if REDUCE_IN_F32:
+            final_v = tl.sum(
+                tl.where(
+                    scr == first_i,
+                    v_all.to(tl.float32),
+                    tl.zeros_like(v_all).to(tl.float32),
+                ),
+                axis=0,
+            ).to(v_all.dtype)
+        else:
+            final_v = tl.sum(
+                tl.where(scr == first_i, v_all, tl.zeros_like(v_all)), axis=0
+            )
+        if RETURN_INDICES:
+            idx_all = tl.load(scratch_idxs_ptr + pid * COOP_THREADS + scr)
+            final_i = tl.sum(
+                tl.where(scr == first_i, idx_all, tl.zeros_like(idx_all)), axis=0
+            )
+            tl.store(indices_ptr + pid + 0 * tid, final_i, mask=lane0 & valid)
     else:
-        final_v = tl.sum(tl.where(scr == first_i, v_all, tl.zeros_like(v_all)), axis=0)
-    tl.store(output_ptr + pid + 0 * tid, final_v, mask=lane0 & valid)
+        final_i = tl.load(indices_ptr + pid, valid, other=0)
     if RETURN_INDICES:
-        idx_all = tl.load(scratch_idxs_ptr + pid * COOP_THREADS + scr)
-        final_i = tl.sum(
-            tl.where(scr == first_i, idx_all, tl.zeros_like(idx_all)), axis=0
+        selected = tl.load(
+            in_base + final_i % (in_d * in_h * in_w), valid, other=min_val
         )
-        tl.store(indices_ptr + pid + 0 * tid, final_i, mask=lane0 & valid)
+        if REUSE_INDEX:
+            final_v = selected
+        else:
+            # A window full of the neutral sentinel may have no winner.
+            final_v = tl.where(final_v == min_val, final_v, selected)
+    tl.store(output_ptr + pid, final_v, mask=valid)
 
 
 @libentry()
