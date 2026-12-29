@@ -221,3 +221,9 @@ def test_vtc_feature_alpha_dropout(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_feature_alpha_dropout_inplace(dtype):
     _check("feature_alpha_dropout_", dtype)
+
+
+@pytest.mark.feature_dropout
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_feature_dropout(dtype):
+    _check("feature_dropout", dtype)

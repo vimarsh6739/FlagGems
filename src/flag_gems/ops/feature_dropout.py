@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils.random_utils import philox_backend_seed_offset
@@ -211,3 +212,43 @@ def feature_dropout_(input, p, train=True):
     out = feature_dropout(input, p, train)
     input.copy_(out)
     return input
+
+
+def replay_vjp(grad, x, p, seed):
+    """Replay a training launch with the original mixed integer seed."""
+    if (
+        grad.shape != x.shape
+        or grad.dtype != x.dtype
+        or grad.device != x.device
+        or x.ndim < 2
+        or not x.is_floating_point()
+    ):
+        raise ValueError("Expected a matching channel-wise point and seed")
+    if not 0.0 < p < 1.0:
+        raise ValueError("Expected a training probability between zero and one")
+    n = x.numel()
+    dx = torch.zeros_like(x, memory_format=torch.contiguous_format)
+    if n:
+        spatial = n // (x.shape[0] * x.shape[1])
+        shift = spatial.bit_length() - 1 if spatial & (spatial - 1) == 0 else -1
+        block = 4096 if device.vendor_name in ("ascend", "metax") else _BLOCK
+        grid = (min(_MAX_GRID, triton.cdiv(n, block)),)
+        with torch_device_fn.device(x.device):
+            reverse = vtc.autodiff(
+                feature_dropout_kernel, fast_math=True, zeroed_grad_args=("X",)
+            )
+            reverse[grid](
+                vtc.Duplicated(x.resolve_neg().contiguous(), dx),
+                vtc.DuplicatedNoNeed.from_seed(grad.resolve_neg().contiguous()),
+                n,
+                seed,
+                int(p * _RAND_SCALE) + 1,
+                1.0 / (1.0 - p),
+                SPATIAL=spatial,
+                ROW_SHIFT=shift,
+                BLOCK=block,
+                EXACT=n % block == 0,
+                MODE=_MODE_MASK,
+                num_warps=4 if device.vendor_name == "metax" else 1,
+            )
+    return dx
