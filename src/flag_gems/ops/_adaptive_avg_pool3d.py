@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc_linear import linear_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -312,7 +313,13 @@ def _prepare_5d_input(t):
     )
 
 
-def _launch_adaptive_avg_pool3d_kernel(x, out):
+def _pool_launch(kernel, grid, x, out, *params, reverse, **options):
+    if reverse:
+        return linear_vjp(kernel, grid, out, x, *params, **options)
+    kernel[grid](x, out, *params, **options)
+
+
+def _launch_adaptive_avg_pool3d_kernel(x, out, *, reverse=False):
     N, C, D_in, H_in, W_in = x.shape
     D_out, H_out, W_out = out.shape[-3], out.shape[-2], out.shape[-1]
 
@@ -321,7 +328,7 @@ def _launch_adaptive_avg_pool3d_kernel(x, out):
 
     total = N * C * D_out * H_out * W_out
     if total == 0:
-        return
+        return torch.zeros_like(x) if reverse else None
 
     # Window extent bounds for the kernels' compile-time trip counts.
     max_d = _window_bound(D_in, D_out)
@@ -347,6 +354,12 @@ def _launch_adaptive_avg_pool3d_kernel(x, out):
     use_lane = total >= 8192 and k_vol <= 256
     with torch_device_fn.device(x.device):
         if use_lane:
+            if reverse:
+                from flag_gems.ops.adaptive_avg_pool3d_backward import (
+                    _adaptive_avg_pool3d_backward,
+                )
+
+                return _adaptive_avg_pool3d_backward(out, x)
             BLOCK = 128
             adaptive_avg_pool3d_vec_kernel[(triton.cdiv(total, BLOCK),)](
                 x,
@@ -382,7 +395,9 @@ def _launch_adaptive_avg_pool3d_kernel(x, out):
             # Both the input and the output are indexed, so compare against the
             # larger of the two element counts.
             use_i64 = max(x.numel(), out.numel()) > _INT32_MAX
-            adaptive_avg_pool3d_tile_kernel[(triton.cdiv(total, bo),)](
+            return _pool_launch(
+                adaptive_avg_pool3d_tile_kernel,
+                (triton.cdiv(total, bo),),
                 x,
                 out,
                 stride_in_n,
@@ -412,6 +427,7 @@ def _launch_adaptive_avg_pool3d_kernel(x, out):
                 ),
                 ACC_DTYPE=tl.float64 if x.dtype == torch.float64 else tl.float32,
                 USE_I64=use_i64,
+                reverse=reverse,
                 num_warps=4,
             )
     return
@@ -479,9 +495,7 @@ class _AdaptiveAvgPool3dFunction(torch.autograd.Function):
     decomposition) therefore also removes the autograd formula, and gradients
     would silently stop flowing. Registering this backward restores them.
 
-    The backward itself is FlagGems' own ``_adaptive_avg_pool3d_backward``; the
-    host code therefore only calls a FlagGems operator, as the operator host
-    conventions require.
+    Reuse the kernel selection and the window geometries in reverse.
     """
 
     @staticmethod
@@ -492,20 +506,18 @@ class _AdaptiveAvgPool3dFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        from flag_gems.ops.adaptive_avg_pool3d_backward import (
-            _adaptive_avg_pool3d_backward,
-        )
-
         (input,) = ctx.saved_tensors
         if ctx.input_was_4d:
-            # The kernel operates on batched 5D inputs; promote the unbatched
-            # (C, D, H, W) case and drop the dummy batch afterwards.
-            grad_input = _adaptive_avg_pool3d_backward(
-                grad_output.unsqueeze(0), input.unsqueeze(0)
-            ).squeeze(0)
-        else:
-            grad_input = _adaptive_avg_pool3d_backward(grad_output, input)
-        return grad_input, None
+            input = input.unsqueeze(0)
+            grad_output = grad_output.unsqueeze(0)
+        dtype = torch.float64 if input.dtype == torch.float64 else torch.float32
+        dx = _launch_adaptive_avg_pool3d_kernel(
+            input.contiguous().to(dtype),
+            grad_output.contiguous().to(dtype),
+            reverse=True,
+        )
+        result = dx.to(input.dtype)
+        return (result.squeeze(0) if ctx.input_was_4d else result), None
 
 
 def adaptive_avg_pool3d(input: torch.Tensor, output_size):

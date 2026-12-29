@@ -305,3 +305,22 @@ def test_adaptive_avg_pool3d_public_backward(shape, output_size, dtype):
     utils.gems_assert_close(res_out.detach(), ref_out.detach(), dtype)
     assert inp.grad is not None
     utils.gems_assert_close(inp.grad.detach(), ref_inp.grad.detach(), dtype)
+
+
+@pytest.mark.adaptive_avg_pool3d
+@pytest.mark.parametrize("shape,size", [((2, 3, 9, 13, 17), (4, 7, 9))])
+def test_adaptive_pool3d_vtc(shape, size):
+    x = torch.randn(shape, device=flag_gems.device, requires_grad=True)
+    ref = x.detach().cpu().double().requires_grad_()
+    y = flag_gems.adaptive_avg_pool3d(x, size)
+    gold = torch.nn.functional.adaptive_avg_pool3d(ref, size)
+    torch.testing.assert_close(y.cpu(), gold.float())
+    g = torch.randn_like(y)
+    before = g.clone()
+    for seed in (g, torch.zeros_like(g), g):
+        (dx,) = torch.autograd.grad(y, x, seed, retain_graph=True)
+        (expected,) = torch.autograd.grad(
+            gold, ref, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(dx.cpu(), expected.float())
+        assert torch.equal(g, before)
