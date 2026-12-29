@@ -16,6 +16,8 @@ import torch  # noqa: F401
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import overwrite_vjp
+
 
 @triton.jit
 def gelu_(
@@ -40,9 +42,11 @@ def gelu_(
         c1 = 0.044715
         x3 = x_f32 * x_f32 * x_f32
         z = c0 * (x_f32 + c1 * x3)
-        # tanh(z) = (1 - e^{-2z}) / (1 + e^{-2z})
-        t = tl.exp(-2.0 * z)
-        tanh_z = (1.0 - t) / (1.0 + t)
+        # Evaluate the same tanh ratio on |z|. The raw expression
+        # overflows for negative inputs and poisons its reverse.
+        t = tl.exp(-2.0 * tl.where(z >= 0.0, z, -z))
+        mag = (1.0 - t) / (1.0 + t)
+        tanh_z = tl.where(z >= 0.0, mag, -mag)
         y = 0.5 * x_f32 * (1.0 + tanh_z)
     else:
         # exact (erf-based) GELU:
@@ -127,3 +131,8 @@ def gelu_(*args, **kwargs):
 
     gelu__kernel[grid](x, n_elements, USE_TANH=use_tanh, BLOCK_SIZE=BLOCK_SIZE)
     return x
+
+
+def inplace_vjp(grad, x, *, approximate="none"):
+    """Differentiate the overwritten vector from its original point."""
+    return overwrite_vjp(gelu__kernel, grad, x, USE_TANH=approximate == "tanh")

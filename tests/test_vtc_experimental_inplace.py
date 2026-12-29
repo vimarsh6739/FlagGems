@@ -155,3 +155,10 @@ def test_vtc_silu_inplace(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_sinc_inplace(dtype):
     _check("sinc", dtype)
+
+
+@pytest.mark.gelu
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("approximate", ["none", "tanh"])
+def test_vtc_gelu_inplace(dtype, approximate):
+    _check("gelu", dtype, approximate=approximate)
