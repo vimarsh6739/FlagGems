@@ -49,3 +49,21 @@ def test_upsample_nearest2d(dtype, shape, scale):
     res_out = flag_gems.upsample_nearest2d(input, output_size=output_size)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.upsample_nearest2d
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_nearest2d_primal_vjp(dtype):
+    from flag_gems.ops.upsample_nearest2d import nearest2d_primal_vjp
+
+    x = torch.randn(2, 3, 13, 17, dtype=torch.float64, requires_grad=True)
+    y = torch.nn.functional.interpolate(x, (37, 41), mode="nearest")
+    dy = torch.randn(2, 3, 41, 37, device=flag_gems.device, dtype=dtype).transpose(
+        -1, -2
+    )
+    saved = dy.clone()
+    for seed in (dy, torch.zeros_like(dy), dy):
+        (gold,) = torch.autograd.grad(y, x, seed.cpu().double(), retain_graph=True)
+        got = nearest2d_primal_vjp(seed, x.shape)
+        torch.testing.assert_close(got.cpu(), gold.to(dtype))
+    torch.testing.assert_close(dy, saved, rtol=0, atol=0)

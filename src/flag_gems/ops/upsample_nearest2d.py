@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import device, torch_device_fn
+from flag_gems.utils.vtc import nearest_vjp
 
 device = device.name
 logger = logging.getLogger(__name__)
@@ -54,8 +55,10 @@ def upsample_nearest2d_kernel(
     nc_stride = tl.num_programs(axis=1)
     NC = N * C
     nc_iter = tl.program_id(axis=1)
-    pid = tl.program_id(axis=0)
     idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    # Wraparound used to store the same output more than once on partial
+    # tiles. Mask both memory operations so each output has one writer.
+    live = idx < OH * OW
     ow = idx % OW
     oh = idx // OW % OH
     if SAME_H:
@@ -72,12 +75,13 @@ def upsample_nearest2d_kernel(
     offset_i = (nc_iter * IH + ih) * IW + iw
     src_index_stride = nc_stride * IH * IW
     dst_index_stride = nc_stride * OH * OW
-    while nc_iter < NC:
-        data = tl.load(ptr_i + offset_i)
-        tl.store(ptr_o + offset_o, data)
+    # The grid assigns at most 4 planes per program. State the
+    # existing bound explicitly so reverse AD can size the loop scratch.
+    for _ in range(tl.minimum(tl.cdiv(NC - nc_iter, nc_stride), 4)):
+        data = tl.load(ptr_i + offset_i, mask=live, other=0.0)
+        tl.store(ptr_o + offset_o, data, mask=live)
         ptr_i += src_index_stride
         ptr_o += dst_index_stride
-        nc_iter += nc_stride
 
 
 def upsample_nearest2d(
@@ -122,3 +126,15 @@ def upsample_nearest2d(
             reciprocal_scale_w,
         )
     return output
+
+
+def nearest2d_primal_vjp(grad_output, input_size, scales_h=None, scales_w=None):
+    """Differentiate the actual clamped gather, including explicit scales.
+
+    CUDA's separate ATen backward promises deterministic interval sums.
+    This raw pullback can use atomics and need not be bitwise deterministic.
+    """
+    out = torch.empty(input_size, device=grad_output.device, dtype=grad_output.dtype)
+    return nearest_vjp(
+        upsample_nearest2d_kernel, grad_output, out, (scales_h, scales_w)
+    )
