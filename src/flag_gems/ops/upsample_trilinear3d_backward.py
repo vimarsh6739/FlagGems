@@ -18,103 +18,11 @@ from typing import Optional, Sequence
 
 import torch
 import triton
-import triton.language as tl
+
+from flag_gems.ops.upsample_trilinear3d import upsample_trilinear3d_kernel
+from flag_gems.utils.vtc_linear import linear_vjp
 
 logger = logging.getLogger(__name__)
-
-
-@triton.jit
-def upsample_trilinear3d_backward_kernel(
-    grad_out_ptr,
-    grad_in_ptr,
-    NC,
-    ID,
-    IH,
-    IW,
-    OD,
-    OH,
-    OW,
-    scale_d,
-    scale_h,
-    scale_w,
-    bias_d,
-    bias_h,
-    bias_w,
-    SAME_D: tl.constexpr,
-    SAME_H: tl.constexpr,
-    SAME_W: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    nc = tl.program_id(1)
-
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    total_out = OD * OH * OW
-    mask = offs < total_out
-
-    ow = offs % OW
-    oh = (offs // OW) % OH
-    od = offs // (OW * OH)
-
-    # Map output coordinates back to source (input) space.
-    if SAME_D:
-        src_d = od.to(tl.float32)
-    else:
-        src_d = od.to(tl.float32) * scale_d + bias_d
-    if SAME_H:
-        src_h = oh.to(tl.float32)
-    else:
-        src_h = oh.to(tl.float32) * scale_h + bias_h
-    if SAME_W:
-        src_w = ow.to(tl.float32)
-    else:
-        src_w = ow.to(tl.float32) * scale_w + bias_w
-
-    src_d = tl.maximum(0.0, tl.minimum(src_d, ID - 1.0))
-    src_h = tl.maximum(0.0, tl.minimum(src_h, IH - 1.0))
-    src_w = tl.maximum(0.0, tl.minimum(src_w, IW - 1.0))
-
-    id0 = tl.floor(src_d).to(tl.int32)
-    ih0 = tl.floor(src_h).to(tl.int32)
-    iw0 = tl.floor(src_w).to(tl.int32)
-
-    id1 = tl.minimum(id0 + 1, ID - 1)
-    ih1 = tl.minimum(ih0 + 1, IH - 1)
-    iw1 = tl.minimum(iw0 + 1, IW - 1)
-
-    td = src_d - id0.to(tl.float32)
-    th = src_h - ih0.to(tl.float32)
-    tw = src_w - iw0.to(tl.float32)
-
-    wd0 = 1.0 - td
-    wh0 = 1.0 - th
-    ww0 = 1.0 - tw
-
-    g = tl.load(grad_out_ptr + nc * total_out + offs, mask=mask, other=0.0).to(
-        tl.float32
-    )
-
-    d_stride = IH * IW
-    h_stride = IW
-    in_base = nc * (ID * IH * IW)
-
-    off_000 = in_base + id0 * d_stride + ih0 * h_stride + iw0
-    off_001 = in_base + id0 * d_stride + ih0 * h_stride + iw1
-    off_010 = in_base + id0 * d_stride + ih1 * h_stride + iw0
-    off_011 = in_base + id0 * d_stride + ih1 * h_stride + iw1
-    off_100 = in_base + id1 * d_stride + ih0 * h_stride + iw0
-    off_101 = in_base + id1 * d_stride + ih0 * h_stride + iw1
-    off_110 = in_base + id1 * d_stride + ih1 * h_stride + iw0
-    off_111 = in_base + id1 * d_stride + ih1 * h_stride + iw1
-
-    tl.atomic_add(grad_in_ptr + off_000, g * wd0 * wh0 * ww0, mask=mask)
-    tl.atomic_add(grad_in_ptr + off_001, g * wd0 * wh0 * tw, mask=mask)
-    tl.atomic_add(grad_in_ptr + off_010, g * wd0 * th * ww0, mask=mask)
-    tl.atomic_add(grad_in_ptr + off_011, g * wd0 * th * tw, mask=mask)
-    tl.atomic_add(grad_in_ptr + off_100, g * td * wh0 * ww0, mask=mask)
-    tl.atomic_add(grad_in_ptr + off_101, g * td * wh0 * tw, mask=mask)
-    tl.atomic_add(grad_in_ptr + off_110, g * td * th * ww0, mask=mask)
-    tl.atomic_add(grad_in_ptr + off_111, g * td * th * tw, mask=mask)
 
 
 def _calc_scale_and_bias(in_sz, out_sz, align_corners, scale):
@@ -149,49 +57,37 @@ def upsample_trilinear3d_backward(
     OD, OH, OW = output_size
     NC = N * C
 
-    grad_out = grad_output.contiguous().view(NC, OD, OH, OW)
-    # Accumulate in fp32 for numerically stable atomic adds, cast back at the end.
-    grad_in = torch.zeros(
-        (NC, ID, IH, IW),
-        device=grad_output.device,
-        dtype=torch.float32,
+    point = torch.zeros(
+        (NC, ID, IH, IW), device=grad_output.device, dtype=torch.float32
     )
-
-    if grad_in.numel() == 0 or grad_out.numel() == 0:
-        return grad_in.view(N, C, ID, IH, IW).to(grad_output.dtype)
+    seed = grad_output.contiguous().view(NC, OD, OH, OW).float()
+    if not point.numel() or not seed.numel():
+        return point.view(input_size).to(grad_output.dtype)
 
     scale_d, bias_d = _calc_scale_and_bias(ID, OD, align_corners, scales_d)
     scale_h, bias_h = _calc_scale_and_bias(IH, OH, align_corners, scales_h)
     scale_w, bias_w = _calc_scale_and_bias(IW, OW, align_corners, scales_w)
-
-    total_out = OD * OH * OW
-    # BLOCK=256 (num_warps=4) empirically best: each program scatters into 8
-    # input corner voxels via atomic_add, so larger blocks increase atomic
-    # contention and regress fp32; 256 balances occupancy against contention.
-    BLOCK = 256
-    grid = (triton.cdiv(total_out, BLOCK), NC)
-
-    upsample_trilinear3d_backward_kernel[grid](
-        grad_out,
-        grad_in,
-        NC,
-        ID,
-        IH,
-        IW,
+    sizes = (
+        N,
+        C,
         OD,
         OH,
         OW,
+        ID,
+        IH,
+        IW,
         scale_d,
         scale_h,
         scale_w,
         bias_d,
         bias_h,
         bias_w,
-        SAME_D=(ID == OD),
-        SAME_H=(IH == OH),
-        SAME_W=(IW == OW),
-        BLOCK=BLOCK,
-        num_warps=4,
     )
-
-    return grad_in.view(N, C, ID, IH, IW).to(grad_output.dtype)
+    primal = upsample_trilinear3d_kernel
+    bindings = dict(zip(primal.fn.arg_names, (seed, point, *sizes)))
+    meta = {"BLOCK_SIZE": 512, "num_warps": 8}
+    for key, rule in primal.values.items():
+        meta[key] = bindings[key] = rule(bindings)
+    grid = (triton.cdiv(OD * OH * OW, 512), triton.cdiv(NC, 16))
+    dx = linear_vjp(primal.fn, grid, seed, point, *sizes, output_first=True, **meta)
+    return dx.view(input_size).to(grad_output.dtype)

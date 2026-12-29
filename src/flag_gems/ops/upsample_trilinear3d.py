@@ -58,7 +58,7 @@ def upsample_trilinear3d_kernel(
         pid0 = tl.program_id(axis=0).to(tl.int64)
 
     nc_stride = tl.num_programs(axis=1)
-    nc_iter = tl.program_id(axis=1)
+    first_nc = tl.program_id(axis=1)
 
     idx = pid0 * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     total_spatial = OD * OH * OW
@@ -124,9 +124,10 @@ def upsample_trilinear3d_kernel(
     spatial_in_stride = ID * IH * IW
     spatial_out_stride = total_spatial
 
-    offset_o = nc_iter * spatial_out_stride + idx
-
-    while nc_iter < N * C:
+    # Express the same grid-stride traversal as a counted loop so
+    # reverse mode has explicit trip bounds.
+    for nc_iter in range(first_nc, N * C, nc_stride):
+        offset_o = nc_iter * spatial_out_stride + idx
         in_offset_base = nc_iter * spatial_in_stride
 
         x000 = tl.load(ptr_i + in_offset_base + spatial_offset_000, mask=mask).to(
@@ -165,9 +166,6 @@ def upsample_trilinear3d_kernel(
         out = front * wd0 + back * td
 
         tl.store(ptr_o + offset_o, out, mask=mask)
-
-        offset_o += nc_stride * spatial_out_stride
-        nc_iter += nc_stride
 
 
 def upsample_trilinear3d(
