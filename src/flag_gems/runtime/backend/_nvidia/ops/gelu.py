@@ -22,7 +22,6 @@ from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
-pow = tl_extra_shim.pow
 tanh = tl_extra_shim.tanh
 
 
@@ -40,27 +39,26 @@ def gelu_none(x):
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def gelu_tanh(x):
-    output = (
-        0.5 * x * (1 + tanh(x * 0.79788456 * (1 + 0.044715 * pow(x.to(tl.float32), 2))))
+    xf = x if x.dtype == tl.float64 else x.to(tl.float32)
+    # Express the original constant square as a product.
+    return (
+        0.5
+        * xf
+        * (
+            1
+            + tanh(
+                xf * 0.79788456 * (1 + 0.044715 * (x.to(tl.float32) * x.to(tl.float32)))
+            )
+        )
     )
-    return output
 
 
 def gelu_backward_none(x, dy):
     return pointwise_vjp(gelu_none, dy, x)[0]
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
 def gelu_backward_tanh(x, dy):
-    x_fp32 = x.to(tl.float32)
-    # 0.79788456 = math.sqrt(2 / math.pi)
-    tanh_out = tanh(0.79788456 * x * (1 + 0.044715 * pow(x_fp32, 2)))
-    dydx = 0.5 * x * (
-        (1 - pow(tanh_out, 2)) * (0.79788456 + 0.1070322243 * pow(x_fp32, 2))
-    ) + 0.5 * (1 + tanh_out)
-    dx = dydx * dy
-    return dx
+    return pointwise_vjp(gelu_tanh, dy, x)[0]
 
 
 class Gelu(torch.autograd.Function):

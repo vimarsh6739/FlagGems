@@ -521,7 +521,7 @@ def test_gelu_small_derivative(dtype, approximate):
 
 @pytest.mark.gelu_backward
 @pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="NVIDIA specialization")
-@pytest.mark.parametrize("approximate", ["none"])
+@pytest.mark.parametrize("approximate", ["none", "tanh"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_nvidia_gelu(approximate, dtype):
     from flag_gems.runtime.backend._nvidia.ops.gelu import gelu
@@ -557,7 +557,7 @@ def test_vtc_nvidia_gelu(approximate, dtype):
 
 @pytest.mark.gelu
 @pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="NVIDIA specialization")
-@pytest.mark.parametrize("approximate", ["none"])
+@pytest.mark.parametrize("approximate", ["none", "tanh"])
 def test_vtc_nvidia_gelu_large_double(approximate):
     from flag_gems.runtime.backend._nvidia.ops.gelu import gelu
 
