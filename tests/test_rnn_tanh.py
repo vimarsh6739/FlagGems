@@ -632,3 +632,71 @@ def test_rnn_tanh_data_dispatch():
     reference = _reference_rnn_data(*args)
     actual = flag_gems.rnn_tanh_data(*args)
     _assert_rnn_close(actual, reference, torch.float32)
+
+
+@pytest.mark.rnn_tanh
+@pytest.mark.parametrize(
+    "i,h,layers,directions,batch_first,drop,dtype",
+    [
+        (7, 9, 2, 2, True, 0.0, torch.float32),
+        (7, 9, 2, 1, False, 1.0, torch.float32),
+        (7, 9, 1, 1, False, 0.0, torch.float16),
+    ],
+)
+def test_vtc_dense_recurrence(i, h, layers, directions, batch_first, drop, dtype):
+    torch.manual_seed(42)
+
+    def value(*shape):
+        return (torch.randn(*shape, device=flag_gems.device) * 0.03).to(dtype)
+
+    t, b = 3, 4
+    x = value(t, b, i)
+    if batch_first:
+        x = x.transpose(0, 1)
+    z = value(layers * directions, b, h)
+    params = []
+    for k in range(layers):
+        for _ in range(directions):
+            params.extend(
+                [
+                    value(h, i if k == 0 else directions * h),
+                    value(h, h),
+                    value(h),
+                    value(h),
+                ]
+            )
+    args = [x, z, *params]
+    points = [a.cpu().double().requires_grad_() for a in args]
+    flags = (True, layers, drop, True, directions == 2, batch_first)
+    ref = torch._VF.rnn_tanh(*points[:2], points[2:], *flags)
+    tol = {torch.float32: 3e-6, torch.float16: 0.002, torch.bfloat16: 0.008}[dtype]
+
+    def check(a, e):
+        diff = a.detach().cpu().double() - e.detach()
+        assert diff.norm() <= tol * e.norm()
+        assert diff.abs().max() <= 2 * tol * e.abs().max()
+
+    for active in [list(range(len(args))), [0], [1, 3], [2, 4]]:
+        for k, a in enumerate(args):
+            a.requires_grad_(k in active)
+        y = flag_gems.rnn_tanh(x, z, params, *flags)
+        for a, e in zip(y, ref):
+            check(a, e)
+        seeds = tuple(torch.randn_like(a) for a in y)
+        for gs in [seeds, tuple(torch.zeros_like(g) for g in seeds), seeds]:
+            old = [g.clone() for g in gs]
+            dx = torch.autograd.grad(
+                y, [args[k] for k in active], gs, retain_graph=True
+            )
+            need = torch.autograd.grad(
+                ref,
+                [points[k] for k in active],
+                tuple(g.cpu().double() for g in gs),
+                retain_graph=True,
+            )
+            for a, e in zip(dx, need):
+                check(a, e)
+            for a, e in zip(gs, old):
+                assert torch.equal(a, e)
+            for a, e in zip(args, points):
+                assert torch.equal(a.cpu().double(), e)

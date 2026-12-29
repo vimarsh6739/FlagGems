@@ -25,6 +25,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.ops.tanh import tanh_kernel
@@ -683,10 +684,10 @@ def rnn_tanh_forward_vector_kernel(
     output_ptr,
     hidden_ptr,
     hidden_read_ptr,
-    seq_len,
+    seq_len: tl.constexpr,
     batch_size,
-    input_size,
-    hidden_size,
+    input_size: tl.constexpr,
+    hidden_size: tl.constexpr,
     input_stride_t,
     input_stride_b,
     input_stride_i,
@@ -766,7 +767,11 @@ def rnn_tanh_forward_vector_kernel(
                         + i_offs
                     )
                     keep = tl.rand(dropout_seed, random_offsets) > dropout_p
-                    x = tl.where(keep & i_mask, x / (1.0 - dropout_p), 0.0)
+                    x = tl.where(
+                        keep & i_mask,
+                        x / (tl.where(dropout_p < 1.0, 1.0 - dropout_p, 1.0)),
+                        0.0,
+                    )
                 w_offsets = (
                     h_offs[:, None] * weight_ih_stride_h
                     + i_offs[None, :] * weight_ih_stride_i
@@ -1971,6 +1976,7 @@ def _launch_forward(
     dropout_seed,
     dropout_offset,
     prefer_persistent_dot,
+    schedules=None,
 ):
     ascend_stream = None
     if runtime.device.vendor_name in ("ascend", "metax"):
@@ -2065,6 +2071,13 @@ def _launch_forward(
                 and input.dtype != torch.bfloat16
                 and hidden_size > 128
             )
+            if schedules is not None and direction == 0:
+                if use_ascend_chunked or use_ascend_tiled:
+                    schedules.append("vendor")
+                elif use_split_persistent:
+                    schedules.append("split")
+                else:
+                    schedules.append("dot" if use_dot else "vector")
             if use_split_persistent:
                 rows = seq_len * batch_size
                 input_linear = _empty((seq_len, batch_size, hidden_size), input)
@@ -2481,8 +2494,8 @@ def _launch_forward(
                     HAS_BIAS=has_biases,
                     APPLY_DROPOUT=apply_dropout,
                     BLOCK_H=64,
-                    num_warps=4,
-                    num_stages=2,
+                    num_warps=1,
+                    num_stages=1,
                 )
         layer_outputs.append(layer_output)
         current_input = layer_output
@@ -3234,6 +3247,118 @@ def _launch_packed_backward(
     return current_grad, grad_hidden_work, grad_params
 
 
+def _dense_launch(kernel, grid, inputs, outputs, scalars, options, *, accumulated=()):
+    """Use the same forward entry with only the caller's active input shadows."""
+    fn = kernel.jit_function
+    args = []
+    fresh = []
+    seen = set()
+    for name, (x, dx) in zip(fn.arg_names, inputs):
+        if x is not None:
+            ptr = x.untyped_storage().data_ptr()
+            if ptr in seen:
+                x = x.clone()
+            seen.add(ptr)
+        if dx is None:
+            args.append(vtc.Const(x) if x is not None else None)
+        else:
+            args.append(vtc.Duplicated(x, dx))
+            if name not in accumulated:
+                fresh.append(name)
+    if any(dx is not None for x, dx in inputs):
+        rev = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=tuple(fresh))
+        rev[grid](*args, *outputs, *scalars, **options)
+
+
+def _rnn_point(x):
+    return x.resolve_neg().contiguous() if x is not None else None
+
+
+def _rnn_grad(x, use):
+    return torch.zeros_like(x) if use else None
+
+
+def _dense_vjp(ctx, go, gh, input, hx, params, layers):
+    # Reuse the original inputs of each layer. No new activation history.
+    directions = 2 if ctx.bidirectional else 1
+    width = 4 if ctx.has_biases else 2
+    if ctx.batch_first:
+        input = input.transpose(0, 1)
+        go = go.transpose(0, 1)
+    t, b, _ = input.shape
+    h = hx.shape[2]
+    hx = _rnn_point(hx)
+    gh = _rnn_point(gh).clone()
+    dhx = _rnn_grad(hx, ctx.needs_input_grad[1])
+    dparams = [None] * len(params)
+    g = _rnn_point(go)
+    for layer in reversed(range(ctx.num_layers)):
+        x = _rnn_point(input if layer == 0 else layers[layer - 1])
+        dx = _rnn_grad(x, layer > 0 or ctx.needs_input_grad[0])
+        i = x.shape[-1]
+        feature = directions * h
+        apply_dropout = ctx.train and ctx.dropout > 0.0 and layer > 0
+        rng = (
+            ctx.dropout,
+            ctx.dropout_seed,
+            ctx.dropout_offset + (layer - 1) * t * b * i,
+        )
+        meta = dict(HAS_BIAS=ctx.has_biases, APPLY_DROPOUT=apply_dropout)
+        for direction in range(directions):
+            state = layer * directions + direction
+            base = state * width
+            u, w, p, q = map(
+                _rnn_point, _unpack_state_params(params, state, ctx.has_biases)
+            )
+            points = (u, w, p, q)[:width]
+            dparams[base : base + width] = [
+                _rnn_grad(v, use)
+                for v, use in zip(points, ctx.needs_input_grad[9 + base :])
+            ]
+            du, dw, dp, dq = _unpack_state_params(dparams, state, ctx.has_biases)
+            # Input is shared by directions. The initial state is one
+            # tensor for all layers and both directions.
+            accumulated = []
+            if direction:
+                accumulated.append("input_ptr")
+            if direction or layer + 1 < ctx.num_layers:
+                accumulated.append("hx_ptr")
+            strides = (p.stride(0), q.stride(0)) if ctx.has_biases else (0, 0)
+            inputs = ((x, dx), (hx, dhx), (u, du), (w, dw), (p, dp), (q, dq))
+            scalars = (
+                t,
+                b,
+                i,
+                h,
+                *x.stride(),
+                *hx.stride(),
+                *u.stride(),
+                *w.stride(),
+                *strides,
+                feature,
+                state,
+                direction,
+                *rng,
+            )
+
+            # Carry the hidden cotangent in private storage. A single
+            # warp orders reuse of hidden and scratch within each step.
+            final = vtc.Duplicated(torch.zeros_like(gh), gh.clone())
+            tmp = gh.new_zeros((b, h))
+            scratch = vtc.Duplicated(tmp, torch.zeros_like(tmp))
+            _dense_launch(
+                rnn_tanh_forward_vector_kernel,
+                (b,),
+                inputs,
+                (vtc.DuplicatedNoNeed.from_seed(g), final, scratch),
+                scalars,
+                dict(meta, BLOCK_H=64, num_warps=1, num_stages=1),
+                accumulated=accumulated,
+            )
+        g = dx
+    return (g.transpose(0, 1) if ctx.batch_first and g is not None else g), dhx, dparams
+
+
 class RnnTanhFunction(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -3260,6 +3385,7 @@ class RnnTanhFunction(torch.autograd.Function):
         dropout_seed, dropout_offset = _dropout_rng(
             random_values, train and dropout > 0.0
         )
+        ctx.schedules = []
         output, hidden, layer_outputs = _launch_forward(
             input,
             hx,
@@ -3273,6 +3399,7 @@ class RnnTanhFunction(torch.autograd.Function):
             dropout_seed,
             dropout_offset,
             prefer_persistent_dot,
+            ctx.schedules,
         )
         ctx.save_for_backward(input, hx, *params, *layer_outputs)
         ctx.param_count = len(params)
@@ -3292,22 +3419,28 @@ class RnnTanhFunction(torch.autograd.Function):
         input, hx = saved[:2]
         params = saved[2 : 2 + ctx.param_count]
         layer_outputs = saved[2 + ctx.param_count :]
-        grad_input, grad_hx, grad_params = _launch_backward(
-            grad_output,
-            grad_hidden,
-            input,
-            hx,
-            params,
-            layer_outputs,
-            ctx.has_biases,
-            ctx.num_layers,
-            ctx.dropout,
-            ctx.train,
-            ctx.bidirectional,
-            ctx.batch_first,
-            ctx.dropout_seed,
-            ctx.dropout_offset,
-        )
+        if all(k in ("vector",) for k in ctx.schedules):
+            with runtime.torch_device_fn.device(input.device):
+                grad_input, grad_hx, grad_params = _dense_vjp(
+                    ctx, grad_output, grad_hidden, input, hx, params, layer_outputs
+                )
+        else:
+            grad_input, grad_hx, grad_params = _launch_backward(
+                grad_output,
+                grad_hidden,
+                input,
+                hx,
+                params,
+                layer_outputs,
+                ctx.has_biases,
+                ctx.num_layers,
+                ctx.dropout,
+                ctx.train,
+                ctx.bidirectional,
+                ctx.batch_first,
+                ctx.dropout_seed,
+                ctx.dropout_offset,
+            )
         return (
             grad_input,
             grad_hx,
