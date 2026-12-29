@@ -29,7 +29,9 @@ from .linear import (
     _GEMV_MAX_M,
     _GEMV_NUM_STAGES,
     _GEMV_NUM_WARPS,
+    _GEMV_SPLIT_K,
     linear_gemv_kernel,
+    linear_gemv_reduce_kernel,
     linear_kernel,
 )
 
@@ -81,12 +83,7 @@ def linear_backward(
     )
     if m and n:
         with torch_device_fn.device(input.device):
-            if (
-                input.dtype == torch.float32
-                and m <= _GEMV_MAX_M
-                and k <= _GEMV_BLOCK_K
-                and k
-            ):
+            if input.dtype == torch.float32 and m <= _GEMV_MAX_M and k:
                 _gemv(seed, x, w, b, dx, dw, db)
             else:
                 _dot(seed, x, w, b, dx, dw, db)
@@ -143,7 +140,32 @@ def _gemv(seed, x, w, b, dx, dw, db):
     n = w.shape[0]
     bn, bk = _GEMV_BLOCK_N, _GEMV_BLOCK_K
     blocks = triton.cdiv(n, bn)
-    split, dp, sk = 1, seed, 0
+    split = max(1, min(_GEMV_SPLIT_K, triton.cdiv(k, bk)))
+    dp, sk = seed, 0
+    if split > 1:
+        # The final stage is affine in partials, so any point suffices.
+        p = seed.new_zeros((m, split, n))
+        dp = torch.zeros_like(p)
+        sk = p.stride(1)
+        _reverse(linear_gemv_reduce_kernel, dp, db)[(blocks,)](
+            _bind(p, dp),
+            _bind(b, db),
+            vtc.DuplicatedNoNeed.from_seed(seed),
+            m,
+            n,
+            p.stride(0),
+            p.stride(2),
+            sk,
+            *seed.stride(),
+            0,
+            1,
+            split,
+            BIAS=db is not None,
+            BLOCK_SIZE_N=bn,
+        )
+        if dx is None and dw is None:
+            return
+        db = None
     _reverse(linear_gemv_kernel, dx, dw, None, db)[(blocks, split)](
         _bind(x, dx),
         _bind(w, dw),

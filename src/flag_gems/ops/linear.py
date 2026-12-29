@@ -206,7 +206,7 @@ def linear_gemv_reduce_kernel(
     partial_ptr,
     bias_ptr,
     output_ptr,
-    M,
+    M: tl.constexpr,
     N,
     stride_pm,
     stride_pn,
@@ -215,7 +215,7 @@ def linear_gemv_reduce_kernel(
     stride_on,
     stride_bm,
     stride_bn,
-    SPLIT_K,
+    SPLIT_K: tl.constexpr,
     BIAS: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
 ):
