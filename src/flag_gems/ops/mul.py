@@ -1348,6 +1348,11 @@ def _launch_mul_vjp(grid, x, y, grad, seed, shape, runtime_meta, dense):
         if dense:
             fn = mul_kernel
 
+        elif _can_use_2d_broadcast(shape):
+            fn = mul_broadcast_2d_kernel
+            a, b, c = _real_layout(shape, x, y, seed)
+            sizes = (n, shape[1], *a, *b, *c)
+
         else:
             raise NotImplementedError("This real layout has no mul_primal_vjp yet")
 

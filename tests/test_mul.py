@@ -1360,7 +1360,9 @@ def test_train_heads(hopper_device):
 
 
 @pytest.mark.mul_backward
-@pytest.mark.parametrize("shapes", [((67, 73), (67, 73), False, False)])
+@pytest.mark.parametrize(
+    "shapes", [((67, 73), (67, 73), False, False), ((67, 1), (1, 73), False, False)]
+)
 @pytest.mark.parametrize("mask", [(True, True), (True, False), (False, True)])
 def test_mul_vtc(monkeypatch, shapes, mask):
     module = importlib.import_module("flag_gems.ops.mul")
