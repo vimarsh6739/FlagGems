@@ -784,6 +784,33 @@ class _PutCopyVTC(torch.autograd.Function):
         return torch.view_as_complex(dx) if seed.is_complex() else dx, None
 
 
+class _PutNarrowVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, staging):
+        out = torch.empty_like(staging, dtype=torch.bfloat16)
+        n = out.numel()
+        put_narrow_cast_kernel[(triton.cdiv(n, 1024),)](
+            out, staging, n, TO_BOOL=False, BLOCK_SIZE=1024, num_warps=4
+        )
+        return out
+
+    @staticmethod
+    def backward(ctx, seed):
+        n = seed.numel()
+        point = seed.new_zeros(seed.shape, dtype=torch.float32)
+        return linear_vjp(
+            put_narrow_cast_kernel.jit_function,
+            (triton.cdiv(n, 1024),),
+            seed,
+            point,
+            n,
+            False,
+            1024,
+            output_first=True,
+            num_warps=4,
+        )
+
+
 def put_vtc(self, index, source, accumulate=False):
     """VTC put for dense real and complex allocations and valid indices.
 
@@ -801,5 +828,10 @@ def put_vtc(self, index, source, accumulate=False):
     out = _PutCopyVTC.apply(self, self.stride())
     ind = index.contiguous().reshape(-1)
     if accumulate and self.dtype == torch.bfloat16 and ind.numel():
-        raise NotImplementedError("The staged cast needs a separate reverse")
+        # Keep the existing FP32 staging casts in the autograd graph.
+        stage = _PutScatterVTC.apply(
+            out.contiguous().to(torch.float32), ind, source.to(torch.float32), True
+        )
+        narrowed = _PutNarrowVTC.apply(stage)
+        return _PutCopyVTC.apply(narrowed, self.stride())
     return _PutScatterVTC.apply(out, ind, source, accumulate)

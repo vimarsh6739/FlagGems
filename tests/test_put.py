@@ -854,6 +854,8 @@ def test_put_complex32_rejected():
         (torch.float32, True, True),
         (torch.complex64, False, True),
         (torch.complex64, True, False),
+        (torch.bfloat16, True, False),
+        (torch.bfloat16, True, True),
     ],
 )
 def test_vtc_put(dtype, accumulate, transpose, active):
