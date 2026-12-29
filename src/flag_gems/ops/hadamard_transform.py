@@ -33,6 +33,8 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_linear import linear_vjp
+
 logger = logging.getLogger(__name__)
 
 # ============================================================
@@ -60,8 +62,15 @@ logger = logging.getLogger(__name__)
 
 
 @triton.jit
-def _butterfly_stage_1d(x, BLOCK_SIZE: tl.constexpr, STRIDE: tl.constexpr):
+def _butterfly_stage_1d(
+    x, BLOCK_SIZE: tl.constexpr, STRIDE: tl.constexpr, GATHER: tl.constexpr = False
+):
     """One butterfly stage on a 1D vector."""
+    if GATHER:
+        # Equivalent primal pairing without tt.split or tt.join.
+        i = tl.arange(0, BLOCK_SIZE)
+        partner = tl.gather(x, i ^ STRIDE, axis=0)
+        return tl.where((i & STRIDE) == 0, x + partner, partner - x)
     GRP: tl.constexpr = BLOCK_SIZE // (2 * STRIDE)
     if STRIDE == 1:
         x2 = tl.reshape(x, (GRP, 2))
@@ -351,6 +360,7 @@ def _fht_kernel_1d(
     BLOCK_SIZE: tl.constexpr,
     INPUT_IS_FP16: tl.constexpr,
     INPUT_IS_BF16: tl.constexpr,
+    GATHER: tl.constexpr = False,
 ):
     """FHT butterfly — 1D single-row kernel, reversed stage order."""
     pid = tl.program_id(0)
@@ -362,7 +372,7 @@ def _fht_kernel_1d(
     x = tl.load(in_ptr).to(tl.float32)
 
     for s_rev in tl.static_range(LOG_N):
-        x = _butterfly_stage_1d(x, BLOCK_SIZE, 1 << (LOG_N - 1 - s_rev))
+        x = _butterfly_stage_1d(x, BLOCK_SIZE, 1 << (LOG_N - 1 - s_rev), GATHER)
 
     x = x * scale
 
@@ -711,9 +721,31 @@ def _hadamard_transform_fwd(x: torch.Tensor, scale: float) -> torch.Tensor:
 
 
 def _launch_kernel(
-    x, out, scale, input_dtype, batch_size, n, log_n, stride_x, stride_out
+    x,
+    out,
+    scale,
+    input_dtype,
+    batch_size,
+    n,
+    log_n,
+    stride_x,
+    stride_out,
+    *,
+    reverse=False,
 ):
-    """Dispatch to the appropriate kernel. Separated for fast-path sharing."""
+    """Keep kernel selection and geometry identical in both directions."""
+
+    def launch(fn, grid, *scalars, **meta):
+        if not reverse:
+            return fn[grid](x, out, *scalars, **meta)
+        if fn not in (_fht_kernel_1d,):
+            raise NotImplementedError("No generated pullback for this Hadamard launch")
+        # The linear transform needs no saved point. The incoming seed
+        # has the same shape as the padded primal.
+        return linear_vjp(
+            fn, grid, x, x.new_zeros(x.shape), *scalars, GATHER=True, **meta
+        )
+
     # Dispatch strategy (v43):
     # - dim=256, fp16/bf16: 4-row ILP native (warps=2) — test 2-warp occupancy
     # - dim=512, fp16/bf16: 1D single-row native (warps=1) — v35 best
@@ -724,9 +756,9 @@ def _launch_kernel(
     if n <= 1024 and input_dtype in (torch.float16, torch.bfloat16):
         if n == 256:
             if batch_size >= 4:
-                _fht_kernel_256_4row_native[((batch_size + 3) // 4,)](
-                    x,
-                    out,
+                return launch(
+                    _fht_kernel_256_4row_native,
+                    ((batch_size + 3) // 4,),
                     stride_x_row=stride_x,
                     stride_out_row=stride_out,
                     N_ROWS=batch_size,
@@ -735,9 +767,9 @@ def _launch_kernel(
                     num_stages=1,
                 )
             else:
-                _fht_kernel_256_1d_native[(batch_size,)](
-                    x,
-                    out,
+                return launch(
+                    _fht_kernel_256_1d_native,
+                    (batch_size,),
                     stride_x_row=stride_x,
                     stride_out_row=stride_out,
                     SCALE=scale,
@@ -746,9 +778,9 @@ def _launch_kernel(
                 )
         elif n == 512:
             # Single-row 1D hardcoded: v35 achieved 1.1193x (best)
-            _fht_kernel_512_1d_native[(batch_size,)](
-                x,
-                out,
+            return launch(
+                _fht_kernel_512_1d_native,
+                (batch_size,),
                 stride_x_row=stride_x,
                 stride_out_row=stride_out,
                 SCALE=scale,
@@ -756,9 +788,9 @@ def _launch_kernel(
                 num_stages=1,
             )
         elif n <= 128:
-            _fht_kernel_1d_native[(batch_size,)](
-                x,
-                out,
+            return launch(
+                _fht_kernel_1d_native,
+                (batch_size,),
                 stride_x_row=stride_x,
                 stride_out_row=stride_out,
                 DIM=n,
@@ -772,9 +804,9 @@ def _launch_kernel(
             # dim=1024: 2D native with 2 rows/program
             rows_per_program = 2
             n_programs = (batch_size + rows_per_program - 1) // rows_per_program
-            _fht_kernel_2d_native[(n_programs,)](
-                x,
-                out,
+            return launch(
+                _fht_kernel_2d_native,
+                (n_programs,),
                 stride_x_row=stride_x,
                 stride_out_row=stride_out,
                 N_ROWS=batch_size,
@@ -788,9 +820,9 @@ def _launch_kernel(
             )
     elif n <= 512:
         # fp32 1D kernel
-        _fht_kernel_1d[(batch_size,)](
-            x,
-            out,
+        return launch(
+            _fht_kernel_1d,
+            (batch_size,),
             scale,
             stride_x_row=stride_x,
             stride_out_row=stride_out,
@@ -827,9 +859,9 @@ def _launch_kernel(
             rows_per_program = 1
 
         n_programs = (batch_size + rows_per_program - 1) // rows_per_program
-        _fht_kernel_2d[(n_programs,)](
-            x,
-            out,
+        return launch(
+            _fht_kernel_2d,
+            (n_programs,),
             scale,
             stride_x_row=stride_x,
             stride_out_row=stride_out,
@@ -913,3 +945,35 @@ def hadamard_transform_28N(x, scale=1.0):
 def hadamard_transform_40N(x, scale=1.0):
     """Hadamard transform for dim = 5 * 2^k (e.g. 10240, 20480, 40960)."""
     return _launch_mn_fused_kernel(x, M=5, scale=scale)
+
+
+class _GeneratedHadamard(HadamardTransformFn):
+    @staticmethod
+    def backward(ctx, grad):
+        width = grad.shape[-1]
+        if not grad.numel():
+            return torch.zeros_like(grad), None
+        n = max(8, triton.next_power_of_2(width))
+        g = grad.reshape(-1, width).contiguous()
+        if n != width:
+            from flag_gems.ops.pad import constant_pad_nd
+
+            g = constant_pad_nd(g, (0, n - width))
+        dx = _launch_kernel(
+            g,
+            None,
+            ctx._hadamard_transform_scale,
+            grad.dtype,
+            g.shape[0],
+            n,
+            n.bit_length() - 1,
+            n,
+            n,
+            reverse=True,
+        )
+        return dx[:, :width].reshape(grad.shape), None
+
+
+def hadamard_transform_vtc(x, scale=1.0):
+    """Keep the original dispatch in forward and generate its pullback."""
+    return _GeneratedHadamard.apply(x, scale)

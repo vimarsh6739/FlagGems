@@ -228,3 +228,41 @@ def test_hadamard_transform_mn_leading_dims(shape, dtype):
     ref_out = _ref_mn(x, M=3)
     res_out = flag_gems.hadamard_transform_12N(x)
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[-1])
+
+
+@pytest.mark.parametrize(
+    "rows,width,dtype", [(7, 64, torch.float32), (5, 137, torch.float32)]
+)
+def test_vtc_hadamard_transform(rows, width, dtype):
+    from flag_gems.ops.hadamard_transform import hadamard_transform_vtc
+
+    torch.manual_seed(134)
+    x = torch.randn(
+        rows, width, device=flag_gems.device, dtype=dtype, requires_grad=True
+    )
+    old = x.detach().clone()
+    a = x.detach().cpu().double().requires_grad_()
+    ref = _hadamard_transform_ref(a, 0.125)
+    y = hadamard_transform_vtc(x, 0.125)
+    seed = torch.randn_like(y)
+    before = seed.clone()
+    (gold,) = torch.autograd.grad(ref, a, seed.cpu().double())
+
+    def check(v, w):
+        error = v.detach().cpu().double() - w
+        if dtype == torch.float32:
+            relative, peak = 3e-6, 1e-5
+        else:
+            relative, peak = 2e-3, 5e-3
+        assert error.norm() <= relative * w.norm()
+        assert error.abs().max() <= peak * w.abs().max()
+
+    check(y, ref)
+    for g, want in (
+        (seed, gold),
+        (torch.zeros_like(seed), torch.zeros_like(gold)),
+        (seed, gold),
+    ):
+        (got,) = torch.autograd.grad(y, x, g, retain_graph=True)
+        check(got, want)
+        assert torch.equal(x, old) and torch.equal(seed, before)
