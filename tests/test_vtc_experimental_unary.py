@@ -83,3 +83,9 @@ def test_vtc_sigmoid(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_silu(dtype):
     _check("silu", dtype)
+
+
+@pytest.mark.softplus
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_softplus(dtype):
+    _check("softplus", dtype, beta=1.5, threshold=3.0)

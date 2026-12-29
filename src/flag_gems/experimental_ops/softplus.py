@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import unary_vjp
+
 
 @triton.jit
 def softplus_kernel(
@@ -128,3 +130,8 @@ def softplus_out(*args, **kwargs):
     if out_c_needs_copyback:
         out.copy_(out_c)
     return out
+
+
+def primal_vjp(grad, x, beta=1.0, threshold=20.0):
+    """Differentiate the contiguous CUDA specialization at x."""
+    return unary_vjp(softplus_kernel, grad, x, float(beta), float(threshold))
