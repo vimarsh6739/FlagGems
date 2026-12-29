@@ -236,7 +236,9 @@ def test_cartesian_prod_backward_mixed_requires_grad(sizes, needs):
 
 
 @pytest.mark.cartesian_prod
-@pytest.mark.parametrize("sizes", [(11, 5, 17), (2, 2, 3, 2, 2, 2, 2, 2)])
+@pytest.mark.parametrize(
+    "sizes", [(11, 5, 17), (2, 2, 3, 2, 2, 2, 2, 2), (3, 2, 2, 2, 1, 2, 2, 2, 2)]
+)
 @pytest.mark.parametrize("all_active", [True, False])
 def test_cartesian_prod_vtc(sizes, all_active):
     inputs = [
