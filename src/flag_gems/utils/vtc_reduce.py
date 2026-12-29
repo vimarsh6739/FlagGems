@@ -102,3 +102,16 @@ def reduction_vjp_at(launch, seed, point):
     with torch_device_fn.device(point.device):
         _reverse(fn, active)[grid](*args, *sizes, **meta)
     return dx
+
+
+def compression_order(inp, dims):
+    """Keep the dimension order of dim_compress even across saved hooks."""
+    batch = [i for i in range(inp.ndim) if i not in dims]
+    return batch + sorted(dims, key=inp.stride, reverse=True)
+
+
+def compressed_vjp(launch, seed, x, order):
+    if order is None:
+        return reduction_vjp_at(launch, seed, x)
+    dx = reduction_vjp_at(launch, seed, x.permute(order))
+    return dx.permute([order.index(i) for i in range(x.ndim)])

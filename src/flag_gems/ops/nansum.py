@@ -27,7 +27,11 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
-from flag_gems.utils.vtc_reduce import launch_reduction, reduction_vjp_at
+from flag_gems.utils.vtc_reduce import (
+    compressed_vjp,
+    compression_order,
+    launch_reduction,
+)
 
 
 @triton.jit
@@ -295,7 +299,7 @@ def nansum_dim_kernel(
     inp,
     out,
     M,
-    N,
+    N: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -677,6 +681,8 @@ def nansum_dim(inp, dim=None, keepdim=False, *, dtype=None, _ctx=None):
         return out if keepdim else _squeeze_dims(out, dims)
 
     # multi-dim path
+    if _ctx is not None:
+        _ctx.order = compression_order(inp, dims)
     inp = dim_compress(inp, dims)
     N = 1
     for d in dims:
@@ -702,7 +708,7 @@ def nansum_dim(inp, dim=None, keepdim=False, *, dtype=None, _ctx=None):
 
     grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
     with torch_device_fn.device(inp.device):
-        nansum_dim_kernel[grid](inp, out, M, N)
+        launch_reduction(_ctx, nansum_dim_kernel, grid, inp, out, M, N)
 
     out = out.reshape(shape)
     return out if keepdim else _squeeze_dims(out, dims)
@@ -747,7 +753,7 @@ class _NansumVTC(torch.autograd.Function):
         (x,) = ctx.saved_tensors
         if not x.numel():
             return torch.empty_like(x), None, None, None
-        return reduction_vjp_at(ctx.launch, seed, x), None, None, None
+        return compressed_vjp(ctx.launch, seed, x, ctx.order), None, None, None
 
 
 def nansum_vtc(inp, dim=None, keepdim=False, *, dtype=None):
