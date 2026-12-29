@@ -1044,3 +1044,35 @@ def test_vtc_sparse_sum_emit():
         (want,) = torch.autograd.grad(ref, x, seed.cpu().double(), retain_graph=True)
         torch.testing.assert_close(got.cpu().double(), want, rtol=0, atol=0)
         assert torch.equal(seed, old)
+
+
+@pytest.mark.sparse_sum_backward
+@pytest.mark.parametrize("dims", [(0,), (1,), (0, 3)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.float16])
+def test_vtc_sparse_sum_project(dims, dtype):
+    from flag_gems.ops._sparse_sum_backward import _sparse_sum_backward
+
+    ids = (
+        torch.cartesian_prod(torch.arange(7), torch.arange(5))
+        .T.contiguous()
+        .to(flag_gems.device)
+    )
+    shape = (7, 5, 3, 7)
+    vals = torch.randn(35, 3, 7, device=ids.device, dtype=dtype)
+    before = vals.clone()
+    x = torch.sparse_coo_tensor(ids, vals, shape, is_coalesced=True)
+    point = vals.double().cpu().requires_grad_()
+    ref = point.reshape(shape).sum(dims)
+    g = torch.randn(ref.shape, device=ids.device, dtype=dtype)
+    support = torch.arange(len(g), device=ids.device)[None]
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        dy = torch.sparse_coo_tensor(support, seed, ref.shape, is_coalesced=True)
+        got = _sparse_sum_backward(dy, x, dims)
+        (want,) = torch.autograd.grad(
+            ref, point, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(got.values().cpu().double(), want, rtol=0, atol=0)
+        assert torch.equal(got.indices(), ids)
+        assert torch.equal(seed, old)
+        assert torch.equal(vals, before)

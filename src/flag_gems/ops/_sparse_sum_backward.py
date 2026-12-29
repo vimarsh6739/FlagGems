@@ -370,12 +370,41 @@ def _validate_dims(dims, rank):
 # --------------------------------------------------------------------------- #
 
 
-def _coalesced_vjp(grad, nnz, shape, k, ks, kd, dtype):
+def _project_vjp(grad, seed, idx, shape, k, ks, dtype):
+    from flag_gems.ops._sparse_sum import (
+        _emit_vjp,
+        _int_table,
+        _mask_bits,
+        _scatter_vjp,
+    )
+
+    key_sizes = [shape[d] for d in ks]
+    strides = _rowmajor(key_sizes)
+    mapping = _make_map(
+        ks, strides, _prod(key_sizes), grad._indices(), grad._nnz(), idx.device
+    )
+    full = [0] * k
+    for d, stride in zip(ks, strides):
+        full[d] = stride
+    meta = _int_table(full, idx.device)
+    shadow = _emit_vjp(seed, mapping, dtype)
+    mask = _mask_bits([d in ks for d in range(k)])
+    return _scatter_vjp(idx, shadow, meta, mask, dtype)
+
+
+def _coalesced_vjp(grad, nnz, shape, k, ks, kd, dtype, sidx):
     from flag_gems.ops._sparse_sum import _row_vjp
 
     dense = tuple(shape[k:])
     kept = tuple(shape[d] for d in kd)
-    seed = grad._values().expand((nnz,) + kept) if ks else grad.expand(kept)
+    if ks:
+        seed = grad._values().expand((grad._nnz(),) + kept)
+        if len(ks) < k:
+            seed = _project_vjp(grad, seed, sidx, shape, k, ks, dtype).view(
+                (nnz,) + kept
+            )
+    else:
+        seed = grad.expand(kept)
     if not kept and not ks:
         from flag_gems.ops._sparse_sum import _total_vjp
 
@@ -498,8 +527,8 @@ def _sparse_sum_backward(grad, self, dim, out=None):
     # Differentiate real reductions. ATen also exposes this function
     # for copies, discrete values and independent regather requests.
     real = self.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
-    if n_elem and real and (not ks or same_row and len(kd) < len(dense_sizes)):
-        out_vals = _coalesced_vjp(grad, nnz, shape, k, ks, kd, self.dtype)
+    if n_elem and real and norm:
+        out_vals = _coalesced_vjp(grad, nnz, shape, k, ks, kd, self.dtype, sidx)
     elif not n_elem:
         out_vals = torch.empty(
             (nnz,) + tuple(dense_sizes), dtype=self.dtype, device=device

@@ -152,6 +152,7 @@ def _ssum_scatter(
     KEEP_MASK: tl.constexpr,
     SPARSE_DIM: tl.constexpr,
     BLOCK: tl.constexpr,
+    VALUES_ONLY: tl.constexpr = False,
 ):
     # Fold every stored entry into the accumulator slot of its kept
     # coordinate.  ``stride_ptr`` holds the row-major key stride per sparse
@@ -166,10 +167,12 @@ def _ssum_scatter(
             stride = tl.load(stride_ptr + d).to(tl.int64)
             key += coord * stride
     acc_t = acc_ptr.dtype.element_ty
-    for j in tl.static_range(DENSE_NUM):
+    for col in tl.static_range(1 if VALUES_ONLY else DENSE_NUM):
+        j = tl.program_id(1) if VALUES_ONLY else col
         val = tl.load(val_ptr + offs * DENSE_NUM + j, mask=mask, other=0)
         tl.atomic_add(acc_ptr + key * DENSE_NUM + j, val.to(acc_t), mask=mask)
-    tl.store(flag_ptr + key, 1, mask=mask)
+    if not VALUES_ONLY:
+        tl.store(flag_ptr + key, 1, mask=mask)
 
 
 @libentry()
@@ -769,5 +772,30 @@ def _emit_vjp(seed, positions, dtype):
             SPARSE_DIM=0,
             BLOCK=1024,
             MAPPED=True,
+        )
+    return dx
+
+
+def _scatter_vjp(idx, seed, strides, mask, dtype):
+    nnz = idx.shape[1]
+    width = seed.shape[1]
+    dx = torch.zeros(nnz, width, dtype=dtype, device=idx.device)
+    if dx.numel():
+        reverse = vtc.autodiff(
+            _ssum_scatter.jit_function, fast_math=True, zeroed_grad_args=("val_ptr",)
+        )
+        # seed is the private shadow produced by the emit pullback.
+        reverse[(triton.cdiv(nnz, 1024), width)](
+            vtc.Const(idx.contiguous()),
+            vtc.Duplicated(torch.zeros_like(dx), dx),
+            vtc.Duplicated(torch.zeros_like(seed), seed),
+            None,
+            nnz,
+            vtc.Const(strides),
+            DENSE_NUM=width,
+            KEEP_MASK=mask,
+            SPARSE_DIM=idx.shape[0],
+            BLOCK=1024,
+            VALUES_ONLY=True,
         )
     return dx
