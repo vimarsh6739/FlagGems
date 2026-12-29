@@ -33,6 +33,8 @@ def _upsample_nearest_exact2d_kernel(
     scale_h,
     scale_w,
     BLOCK_SIZE: tl.constexpr,
+    MAX_PLANES: tl.constexpr = 4,
+    MAX_PIXELS: tl.constexpr = 1,
 ):
     pid = tl.program_id(axis=0)
     pix_stride = tl.num_programs(axis=0)
@@ -50,30 +52,37 @@ def _upsample_nearest_exact2d_kernel(
     base_offset_in = n * sN_in + c * sC_in
     base_offset_out = n * sN_out + c * sC_out
 
-    while nc_iter < NC:
-        for pix in range(pid, num_pix_tiles, pix_stride):
-            idx = pix * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-            ow = idx % OW
-            oh = idx // OW % OH
+    # Flatten the two original grid-stride loops. Reverse AD cannot
+    # represent nested loop scratch containing a tensor-valued index.
+    n_planes = tl.cdiv(NC - nc_iter, nc_stride)
+    n_tiles = tl.cdiv(num_pix_tiles - pid, pix_stride)
+    for k in range(tl.minimum(n_planes * n_tiles, MAX_PLANES * MAX_PIXELS)):
+        plane = k // n_tiles
+        p = k % n_tiles
+        src_plane = base_offset_in + plane * nc_stride * IH * IW
+        dst_plane = base_offset_out + plane * nc_stride * OH * OW
+        pix = pid + p * pix_stride
+        idx = pix * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        # Tail lanes wrap to the beginning of the image. Give every
+        # element exactly one writer for reverse-mode seed accounting.
+        live = idx < OH * OW
+        ow = idx % OW
+        oh = idx // OW % OH
 
-            # Compute source indices ih, iw for each output index oh, ow
-            if use_scales:
-                ih = tl.floor(oh.to(tl.float32) / scale_h).to(tl.int32)
-                iw = tl.floor(ow.to(tl.float32) / scale_w).to(tl.int32)
-            else:
-                ih = (oh * IH) // OH
-                iw = (ow * IW) // OW
-            ih = tl.minimum(ih, IH - 1)
-            iw = tl.minimum(iw, IW - 1)
+        # Compute source indices ih, iw for each output index oh, ow
+        if use_scales:
+            ih = tl.floor(oh.to(tl.float32) / scale_h).to(tl.int32)
+            iw = tl.floor(ow.to(tl.float32) / scale_w).to(tl.int32)
+        else:
+            ih = (oh * IH) // OH
+            iw = (ow * IW) // OW
+        ih = tl.minimum(ih, IH - 1)
+        iw = tl.minimum(iw, IW - 1)
 
-            offset_in = base_offset_in + ih * sH_in + iw * sW_in
-            offset_out = base_offset_out + oh * sH_out + ow * sW_out
-            data = tl.load(in_ptr + offset_in)
-            tl.store(out_ptr + offset_out, data)
-        # Advance to next plane: IH*IW elements in input, OH*OW in output
-        base_offset_in += nc_stride * IH * IW
-        base_offset_out += nc_stride * OH * OW
-        nc_iter += nc_stride
+        offset_in = src_plane + ih * sH_in + iw * sW_in
+        offset_out = dst_plane + oh * sH_out + ow * sW_out
+        data = tl.load(in_ptr + offset_in, mask=live, other=0.0)
+        tl.store(out_ptr + offset_out, data, mask=live)
 
 
 def _parse_size_2d(val):
@@ -180,6 +189,10 @@ def _launch_upsample_nearest_exact2d_kernel(input, out, output_size=None, scale=
         scale_h=scale_h,
         scale_w=scale_w,
         BLOCK_SIZE=BLOCK_SIZE,
+        MAX_PLANES=triton.cdiv(N * C, nc_grid) if nc_grid else 4,
+        MAX_PIXELS=(
+            triton.cdiv(triton.cdiv(OH * OW, BLOCK_SIZE), pix_grid) if pix_grid else 1
+        ),
     )
     return out
 
