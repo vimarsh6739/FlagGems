@@ -697,3 +697,19 @@ def _dense_vjp(seed, shape, dtype, keep_dense, layout=None):
         WIDTH=count,
     )
     return dx
+
+
+def _partial_vjp(seed, shape, dtype):
+    point = torch.zeros(shape, device=seed.device, dtype=dtype)
+    if not point.numel():
+        return point
+    mode, acc = _acc_mode(dtype)
+    return linear_vjp(
+        _ssum_stage1.jit_function,
+        (triton.cdiv(point.numel(), 1024),),
+        _acc_seed(seed, acc),
+        point,
+        point.numel(),
+        BLOCK=1024,
+        MODE=mode,
+    )

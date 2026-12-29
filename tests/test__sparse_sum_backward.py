@@ -937,6 +937,27 @@ if flag_gems.vendor_name == "enflame":
 
 
 @pytest.mark.sparse_sum_backward
+def test_vtc_sparse_sum_partials():
+    from flag_gems.ops._sparse_sum import ACC_F32, _partial_vjp, _ssum_stage1
+
+    x = (
+        torch.arange(3117, device=flag_gems.device, dtype=torch.float32) % 31 - 15
+    ) / 64
+    mid = x.new_empty(4)
+    _ssum_stage1[(4,)](x, mid, x.numel(), BLOCK=1024, MODE=ACC_F32)
+    r = x.cpu().double().requires_grad_()
+    ref = torch.stack([u.sum() for u in r.split(1024)])
+    torch.testing.assert_close(mid.cpu().double(), ref, rtol=0, atol=0)
+    g = torch.randn_like(mid)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        got = _partial_vjp(seed, x.shape, x.dtype)
+        (want,) = torch.autograd.grad(ref, r, seed.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(got.cpu().double(), want, rtol=0, atol=0)
+        assert torch.equal(seed, old)
+
+
+@pytest.mark.sparse_sum_backward
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.float16])
 @pytest.mark.parametrize(
     "dense,dims",
