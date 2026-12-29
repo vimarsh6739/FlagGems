@@ -15,21 +15,9 @@
 
 import logging
 
-import triton
-import triton.language as tl
-
 from flag_gems.ops.softshrink import softshrink_backward_out
-from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
-
-
-@pointwise_dynamic(is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def softshrink_backward_kernel(grad_output, self, lambd):
-    # PyTorch semantics: grad flows where |self| > lambd; `not (|self| <= lambd)`
-    # matches aten's comparison predicate including NaN propagation.
-    return tl.where(~(tl.abs(self) <= lambd), grad_output, 0)
 
 
 def softshrink_backward(grad_output, self, lambd=0.5):

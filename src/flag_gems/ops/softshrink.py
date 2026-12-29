@@ -18,7 +18,10 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
+from flag_gems.ops.contiguous import contiguous
+from flag_gems.ops.copy import copy_
 from flag_gems.runtime import torch_device_fn
 
 
@@ -40,75 +43,24 @@ def _run(grad, saved, *params, out=None):
     if torch_device_fn.current_device() != saved.device.index:
         with torch_device_fn.device(saved.device):
             return _run(grad, saved, *params, out=out)
-    if (
-        grad.shape == saved.shape
-        and grad.is_contiguous()
-        and saved.is_contiguous()
-        and (out is None or out.is_contiguous())
-    ):
-        target = (
-            out
-            if out is not None
-            else torch.empty_like(
-                saved, dtype=torch.promote_types(grad.dtype, saved.dtype)
-            )
-        )
-        n = target.numel()
-        if n:
-            first = params[0] if params else 0.0
-            second = params[1] if len(params) > 1 else 0.0
-            _pointwise_flat[triton.cdiv(n, 1024),](
-                grad,
-                saved,
-                target,
-                n,
-                "softshrink",
-                first,
-                second,
-                1024,
-                enable_fp_fusion=False,
-            )
-        return target
     shape = torch.broadcast_shapes(grad.shape, saved.shape)
-    target = out
-    if target is None:
-        target = (
-            torch.empty_like(saved, dtype=result_dtype)
-            if saved.shape == shape
-            else torch.empty(shape, dtype=result_dtype, device=saved.device)
+    x = contiguous(saved.expand(shape).to(result_dtype))
+    seed = contiguous(grad.expand(shape).to(result_dtype))
+    dx = torch.zeros_like(x)
+    if x.numel():
+        _reverse[(triton.cdiv(x.numel(), 1024),)](
+            vtc.Duplicated(x, dx),
+            vtc.DuplicatedNoNeed.from_seed(seed),
+            x.numel(),
+            float(params[0]),
+            BLOCK_SIZE=1024,
+            INPUT_PRECISION=True,
         )
-
-    def broadcast_strides(tensor):
-        sizes = (1,) * (len(shape) - tensor.ndim) + tuple(tensor.shape)
-        strides = (0,) * (len(shape) - tensor.ndim) + tensor.stride()
-        return tuple(
-            (0 if size == 1 else stride for (size, stride) in zip(sizes, strides))
-        )
-
-    n = target.numel()
-    if n:
-        _pointwise_strided[triton.cdiv(n, 256),](
-            grad,
-            saved,
-            target,
-            n,
-            tuple(shape),
-            broadcast_strides(grad),
-            broadcast_strides(saved),
-            target.stride(),
-            params[0],
-            params[1] if len(params) > 1 else 0.0,
-            256,
-            enable_fp_fusion=False,
-        )
-    return target
-
-
-@triton.jit
-def _softshrink_value(grad_output, self, lambd):
-    lambd = tl.full((), lambd, self.dtype)
-    in_band = (self >= -lambd) & (self <= lambd)
-    return tl.where(in_band, 0.0, grad_output)
+    if out is not None:
+        return copy_(out, dx)
+    if saved.shape == shape and not saved.is_contiguous():
+        return copy_(torch.empty_like(saved, dtype=result_dtype), dx)
+    return dx
 
 
 def softshrink_backward(grad_output, self, lambd=0.5):
@@ -201,75 +153,37 @@ def pointwise_autograd(x, op, raw, *params):
     return raw(x, *params)
 
 
-@triton.jit
-def _pointwise_flat(
-    G,
-    X,
-    O,
-    N: tl.constexpr,
-    OP: tl.constexpr,
-    P0: tl.constexpr,
-    P1: tl.constexpr,
-    B: tl.constexpr,
-):
-    i = tl.program_id(0) * B + tl.arange(0, B)
-    live = i < N
-    g = tl.load(G + i, live, other=0).to(O.dtype.element_ty)
-    x = tl.load(X + i, live, other=0).to(O.dtype.element_ty)
-    value = _softshrink_value(g, x, P0)
-    tl.store(O + i, value, live)
-
-
 @torch.autograd.function.once_differentiable
 def _once_backward(ctx, grad):
     return PointwiseBackwardFunction.backward(ctx, grad)
-
-
-@triton.jit
-def _pointwise_strided(
-    G,
-    X,
-    O,
-    N: tl.constexpr,
-    SHAPE: tl.constexpr,
-    GS: tl.constexpr,
-    XS: tl.constexpr,
-    OS: tl.constexpr,
-    P0: tl.constexpr,
-    P1: tl.constexpr,
-    B: tl.constexpr,
-):
-    i = tl.program_id(0) * B + tl.arange(0, B)
-    remaining = i
-    go = tl.full((B,), 0, tl.int64)
-    xo = tl.full((B,), 0, tl.int64)
-    oo = tl.full((B,), 0, tl.int64)
-    for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
-        coordinate = remaining % SHAPE[axis]
-        remaining = remaining // SHAPE[axis]
-        go += coordinate * GS[axis]
-        xo += coordinate * XS[axis]
-        oo += coordinate * OS[axis]
-    live = i < N
-    g = tl.load(G + go, live, other=0).to(O.dtype.element_ty)
-    x = tl.load(X + xo, live, other=0).to(O.dtype.element_ty)
-    tl.store(O + oo, _softshrink_value(g, x, P0), live)
 
 
 logger = logging.getLogger(__name__)
 
 
 @triton.jit
-def softshrink_kernel(x_ptr, out_ptr, n_elements, lambd, BLOCK_SIZE: tl.constexpr):
+def softshrink_kernel(
+    x_ptr,
+    out_ptr,
+    n_elements,
+    lambd: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    INPUT_PRECISION: tl.constexpr = False,
+):
     pid = tl.program_id(axis=0)
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
     x = tl.load(x_ptr + offsets, mask=mask, other=0)
-    x32 = x.to(tl.float32)
-
-    threshold = lambd  # scalar float32
+    # The standalone backward accepts a wider output dtype. In that
+    # operation ATen compares against the parameter in the output dtype.
+    if INPUT_PRECISION:
+        x32 = x
+        threshold = tl.full((), lambd, x.dtype)
+    else:
+        x32 = x.to(tl.float32)
+        threshold = tl.full((), lambd, tl.float32)
 
     gt = x32 > threshold
     lt = x32 < -threshold
@@ -280,6 +194,9 @@ def softshrink_kernel(x_ptr, out_ptr, n_elements, lambd, BLOCK_SIZE: tl.constexp
 
     res = res32.to(x.dtype)
     tl.store(out_ptr + offsets, res, mask=mask)
+
+
+_reverse = vtc.autodiff(softshrink_kernel, fast_math=True, zeroed_grad_args=("x_ptr",))
 
 
 def _check_supported_dtype(t: torch.Tensor):
