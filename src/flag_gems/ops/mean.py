@@ -34,7 +34,11 @@ from flag_gems.utils.reduction_helpers import (
     fill_scalar_,
     normalize_dims,
 )
-from flag_gems.utils.vtc_reduce import full_reduction_vjp
+from flag_gems.utils.vtc_reduce import (
+    dim_reduction_vjp,
+    full_reduction_vjp,
+    launch_reduction,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -512,6 +516,10 @@ def mean_dim_kernel(
 
 
 def mean_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
+    return _mean_dim_comm(None, inp, dim, keepdim, dtype=dtype, out=out)
+
+
+def _mean_dim_comm(ctx, inp, dim, keepdim, *, dtype, out=None):
     """Forward-only mean over ``dim`` (no autograd wiring)."""
     logger.debug("GEMS MEAN_DIM")
     if inp.is_complex() or (dtype is not None and dtype.is_complex):
@@ -587,7 +595,10 @@ def mean_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
                 )
             else:
                 grid = (M, 1, 1)
-                mean_dim_kernel_inner[grid](
+                launch_reduction(
+                    ctx,
+                    mean_dim_kernel_inner,
+                    grid,
                     out,
                     inp,
                     M,
@@ -851,14 +862,32 @@ class _MeanDimFunction(torch.autograd.Function):
     def forward(ctx, inp, dim, keepdim, dtype):
         ctx.input_shape = tuple(inp.shape)
         ctx.input_dtype = inp.dtype
-        ctx.dims = _normalize_mean_dims(dim, inp.ndim)
+        ctx.launch = None
+        ctx.full = dim is None or dim == [] or dim == () or inp.ndim == 0
+        ctx.dims = _normalize_mean_dims(dim, inp.ndim) if inp.ndim else []
         with torch.no_grad():
-            return mean_dim_comm(inp, dim, keepdim, dtype=dtype)
+            return _mean_dim_comm(ctx, inp, dim, keepdim, dtype=dtype)
 
     @staticmethod
     def backward(ctx, grad_output):
         if not ctx.needs_input_grad[0]:
             return None, None, None, None
+        if ctx.full or not math.prod(ctx.input_shape):
+            return (
+                full_reduction_vjp(
+                    grad_output,
+                    ctx.input_shape,
+                    ctx.input_dtype,
+                    mean_kernel_1,
+                    mean_kernel_2,
+                    average=True,
+                ),
+                None,
+                None,
+                None,
+            )
+        if ctx.launch is not None:
+            return dim_reduction_vjp(ctx, grad_output), None, None, None
         grad_input = _mean_backward(
             grad_output, ctx.input_shape, ctx.input_dtype, ctx.dims
         )
