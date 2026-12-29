@@ -18,6 +18,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -417,6 +418,7 @@ class LuUnpackFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, LU_data, LU_pivots, unpack_data=True, unpack_pivots=True):
+        ctx.set_materialize_grads(False)
         ctx.lu_shape = (LU_data.shape[-2], LU_data.shape[-1])
         P, L, U = lu_unpack(LU_data, LU_pivots, unpack_data, unpack_pivots)
         ctx.mark_non_differentiable(P)
@@ -584,6 +586,39 @@ def _launch_plan(m, n, numel, element_size):
     return block_m, block_n, warps
 
 
+def _unpack_vjp(point, output, seed, *, lower, fresh):
+    # LU is a packed linear input for U and an affine input for L.
+    # Their Jacobians depend only on the indices. The standalone ABI
+    # therefore needs no saved factorization.
+    m, n = point.shape[-2:]
+    k = min(m, n)
+    seed = seed.resolve_neg().contiguous()
+    width = seed.shape[-1]
+    block = min(1024, triton.next_power_of_2(width))
+    batch = point.numel() // (m * n)
+    kernel = lu_unpack_l_kernel if lower else lu_unpack_u_kernel
+    grid = (batch * seed.shape[-2],)
+    with torch_device_fn.device(seed.device):
+        vtc.autodiff(
+            kernel.jit_function,
+            fast_math=True,
+            zeroed_grad_args=("lu_ptr",) if fresh else (),
+        )[grid](
+            vtc.Duplicated(point, output),
+            vtc.DuplicatedNoNeed.from_seed(seed),
+            m,
+            n,
+            k,
+            m * n,
+            n,
+            1,
+            seed.shape[-2] * width,
+            width,
+            1,
+            block,
+        )
+
+
 def lu_unpack_backward(grad_L, grad_U, m, n):
     """Gradient of :func:`lu_unpack` with respect to the packed ``LU_data``.
 
@@ -628,6 +663,10 @@ def lu_unpack_backward(grad_L, grad_U, m, n):
     # The kernel derives its offsets from `m` / `n` alone, so the inputs must be
     # contiguous; the autograd-produced gradients already are, so the copy is a
     # rare fallback for exotic strides.
+    if has_l and not has_u:
+        grad_lu.zero_()
+        _unpack_vjp(torch.zeros_like(grad_lu), grad_lu, grad_L, lower=True, fresh=True)
+        return grad_lu
     if has_l and not grad_L.is_contiguous():
         grad_L = grad_L.contiguous()
     if has_u and not grad_U.is_contiguous():

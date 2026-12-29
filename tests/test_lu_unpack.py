@@ -430,3 +430,44 @@ def test_lu_unpack_backward_dispatch(dtype):
     assert "LuUnpackFunction" in type(L.grad_fn).__name__
     assert P.grad_fn is None
     utils.gems_assert_close(res_grad, ref_grad, dtype, reduce_dim=k)
+
+
+@pytest.mark.lu_unpack_backward
+@pytest.mark.parametrize("active", ["l"])
+@pytest.mark.parametrize("m,n", [(13, 9), (7, 1057)])
+def test_vtc_lu_unpack(m, n, active):
+    torch.manual_seed(728)
+    k = min(m, n)
+    a = torch.randn(2, m, n, dtype=torch.float64, requires_grad=True)
+    pivots = torch.arange(1, k + 1, dtype=torch.int32).repeat(2, 1)
+    _, l, u = torch.lu_unpack(a, pivots)
+    point = a.detach().to(flag_gems.device)
+    before = point.clone()
+    _, actual_l, actual_u = flag_gems.lu_unpack(point, pivots.to(point.device))
+    for x, y in ((actual_l, l), (actual_u, u)):
+        torch.testing.assert_close(x.cpu(), y, rtol=0.0, atol=0.0)
+    seeds = [
+        (
+            torch.randn(
+                2, y.shape[2], y.shape[1], dtype=y.dtype, device=point.device
+            ).transpose(-1, -2)
+            if label in active
+            else None
+        )
+        for label, y in zip("lu", (l, u))
+    ]
+    saved = [x.clone() for x in seeds if x is not None]
+    outputs = [v for v, g in zip((l, u), seeds) if g is not None]
+    (expected,) = torch.autograd.grad(outputs, a, [g.cpu() for g in saved])
+    for zero in (False, True, False):
+        args = [torch.zeros_like(g) if zero and g is not None else g for g in seeds]
+        dx = flag_gems.lu_unpack_backward(*args, m, n)
+        torch.testing.assert_close(
+            dx.cpu(),
+            torch.zeros_like(expected) if zero else expected,
+            atol=0.0,
+            rtol=0.0,
+        )
+    for x, y in zip((s for s in seeds if s is not None), saved):
+        assert torch.equal(x, y)
+    assert torch.equal(point, before)
