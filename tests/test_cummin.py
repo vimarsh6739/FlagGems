@@ -123,7 +123,7 @@ def test_vtc_cummin(shape, dim):
 
 
 @pytest.mark.cummin
-@pytest.mark.parametrize("abc", [False])
+@pytest.mark.parametrize("abc", [False, True])
 def test_vtc_cummin_partial(abc):
     from importlib import import_module
 

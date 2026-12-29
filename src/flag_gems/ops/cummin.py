@@ -132,6 +132,7 @@ def part_min_abc_kernel(
     part_num,
     BLOCK_SIZE: tl.constexpr,
     USE_OUT_INDICES: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     """The ABC-layout counterpart of part_min_kernel (scan along dim B)."""
     a_idx = ext.program_id(0)
@@ -141,31 +142,42 @@ def part_min_abc_kernel(
     b_idx = pid_b * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = b_idx < B
 
-    max_value = get_dtype_max(inp.type.element_ty)
-    safe_off = a_idx * B * C + tl.minimum(b_idx, B - 1) * C + c_idx
-    inp_vals = tl.load(inp + safe_off)
-    inp_vals = tl.where(mask, inp_vals, max_value)
-    if (
-        tl.constexpr(inp_vals.dtype.is_int64())
-        or tl.constexpr(inp_vals.dtype.is_uint64())
-    ) or tl.constexpr(inp_vals.dtype.is_fp64()):
-        inp_vals = inp_vals
-    elif tl.constexpr(inp_vals.dtype.is_int()):
-        inp_vals = inp_vals.to(tl.int32)
-    else:
-        inp_vals = inp_vals.to(tl.float32)
-    if tl.constexpr(USE_OUT_INDICES):
-        in_indices_vals = tl.load(in_indices + safe_off)
-        in_indices_vals = tl.where(mask, in_indices_vals, -1)
-    else:
-        in_indices_vals = b_idx
-
-    part_min_via_min, part_min_indices_via_min = part_min_with_index(
-        inp_vals, in_indices_vals
-    )
     part_offset = a_idx * part_num * C + c_idx + pid_b * C
-    tl.store(partial_min + part_offset, part_min_via_min)
-    tl.store(partial_min_indices + part_offset, part_min_indices_via_min)
+    if REUSE_INDEX:
+        selected = tl.load(partial_min_indices + part_offset)
+    else:
+        max_value = get_dtype_max(inp.type.element_ty)
+        safe_off = a_idx * B * C + tl.minimum(b_idx, B - 1) * C + c_idx
+        inp_vals = tl.load(inp + safe_off)
+        if tl.constexpr(inp_vals.dtype.is_floating()):
+            inp_vals = tl.where(mask, inp_vals, float("inf"))
+        else:
+            inp_vals = tl.where(mask, inp_vals, max_value)
+        if (
+            tl.constexpr(inp_vals.dtype.is_int64())
+            or tl.constexpr(inp_vals.dtype.is_uint64())
+        ) or tl.constexpr(inp_vals.dtype.is_fp64()):
+            inp_vals = inp_vals
+        elif tl.constexpr(inp_vals.dtype.is_int()):
+            inp_vals = inp_vals.to(tl.int32)
+        else:
+            inp_vals = inp_vals.to(tl.float32)
+        if tl.constexpr(USE_OUT_INDICES):
+            in_indices_vals = tl.load(in_indices + safe_off)
+            in_indices_vals = tl.where(mask, in_indices_vals, -1)
+        else:
+            in_indices_vals = tl.where(mask, b_idx, -1)
+
+        part_min_via_min, part_min_indices_via_min = part_min_with_index(
+            inp_vals, in_indices_vals
+        )
+        selected = part_min_indices_via_min
+        tl.store(partial_min_indices + part_offset, selected)
+    if REUSE_INDEX or not USE_OUT_INDICES:
+        value = tl.load(inp + (a_idx * B * C + selected * C + c_idx))
+        tl.store(partial_min + part_offset, value)
+    else:
+        tl.store(partial_min + part_offset, part_min_via_min)
 
 
 @libentry()
