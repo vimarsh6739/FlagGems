@@ -193,6 +193,7 @@ def _dense_extreme(
     BR: tl.constexpr,
     WIDE: tl.constexpr,
     CHUNK: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     outer = pid // TILES
@@ -219,8 +220,13 @@ def _dense_extreme(
         )
     value, index = tl.reduce((best, arg), 0, _select_extreme)
     dst = (outer * tl.num_programs(1) + part) * INNER + col
+    if REUSE_INDEX:
+        index = tl.load(Indices + dst, col < INNER, other=0)
+    if X.dtype.element_ty.is_floating():
+        value = tl.load(X + (outer * N + index) * INNER + col, col < INNER, other=0.0)
     tl.store(Values + dst, value, col < INNER)
-    tl.store(Indices + dst, index, col < INNER)
+    if not REUSE_INDEX:
+        tl.store(Indices + dst, index, col < INNER)
 
 
 @triton.jit
@@ -349,7 +355,10 @@ def min_dim(inp, dim=None, keepdim=False, *, _ctx=None):
                         part_indices = torch.empty(
                             (outer, parts, inner), dtype=torch.int32, device=inp.device
                         )
-                    _dense_extreme[(outer * tiles, parts)](
+                    select_launch(
+                        _ctx if parts == 1 else None,
+                        _dense_extreme,
+                        (outer * tiles, parts),
                         inp,
                         part_values,
                         part_indices,
