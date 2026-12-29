@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import layout_vjp
+
 
 @triton.jit
 def permute_kernel(
@@ -85,6 +87,11 @@ def permute(*args, **kwargs):
     if not x.is_cuda:
         raise AssertionError("Input tensor must be on CUDA device")
 
+    return _materialize(x, dims)
+
+
+def _materialize(x, dims, *, out=None, entry=permute_kernel):
+    ndim = x.dim()
     device = x.device
     dtype = x.dtype
 
@@ -104,7 +111,8 @@ def permute(*args, **kwargs):
     out_postfix = list(reversed(out_postfix))
 
     # Create output tensor (contiguous layout)
-    out = torch.empty(out_shape, dtype=dtype, device=device)
+    if out is None:
+        out = torch.empty(out_shape, dtype=dtype, device=device)
 
     n_elements = out.numel()
     if n_elements == 0:
@@ -119,7 +127,7 @@ def permute(*args, **kwargs):
     MAX_DIMS = max(1, min(16, ndim))  # noqa: F841 cap unrolling to 16
 
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
-    permute_kernel[grid](
+    entry[grid](
         x,
         out,
         n_elements,
@@ -131,3 +139,17 @@ def permute(*args, **kwargs):
         MAX_DIMS=16,
     )
     return out
+
+
+def primal_vjp(grad, x, dims):
+    """Use the same logical permutation and metadata tensors in reverse."""
+    if x.ndim > 16:
+        raise ValueError("The forward unrolls at most 16 axes")
+    dims = tuple(int(d) % x.ndim for d in dims)
+    if sorted(dims) != list(range(x.ndim)) or grad.shape != x.permute(dims).shape:
+        raise ValueError("Invalid permutation or cotangent shape")
+
+    def launch(entry, a, g):
+        _materialize(a, dims, out=g, entry=entry)
+
+    return layout_vjp(permute_kernel, grad, x, launch)

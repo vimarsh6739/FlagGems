@@ -139,3 +139,18 @@ def test_vtc_unsqueeze_copy(dtype):
         lambda g, t: (primal_vjp(g, t, -2),),
         x,
     )
+
+
+@pytest.mark.permute_copy
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_permute(dtype):
+    from flag_gems.experimental_ops.permute import permute, primal_vjp
+
+    x = _rand(dtype, 5, 21, 11, 4).transpose(-1, -2)
+    axes = (-2, 0, 3, 1)
+    _check(
+        lambda t: permute(t, axes),
+        lambda t: t.permute(axes),
+        lambda g, t: (primal_vjp(g, t, axes),),
+        x,
+    )
