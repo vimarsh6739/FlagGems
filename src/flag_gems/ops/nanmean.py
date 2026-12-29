@@ -190,7 +190,7 @@ def nanmean_dim_non_inner_kernel(
     inp,
     out,
     M,
-    N,
+    N: tl.constexpr,
     K,
     BLOCK_K: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -214,7 +214,10 @@ def nanmean_dim_non_inner_kernel(
     k_mask = k < K
 
     sum_acc = tl.zeros([BLOCK_N, BLOCK_K], dtype=acc_dtype)
-    count_acc = tl.zeros([BLOCK_N, BLOCK_K], dtype=tl.int32)
+    # Count selected constants, so no gradient passes through a bit
+    # conversion. Keep the integer count exact up to and beyond 2**24.
+    count_dtype: tl.constexpr = tl.float32 if N <= 16777216 else tl.float64
+    count_acc = tl.zeros([BLOCK_N, BLOCK_K], dtype=count_dtype)
 
     for start_n in range(0, N, BLOCK_N):
         n = start_n + tl.arange(0, BLOCK_N)[:, None]
@@ -224,9 +227,11 @@ def nanmean_dim_non_inner_kernel(
         valid = mask & (val == val)
         val = tl.where(valid, val, 0.0)
         sum_acc += val
-        count_acc += valid.to(tl.int32)
+        count_acc += tl.where(valid, 1.0, 0.0).to(count_dtype)
 
-    result = tl.sum(sum_acc, axis=0, dtype=acc_dtype) / tl.sum(count_acc, axis=0)
+    result = tl.sum(sum_acc, axis=0, dtype=acc_dtype) / tl.sum(count_acc, axis=0).to(
+        acc_dtype
+    )
     tl.store(out + pid_m * K + k, result[None, :], mask=k_mask)
 
 
@@ -368,7 +373,17 @@ def nanmean_dim(inp, dim=None, keepdim=False, *, dtype=None, _ctx=None):
         if K > 1:
             block_k = _dim_block_k(M, K)
             grid = (M, triton.cdiv(K, block_k))
-            nanmean_dim_non_inner_kernel[grid](inp, out, M, N, K, BLOCK_K=block_k)
+            launch_reduction(
+                _ctx,
+                nanmean_dim_non_inner_kernel,
+                grid,
+                inp,
+                out,
+                M,
+                N,
+                K,
+                BLOCK_K=block_k,
+            )
         else:
             block_m = min(8, triton.next_power_of_2(M))
             block_n = max(1, min(1024, triton.next_power_of_2(N)))

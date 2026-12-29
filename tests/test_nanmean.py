@@ -423,7 +423,9 @@ def test_nanmean_backward_dim(keepdim):
 
 
 @pytest.mark.nanmean
-@pytest.mark.parametrize("shape,dim", [((7, 23), -1), ((13, 7, 9), (0, 2))])
+@pytest.mark.parametrize(
+    "shape,dim", [((7, 23), -1), ((13, 7, 9), (0, 2)), ((3, 17, 5), 1)]
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_nanmean_vtc(shape, dim, dtype):
     from flag_gems.ops.nanmean import nanmean_vtc
