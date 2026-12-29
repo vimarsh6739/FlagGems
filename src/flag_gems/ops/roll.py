@@ -22,6 +22,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import libentry
+from flag_gems.utils.vtc_linear import linear_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -55,13 +56,48 @@ def _roll_impl(inp: torch.Tensor, shifts, dims=None) -> torch.Tensor:
 
 
 def roll_backward(grad: torch.Tensor, shifts, dims=None) -> torch.Tensor:
-    """Apply the inverse roll in one launch using the forward Triton kernels."""
+    """Differentiate the selected forward permutation at a zero point."""
     logger.debug("GEMS ROLL_BACKWARD")
+    validate_inputs(grad, shifts, dims)
+    if _can_use_triton(grad):
+        if grad.numel() == 0:
+            return torch.empty_like(grad)
+        seed = grad.resolve_neg().contiguous()
+        n = seed.numel()
+        values = _as_tuple(shifts)
+        if (
+            dims is None
+            or _is_empty_sequence(dims)
+            or _can_use_flat_single_dim_triton(seed, dims)
+        ):
+            return _flat_vjp(seed, values[0] % n, _select_flat_block(seed))
+        shifts_by_axis = _normalize_roll_dims(seed.shape, values, _as_tuple(dims))
+        active = [d for d, s in enumerate(shifts_by_axis) if s]
+        if not active:
+            return _flat_vjp(seed, 0, _select_flat_block(seed))
+        if len(active) == 1:
+            d = active[0]
+            shift = shifts_by_axis[d]
+            if _can_use_first_dim_triton(seed, d):
+                return _flat_vjp(seed, shift * seed.stride(0), 1024)
     inverse_shifts = tuple(-shift for shift in reversed(_as_tuple(shifts)))
     inverse_dims = None
     if dims is not None and not _is_empty_sequence(dims):
         inverse_dims = tuple(reversed(_as_tuple(dims)))
     return _roll_impl(grad, inverse_shifts, inverse_dims)
+
+
+def _flat_vjp(seed, shift, block):
+    n = seed.numel()
+    return linear_vjp(
+        _roll_flat_kernel.jit_function,
+        (triton.cdiv(n, block),),
+        seed,
+        seed.new_zeros(seed.shape),
+        n,
+        shift,
+        BLOCK=block,
+    )
 
 
 class RollAutogradFunction(torch.autograd.Function):

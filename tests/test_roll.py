@@ -466,3 +466,22 @@ def test_roll_ascend_tile_boundaries(shape, step, shifts, dims):
     utils.gems_assert_equal(inp, host[::step])
     assert actual.stride() == reference.stride()
     assert actual.untyped_storage().data_ptr() != inp.untyped_storage().data_ptr()
+
+
+@pytest.mark.roll_backward
+@pytest.mark.parametrize("shape,shifts,dims", [((37, 113), 7, None)])
+def test_roll_vtc_repeated_seed(shape, shifts, dims):
+    x = torch.randn(shape, device=flag_gems.device, requires_grad=True)
+    ref = x.detach().cpu().double().requires_grad_()
+    out = flag_gems.roll(x, shifts, dims)
+    gold = torch.roll(ref, shifts, dims)
+    torch.testing.assert_close(out.cpu(), gold.float(), atol=0, rtol=0)
+    seed = torch.randn_like(out)
+    before = seed.clone()
+    for dy in (seed, torch.zeros_like(seed), seed):
+        (grad,) = torch.autograd.grad(out, x, dy, retain_graph=True)
+        (expected,) = torch.autograd.grad(
+            gold, ref, dy.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(grad.cpu(), expected.float(), atol=0, rtol=0)
+        assert torch.equal(seed, before)
