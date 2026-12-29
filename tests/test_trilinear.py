@@ -195,7 +195,7 @@ def test_trilinear_backward_fused_kernel_count(dtype):
         if event.device_time_total > 0
     ]
     backward = [
-        (name, count) for name, count in launches if "trilinear_backward" in name
+        (name, count) for name, count in launches if "revdiffetrilinear_kernel" in name
     ]
     assert len(backward) == 1 and backward[0][1] == 1, launches
 
@@ -357,3 +357,43 @@ def test_trilinear_backward_regressions(case):
     actual = torch.autograd.grad(loss(actual_out), inputs)
     for result, reference in zip(actual, expected):
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+
+@pytest.mark.trilinear_backward
+@pytest.mark.parametrize(
+    "mask",
+    [
+        (True, True, True),
+        (False, False, True),
+        (True, False, True),
+        (True, True, False),
+    ],
+)
+def test_vtc_trilinear(mask):
+    inputs = tuple(
+        torch.randn((19, 37), device=flag_gems.device, requires_grad=req)
+        for req in mask
+    )
+    saved = tuple(t.detach().clone() for t in inputs)
+    refs = tuple(
+        t.detach().cpu().double().requires_grad_(req) for t, req in zip(inputs, mask)
+    )
+    y = flag_gems._trilinear(*inputs, [], [], [], [])
+    out = refs[0] * refs[1] * refs[2]
+    torch.testing.assert_close(y.cpu(), out.float(), rtol=3e-6, atol=1e-6)
+    seed = torch.randn_like(y)
+    for g in (seed, torch.zeros_like(seed), -seed, seed):
+        before = g.clone()
+        dx = torch.autograd.grad(
+            y, [t for t in inputs if t.requires_grad], g, retain_graph=True
+        )
+        want = torch.autograd.grad(
+            out,
+            [t for t in refs if t.requires_grad],
+            g.cpu().double(),
+            retain_graph=True,
+        )
+        for d, r in zip(dx, want):
+            torch.testing.assert_close(d.cpu(), r.float(), rtol=3e-6, atol=1e-6)
+        assert torch.equal(g, before)
+        assert all(torch.equal(t, b) for t, b in zip(inputs, saved))
