@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc_experimental import overwrite_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +35,8 @@ def hardsigmoid_kernel_(x_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     x = tl.load(x_ptr + offsets, mask=mask)
     xf = x.to(tl.float32)
     y = xf * (1.0 / 6.0) + 0.5
-    y = tl.minimum(tl.maximum(y, 0.0), 1.0)
+    # ATen selects the constant branches at both endpoints.
+    y = tl.where(xf <= -3.0, 0.0, tl.where(xf >= 3.0, 1.0, y))
     # PyTorch clamp propagates NaN, but tl.maximum/tl.minimum drop it; restore
     # NaN where the input was NaN so the result matches aten.hardsigmoid_.
     y = tl.where(xf != xf, xf, y)
@@ -74,3 +76,8 @@ def hardsigmoid_(*args, **kwargs):
         orig.copy_(x_work)
 
     return orig
+
+
+def inplace_vjp(grad, x):
+    """Replay the overwritten vector from its pre-mutation point."""
+    return overwrite_vjp(hardsigmoid_kernel_, grad, x)

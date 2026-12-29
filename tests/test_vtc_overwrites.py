@@ -133,6 +133,12 @@ def test_vtc_logit_inplace(dtype):
     _check("logit", dtype, *(0.125,))
 
 
+@pytest.mark.hardsigmoid
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_hardsigmoid_inplace(dtype):
+    _check("hardsigmoid", dtype, *())
+
+
 @pytest.mark.log
 def test_vtc_log_inplace_capped_grid(monkeypatch):
     from types import SimpleNamespace
