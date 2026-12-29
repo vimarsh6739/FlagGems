@@ -651,3 +651,33 @@ def test_sparse_softmax_dispatch():
     assert torch.equal(res_int._indices().cpu(), ref._indices().cpu())
     assert res_out is o
     assert torch.allclose(res_out._values().cpu(), ref._values().cpu(), atol=1e-6)
+
+
+@pytest.mark.sparse_softmax
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("shape", [(2, 13, 5), (1031, 3), (11, 131)])
+def test_vtc_sparse_softmax_dense(shape, dtype):
+    from flag_gems.ops._sparse_softmax import _plan, _SparseSoftmax
+
+    ids = torch.arange(5, device=flag_gems.device)[None]
+    axis = 2 if len(shape) == 3 else 1
+    cfg = _plan((7,) + shape, 1, axis, shape, 5, ids, dtype, True)
+    values = torch.randn(5, *shape, device=ids.device, dtype=dtype, requires_grad=True)
+    before = values.detach().clone()
+    ref = values.detach().double().cpu().requires_grad_()
+    actual = _SparseSoftmax.apply(values, cfg)
+    expected = ref.softmax(axis)
+    saved = actual.detach().clone()
+    tol = 3e-6 if dtype == torch.float32 else 1e-11
+    torch.testing.assert_close(actual.cpu().double(), expected, atol=tol, rtol=tol)
+    g = torch.randn_like(actual)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        (got,) = torch.autograd.grad(actual, values, seed, retain_graph=True)
+        (want,) = torch.autograd.grad(
+            expected, ref, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(got.cpu().double(), want, rtol=tol, atol=tol)
+        assert torch.equal(values, before)
+        assert torch.equal(actual, saved)
+        assert torch.equal(seed, old)

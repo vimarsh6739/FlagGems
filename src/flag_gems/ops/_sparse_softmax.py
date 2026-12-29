@@ -47,6 +47,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops._sparse_log_softmax import (
     _compact_slots,
@@ -360,7 +361,7 @@ def _dense_softmax_kernel(
     outer,
     L,
     inner,
-    nchunk,
+    nchunk: tl.constexpr,
     stride_r,
     stride_l,
     outer_stride,
@@ -374,7 +375,8 @@ def _dense_softmax_kernel(
     pid = tl.program_id(0)
     r = pid // outer
     o = pid - r * outer
-    off_i = tl.arange(0, B_I)
+    # A thick payload can span several trailing tiles.
+    off_i = tl.program_id(1) * B_I + tl.arange(0, B_I)
     inm = off_i < inner
     base = r * stride_r + o * outer_stride + off_i
 
@@ -496,67 +498,6 @@ def _bw_entry_kernel(
     tl.store(dv_ptr + e, dv, mask=msk)
 
 
-@triton.jit
-def _bw_dense_kernel(
-    g_ptr,
-    o_ptr,
-    ps_ptr,
-    dv_ptr,
-    outer,
-    L,
-    inner,
-    nchunk,
-    stride_r,
-    stride_l,
-    outer_stride,
-    B_L: tl.constexpr,
-    B_I: tl.constexpr,
-    WRITE: tl.constexpr,
-    ACC64: tl.constexpr,
-):
-    """Case B backward: ``dv = o * (g - sum_L g*o)``.  ``WRITE == 0`` computes the
-    per-row partial sums, ``WRITE == 1`` writes the gradient."""
-    pid = tl.program_id(0)
-    r = pid // outer
-    o = pid - r * outer
-    off_i = tl.arange(0, B_I)
-    inm = off_i < inner
-    lane = r * outer + o
-    base = r * stride_r + o * outer_stride + off_i
-
-    if WRITE == 0:
-        if ACC64:
-            sm = tl.zeros([B_I], dtype=tl.float64)
-        else:
-            sm = tl.zeros([B_I], dtype=tl.float32)
-        for c in range(0, nchunk):
-            off_l = c * B_L + tl.arange(0, B_L)
-            mk = (off_l < L)[:, None] & inm[None, :]
-            off = off_l[:, None] * stride_l
-            gv = tl.load(g_ptr + base[None, :] + off, mask=mk, other=0.0)
-            ov = tl.load(o_ptr + base[None, :] + off, mask=mk, other=0.0)
-            gv = tl.where(mk, gv, 0.0)
-            ov = tl.where(mk, ov, 0.0)
-            if ACC64:
-                sm += tl.sum(gv.to(tl.float64) * ov.to(tl.float64), axis=0)
-            else:
-                sm += tl.sum(gv * ov, axis=0)
-        tl.store(ps_ptr + lane * inner + off_i, sm, mask=inm)
-    else:
-        for c in range(0, nchunk):
-            off_l = c * B_L + tl.arange(0, B_L)
-            mk = (off_l < L)[:, None] & inm[None, :]
-            off = off_l[:, None] * stride_l
-            gg = tl.load(g_ptr + base[None, :] + off, mask=mk, other=0.0)
-            oo = tl.load(o_ptr + base[None, :] + off, mask=mk, other=0.0)
-            s = tl.load(ps_ptr + lane * inner + off_i, mask=inm, other=0.0)
-            if ACC64:
-                dv = oo.to(tl.float64) * (gg.to(tl.float64) - s[None, :])
-            else:
-                dv = oo * (gg - s[None, :])
-            tl.store(dv_ptr + base[None, :] + off, dv, mask=mk)
-
-
 # ---------------------------------------------------------------------------
 # host helpers
 # ---------------------------------------------------------------------------
@@ -673,12 +614,12 @@ class _SparseSoftmax(torch.autograd.Function):
         values, out_values = ctx.saved_tensors
         if not grad_out.is_contiguous():
             grad_out = grad_out.contiguous()
-        dv = torch.empty_like(values)
+        dv = torch.zeros_like(values)
         if cfg["nnz"] > 0:
             if cfg["d"] < cfg["k"]:
                 _case_a_backward(cfg, grad_out, out_values, dv)
             else:
-                _case_b_backward(cfg, grad_out, out_values, dv)
+                _case_b_backward(cfg, grad_out, out_values, dv, values)
         return dv, None
 
 
@@ -809,7 +750,10 @@ def _case_a_backward(cfg, grad_out, out_values, dv):
 
 
 def _case_b_forward(cfg, values, out_values):
-    _dense_softmax_kernel[(cfg["nnz"] * cfg["outer"],)](
+    grid = (cfg["nnz"] * cfg["outer"], triton.cdiv(cfg["inner"], cfg["B_I"]))
+    if grid[1] == 0 or not values.numel():
+        return
+    _dense_softmax_kernel[grid](
         values,
         out_values,
         cfg["outer"],
@@ -825,31 +769,30 @@ def _case_b_forward(cfg, values, out_values):
     )
 
 
-def _case_b_backward(cfg, grad_out, out_values, dv):
-    grid = (cfg["nnz"] * cfg["outer"],)
-    psum = torch.zeros(
-        cfg["nnz"] * cfg["outer"] * cfg["inner"],
-        dtype=torch.float64 if cfg["acc64"] else torch.float32,
-        device=grad_out.device,
+def _case_b_backward(cfg, grad_out, out_values, dv, values):
+    grid = (cfg["nnz"] * cfg["outer"], triton.cdiv(cfg["inner"], cfg["B_I"]))
+    if grid[1] == 0 or not values.numel():
+        return
+    reverse = vtc.autodiff(
+        _dense_softmax_kernel,
+        fast_math=True,
+        saved_output_args=("o_ptr",),
+        zeroed_grad_args=("v_ptr",),
     )
-    for write in (0, 1):
-        _bw_dense_kernel[grid](
-            grad_out,
-            out_values,
-            psum,
-            dv,
-            cfg["outer"],
-            cfg["L"],
-            cfg["inner"],
-            cfg["nchunk"],
-            cfg["stride_r"],
-            cfg["stride_l"],
-            cfg["outer_stride"],
-            B_L=cfg["B_L"],
-            B_I=cfg["B_I"],
-            WRITE=write,
-            ACC64=cfg["acc64"],
-        )
+    reverse[grid](
+        vtc.Duplicated(values, dv),
+        vtc.Duplicated(out_values, grad_out),
+        cfg["outer"],
+        cfg["L"],
+        cfg["inner"],
+        cfg["nchunk"],
+        cfg["stride_r"],
+        cfg["stride_l"],
+        cfg["outer_stride"],
+        B_L=cfg["B_L"],
+        B_I=cfg["B_I"],
+        ACC64=cfg["acc64"],
+    )
 
 
 def _normalize_input(self, shape, out_dtype):
