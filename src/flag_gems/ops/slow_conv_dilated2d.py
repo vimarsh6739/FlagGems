@@ -66,6 +66,8 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import libentry
+from flag_gems.utils.reduction_helpers import contiguous_cast
+from flag_gems.utils.vtc_conv import conv_launch, conv_operand, conv_results
 
 logger = logging.getLogger(__name__)
 
@@ -558,7 +560,7 @@ def _tap_tile(is_fp32, c_out, plane, k_tot):
     return block_co, block_m, min(block_k, k_lim), 4, True
 
 
-def _launch(x, weight, bias, out, dims):
+def _launch(x, weight, bias, out, dims, needs=None):
     k_h, k_w, s_h, s_w, p_h, p_w, d_h, d_w, h_out, w_out, _unbatched = dims
     n, c_in, h, w = x.shape
     c_out = weight.shape[0]
@@ -621,7 +623,10 @@ def _launch(x, weight, bias, out, dims):
         block_m = 128
         block_k = min(32, max(_MIN_TILE, triton.next_power_of_2(c_in)))
         grid = (triton.cdiv(hw_out, block_m), n, triton.cdiv(c_out, block_co))
-        _scd2d_fwd_pd0_kernel[grid](
+        return conv_launch(
+            _scd2d_fwd_pd0_kernel,
+            grid,
+            needs,
             x,
             weight,
             b_arg,
@@ -649,7 +654,6 @@ def _launch(x, weight, bias, out, dims):
             num_warps=4,
             num_stages=3,
         )
-        return out
 
     block_co, block_m, block_k, warps, ab_tiles = _tap_tile(
         is_fp32, c_out, hw_out * n, k_tot
@@ -699,6 +703,37 @@ def _launch(x, weight, bias, out, dims):
     return out
 
 
+def _reverse(x, w, b, g, dims, needs):
+    dtype = x.dtype
+    dx, dw, db = _launch(
+        conv_operand(x, dtype),
+        conv_operand(w, dtype),
+        conv_operand(b, dtype),
+        conv_operand(g, dtype),
+        dims,
+        needs,
+    )
+    if db is not None:
+        db = contiguous_cast(db, b.dtype)
+    return (*conv_results((dx, dw), dtype), db)
+
+
+class _Dilated2d(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w, b, dims):
+        ctx.save_for_backward(x, w, b)
+        ctx.dims = dims
+        out = x.new_empty((x.shape[0], w.shape[0], *dims[8:10]))
+        return _launch(x, w, b, out, dims)
+
+    @staticmethod
+    def backward(ctx, g):
+        return (
+            *_reverse(*ctx.saved_tensors, g, ctx.dims, ctx.needs_input_grad[:3]),
+            None,
+        )
+
+
 def _run(self, weight, kernel_size, bias, stride, padding, dilation, out):
     """Shared body of the value-returning and ``.out`` entry points.
 
@@ -742,6 +777,16 @@ def _run(self, weight, kernel_size, bias, stride, padding, dilation, out):
         if out is not None:
             caller_out = out
             out = out.unsqueeze(0)
+
+    if (
+        x.dtype != torch.float64
+        and dims[:6] == (1, 1, 1, 1, 0, 0)
+        and out is None
+        and torch.is_grad_enabled()
+        and any(t is not None and t.requires_grad for t in (x, weight, bias))
+    ):
+        result = _Dilated2d.apply(x, weight, bias, dims)
+        return result.squeeze(0) if unbatched else result
 
     if out is None:
         out = torch.empty(

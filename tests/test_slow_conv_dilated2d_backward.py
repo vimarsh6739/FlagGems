@@ -89,3 +89,43 @@ def _run(shape, kernel_size, stride, padding, dilation, dtype):
         gi, ref_grads[0], dtype, atol=_atol(dtype), reduce_dim=kernel_size[0]
     )
     utils.gems_assert_close(gw, ref_grads[1], dtype, atol=_atol(dtype), reduce_dim=2)
+
+
+@pytest.mark.slow_conv_dilated2d_backward
+@pytest.mark.parametrize(
+    "dtype,kernel,stride,pad", [(torch.float32, (1, 1), (1, 1), (0, 0))]
+)
+@pytest.mark.parametrize("unbatched", [False, True])
+@pytest.mark.parametrize("active", [(0,), (1,), (2,), (0, 1), (0, 1, 2)])
+def test_vtc_dilated2d(dtype, kernel, stride, pad, unbatched, active):
+    device = flag_gems.device
+    x = torch.randn(2, 5, 9, 11, device=device, dtype=dtype).transpose(-1, -2)
+    x = x[0] if unbatched else x
+    w = torch.randn(7, 5, *kernel, device=device, dtype=dtype)
+    bias = None if active == (0, 1) else torch.randn(7, device=device, dtype=dtype)
+    inputs = (x, w, bias)
+    leaves = [inputs[i].requires_grad_() for i in active]
+    points = [
+        t.detach().cpu().double().requires_grad_() if t is not None else None
+        for t in inputs
+    ]
+    dilation = (2, 1)
+    y = flag_gems.slow_conv_dilated2d(x, w, kernel, bias, stride, pad, dilation)
+    ref = torch.nn.functional.conv2d(
+        *points, stride=stride, padding=pad, dilation=dilation
+    )
+    tol = 1e-11 if dtype == torch.float64 else 1.5e-5
+    torch.testing.assert_close(y.cpu().double(), ref, rtol=tol, atol=tol)
+    g = torch.randn_like(y)
+    for seed in (g, torch.zeros_like(g), g, -g):
+        old = seed.clone()
+        observed = torch.autograd.grad(y, leaves, seed, retain_graph=True)
+        expected = torch.autograd.grad(
+            ref, [points[i] for i in active], seed.cpu().double(), retain_graph=True
+        )
+        for grad, r in zip(observed, expected):
+            torch.testing.assert_close(grad.cpu().double(), r, atol=tol, rtol=tol)
+        assert torch.equal(seed, old)
+        for t, r in zip(inputs, points):
+            if t is not None:
+                assert torch.equal(t.cpu().double(), r)
