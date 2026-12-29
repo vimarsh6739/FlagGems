@@ -17,6 +17,7 @@
 from functools import lru_cache
 
 import torch
+import triton
 import vtc
 
 
@@ -74,3 +75,90 @@ def pointwise_vjp(fn, seed, *inputs, active=(0,), strong_zero=False):
         bindings.append(vtc.DuplicatedNoNeed.from_seed(dy))
         primal.wrapper(*args, out0=dy, _entry=_BoundEntry(reverse, bindings))
     return tuple(grads[i].view(shape) for i in active)
+
+
+class _NearestVJP:
+    """Expose the original arguments and a resettable shadow to Triton."""
+
+    def __init__(self, primal):
+        self.fn = primal
+        self.arg_names = ["ptr_o", "ptr_i", "dx", *primal.arg_names[2:]]
+        self.reverse = vtc.autodiff(primal, fast_math=True, zeroed_grad_args=("ptr_i",))
+
+    def run(self, seed, point, dx, *args, grid, warmup, **meta):
+        return self.reverse.run(
+            vtc.DuplicatedNoNeed.from_seed(seed),
+            vtc.Duplicated(point, dx),
+            *args,
+            grid=grid,
+            warmup=warmup,
+            **meta,
+        )
+
+
+@lru_cache(None)
+def _tuned_nearest(primal):
+    # Reuse the existing autotuner and heuristics policies without modifying
+    # the forward cache. The extra argument is a real tensor for trial reset.
+    heuristic = primal.fn
+    adapter = triton.heuristics(heuristic.values)(_NearestVJP(heuristic.fn))
+    return triton.autotune(
+        configs=primal.configs, key=primal.keys, reset_to_zero=["dx"]
+    )(adapter)
+
+
+def nearest_vjp(primal, dy, out, scales):
+    """Pull back a linear resize at the origin without retaining input data."""
+    from flag_gems.runtime import torch_device_fn
+
+    if not out.numel():
+        return out
+    if not dy.numel():
+        return out.zero_()
+    n, c, *src = out.shape
+    dst = dy.shape[2:]
+    ratios = tuple(
+        1.0 / s if s is not None and s > 0 else i / o
+        for i, o, s in zip(src, dst, scales)
+    )
+    dtype = (
+        torch.float64 if out.dtype in (torch.float64, torch.uint8) else torch.float32
+    )
+    point = torch.zeros(out.shape, device=out.device, dtype=dtype)
+    dx = (
+        out.zero_()
+        if out.dtype == dtype
+        and out.is_contiguous()
+        and out.untyped_storage().data_ptr() != dy.untyped_storage().data_ptr()
+        else torch.zeros_like(point)
+    )
+    seed = dy.contiguous().to(dtype)
+    spatial = seed.numel() // (n * c)
+
+    def launch(seed, point, dx, n, c):
+        grid = lambda meta: (
+            triton.cdiv(spatial, meta["BLOCK_SIZE"]),
+            triton.cdiv(n * c, 4),
+        )
+        _tuned_nearest(primal)[grid](seed, point, dx, n, c, *dst, *src, *ratios)
+
+    with torch_device_fn.device(out.device):
+        # The standalone ATen backward also accepts shapes beyond the
+        # CUDA grid-y limit of the original forward. Partition only there.
+        limit = 4 * 65535
+        if n * c <= limit:
+            launch(seed, point, dx, n, c)
+        else:
+            for first in range(0, n * c, limit):
+                length = min(n * c - first, limit)
+                chunk = slice(first, first + length)
+                launch(
+                    seed.view(n * c, 1, *dst)[chunk],
+                    point.view(n * c, 1, *src)[chunk],
+                    dx.view(n * c, 1, *src)[chunk],
+                    length,
+                    1,
+                )
+    if dx is not out:
+        out.copy_(dx)
+    return out

@@ -50,8 +50,10 @@ def upsample_nearest1d_kernel(
     nc_stride = tl.num_programs(axis=1)
     NC = N * C
     nc_iter = tl.program_id(axis=1)
-    pid = tl.program_id(axis=0)
     idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    # Wraparound used to store the same output more than once on partial
+    # tiles. Mask both memory operations so each output has one writer.
+    live = idx < OL
     ol = idx % OL
     if SAME_L:
         il = ol
@@ -65,12 +67,13 @@ def upsample_nearest1d_kernel(
     src_index_stride = nc_stride * IL
     dst_index_stride = nc_stride * OL
 
-    while nc_iter < NC:
-        data = tl.load(ptr_i + offset_i)
-        tl.store(ptr_o + offset_o, data)
+    # The grid assigns at most 4 planes per program. State the
+    # existing bound explicitly so reverse AD can size the loop scratch.
+    for _ in range(tl.minimum(tl.cdiv(NC - nc_iter, nc_stride), 4)):
+        data = tl.load(ptr_i + offset_i, mask=live, other=0.0)
+        tl.store(ptr_o + offset_o, data, mask=live)
         ptr_i += src_index_stride
         ptr_o += dst_index_stride
-        nc_iter += nc_stride
 
 
 def upsample_nearest1d(

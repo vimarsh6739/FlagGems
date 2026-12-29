@@ -268,3 +268,12 @@ def test_upsample_nearest1d_backward_grad_input(dtype, noncontiguous):
     if ref_grad_input is not None:
         assert reference is ref_grad_input
     utils.gems_assert_close(result, reference, dtype)
+
+
+@pytest.mark.upsample_nearest1d_backward
+def test_upsample_nearest1d_backward_large_plane_grid():
+    # Four planes per program would overflow CUDA's second grid axis.
+    count = 4 * 65535 + 3
+    seed = torch.randn(1, count, 3, device=flag_gems.device)
+    got = flag_gems.upsample_nearest1d_backward(seed, (3,), (1, count, 3))
+    torch.testing.assert_close(got, seed, rtol=0, atol=0)
