@@ -14,8 +14,7 @@
 
 import logging
 
-from flag_gems.ops.im2col import im2col
-from flag_gems.ops.slow_conv_transpose2d import slow_conv_transpose2d
+from flag_gems.ops.slow_conv_dilated2d import _reverse, _validate
 
 logger = logging.getLogger(__name__)
 
@@ -29,42 +28,13 @@ def slow_conv_dilated2d_backward(
     padding,
     dilation,
 ):
-    """Backward of ``slow_conv_dilated2d`` (groups=1, 2-D dilated).
-
-    Composed from FlagGems primitives: the input gradient is the transposed
-    convolution of the output gradient by the weight, and the weight gradient
-    is the im2col cross-product with the output gradient.
-    """
+    """Pull back the original dilated convolution for both operands."""
     logger.debug("GEMS SLOW_CONV_DILATED2D_BACKWARD")
-    sh, sw = stride
-    ph, pw = padding
-    dh, dw = dilation
-    kh, kw = kernel_size
-    # output padding that restores the forward input shape: the transpose
-    # convolution's natural output is (do-1)*s - 2p + d*(k-1) + 1; the forward
-    # input may be up to stride-1 elements larger, which the operator encodes
-    # as output_padding.
-    out_pad = [
-        input.shape[2 + i]
-        - ((grad_output.shape[2 + i] - 1) * st - 2 * p + dl * (k - 1) + 1)
-        for i, (st, p, dl, k) in enumerate(zip((sh, sw), (ph, pw), (dh, dw), (kh, kw)))
-    ]
-    gi = slow_conv_transpose2d(
-        grad_output,
-        weight,
-        list(kernel_size),
-        stride=list(stride),
-        padding=list(padding),
-        output_padding=out_pad,
-        dilation=list(dilation),
-    )
-    gw = im2col(
-        input,
-        list(kernel_size),
-        dilation=list(dilation),
-        padding=list(padding),
-        stride=list(stride),
-    )
-    g_flat = grad_output.reshape(grad_output.size(0), grad_output.size(1), -1)
-    gw = (g_flat @ gw.transpose(1, 2)).view(weight.shape)
-    return gi, gw
+    dims = _validate(input, weight, kernel_size, None, stride, padding, dilation, None)
+    unbatched = dims[-1]
+    x = input.unsqueeze(0) if unbatched else input
+    g = grad_output.unsqueeze(0) if unbatched else grad_output
+    if tuple(g.shape) != (x.shape[0], weight.shape[0], *dims[8:10]):
+        raise RuntimeError("grad_output has an inconsistent dilated convolution shape")
+    dx, dw, _ = _reverse(x, weight, None, g, dims, (True, True, False))
+    return dx.squeeze(0) if unbatched else dx, dw

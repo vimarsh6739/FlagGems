@@ -578,7 +578,10 @@ def _launch(x, weight, bias, out, dims, needs=None):
         block_co = _pow2(c_out, _MIN_TILE, 64)
         block_m = 128
         grid = (triton.cdiv(hw_out, block_m), n, triton.cdiv(c_out, block_co))
-        _scd2d_fwd_f64_kernel[grid](
+        return conv_launch(
+            _scd2d_fwd_f64_kernel,
+            grid,
+            needs,
             x,
             weight,
             b_arg,
@@ -615,7 +618,6 @@ def _launch(x, weight, bias, out, dims, needs=None):
             BLOCK_M=block_m,
             num_warps=4,
         )
-        return out
 
     is_fp32 = x.dtype == torch.float32
     if k_h == 1 and k_w == 1 and s_h == 1 and s_w == 1 and p_h == 0 and p_w == 0:
@@ -781,8 +783,7 @@ def _run(self, weight, kernel_size, bias, stride, padding, dilation, out):
             out = out.unsqueeze(0)
 
     if (
-        x.dtype != torch.float64
-        and out is None
+        out is None
         and torch.is_grad_enabled()
         and any(t is not None and t.requires_grad for t in (x, weight, bias))
     ):

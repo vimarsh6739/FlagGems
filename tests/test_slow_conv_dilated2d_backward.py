@@ -94,7 +94,11 @@ def _run(shape, kernel_size, stride, padding, dilation, dtype):
 @pytest.mark.slow_conv_dilated2d_backward
 @pytest.mark.parametrize(
     "dtype,kernel,stride,pad",
-    [(torch.float32, (1, 1), (1, 1), (0, 0)), (torch.float32, (2, 3), (1, 2), (1, 2))],
+    [
+        (torch.float32, (1, 1), (1, 1), (0, 0)),
+        (torch.float32, (2, 3), (1, 2), (1, 2)),
+        (torch.float64, (3, 2), (2, 1), (1, 1)),
+    ],
 )
 @pytest.mark.parametrize("unbatched", [False, True])
 @pytest.mark.parametrize("active", [(0,), (1,), (2,), (0, 1), (0, 1, 2)])
