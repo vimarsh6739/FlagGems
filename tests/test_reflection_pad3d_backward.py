@@ -67,3 +67,17 @@ def test_reflection_pad3d_backward(shape, dtype, padding):
     res_out = flag_gems.reflection_pad3d_backward(grad_output, x, padding)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.reflection_pad3d_backward
+def test_reflection_pad3d_asymmetric_vjp():
+    x = torch.randn((1, 2, 7, 9, 11), device=flag_gems.device)
+    ref = x.cpu().double().requires_grad_()
+    padding = (1, 2, 3, 1, 2, 0)
+    expected = torch.nn.functional.pad(ref, padding, mode="reflect")
+    y = flag_gems.reflection_pad3d(x, padding)
+    torch.testing.assert_close(y.cpu(), expected.float())
+    dy = torch.randn_like(y)
+    (dx,) = torch.autograd.grad(expected, ref, dy.cpu().double())
+    actual = flag_gems.reflection_pad3d_backward(dy, x, (2, 0, 3, 1, 1, 2))
+    torch.testing.assert_close(actual.cpu(), dx.float(), atol=1e-6, rtol=1e-6)
