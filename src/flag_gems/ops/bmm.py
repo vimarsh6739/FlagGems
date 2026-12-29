@@ -26,6 +26,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.gemm_contract import matrix_contract, prune_small_gemm_configs
+from flag_gems.utils.vtc_matmul import batch_vjp
 
 
 @triton.jit
@@ -396,7 +397,7 @@ def bmm_kernel(
     O,
     M,
     N,
-    K,
+    K: tl.constexpr,
     stride_ab,
     stride_am,
     stride_ak,
@@ -483,8 +484,8 @@ def bmm_kernel(
             else:
                 mask_b = mask_k[:, None] & mask_n[None, :]
 
-        a = tl.load(a_ptrs, mask_a)
-        b = tl.load(b_ptrs, mask_b)
+        a = tl.load(a_ptrs, mask_a, other=None if DIVISIBLE_M and DIVISIBLE_K else 0.0)
+        b = tl.load(b_ptrs, mask_b, other=None if DIVISIBLE_N and DIVISIBLE_K else 0.0)
 
         offs_k += TILE_K
         a_ptrs += TILE_K * stride_ak
@@ -604,7 +605,7 @@ def bmm_out(A, B, out):
 def bmm(A, B):
     logger.debug("GEMS BMM")
     if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
-        return BmmFunction.apply(A, B)
+        return _BmmVTC.apply(A, B)
     return _bmm_forward(A, B)
 
 
@@ -631,3 +632,18 @@ class BmmFunction(torch.autograd.Function):
         A, B = ctx.saved_tensors
         grad_a, grad_b, _ = matrix_gradients(ctx.matrix_plan, A, B, grad)
         return grad_a, grad_b
+
+
+# Some vendor overrides inherit BmmFunction for their own primals.
+# Only the generic path below executes bmm_kernel in both directions.
+class _BmmVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a, b):
+        ctx.save_for_backward(a, b)
+        return _bmm_forward(a, b)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        a, b = ctx.saved_tensors
+        return batch_vjp(bmm_kernel.jit_function, grad, a, b, ctx.needs_input_grad)
