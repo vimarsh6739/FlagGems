@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import device, torch_device_fn
+from flag_gems.utils.vtc_loss import loss_vjp
 
 device = device.name
 logger = logging.getLogger(__name__)
@@ -278,6 +279,11 @@ def smooth_l1_loss_backward(
 ) -> torch.Tensor:
     logger.debug("GEMS SMOOTH_L1_LOSS_BACKWARD")
     reduction = _normalize_reduction(reduction)
+    if beta > 0 and reduction == 0:
+        return smooth_l1_primal_vjp(grad_output, input, target, reduction, beta)
+
+    # The independent CUDA L1 schema at beta=0 prescribes NaN for equal
+    # inputs. This is distinct from the derivative of the smooth loss.
     grad_output, input, target, reduction_elements = _check_backward_input(
         grad_output, input, target, float(beta)
     )
@@ -301,3 +307,18 @@ def smooth_l1_loss_backward(
             BLOCK_SIZE=1024,
         )
     return out
+
+
+def smooth_l1_primal_vjp(grad_output, input, target, reduction, beta):
+    """Differentiate the smooth loss only. There is no derivative at an L1 tie."""
+    if not beta > 0:
+        raise ValueError("Expected positive beta for smooth L1 differentiation")
+    reduction = _normalize_reduction(reduction)
+    grad_output, input, target, reduction_elements = _check_backward_input(
+        grad_output, input, target, float(beta)
+    )
+    if reduction == 0:
+        return loss_vjp(
+            _smooth_l1_loss_kernel, grad_output, input, target, 1024, beta=float(beta)
+        )
+    raise ValueError("Expected an unreduced smooth L1 loss")
