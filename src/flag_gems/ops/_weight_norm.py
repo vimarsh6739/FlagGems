@@ -293,75 +293,6 @@ def _wn_fwd_mid_kernel(
 
 
 # --------------------------------------------------------------------------
-# backward
-# --------------------------------------------------------------------------
-@triton.jit
-def _wn_bwd_last_kernel(
-    v_ptr,
-    w_ptr,
-    g_ptr,
-    n_ptr,
-    vg_ptr,
-    gg_ptr,
-    M,
-    K,
-    sP,
-    sN,
-    wsP,
-    wsN,
-    gs,
-    ggs,
-    BLOCK_M: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    SINGLE: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    cols = pid * BLOCK_K + tl.arange(0, BLOCK_K)
-    cmask = cols < K
-    mv = tl.arange(0, BLOCK_M)
-    n = tl.load(n_ptr + cols, mask=cmask, other=1.0).to(tl.float32)
-    inv = 1.0 / n
-    inv3 = inv * inv * inv
-    gv = tl.load(g_ptr + cols * gs, mask=cmask, other=0.0).to(tl.float32)
-    if SINGLE:
-        mask = (mv[:, None] < M) & cmask[None, :]
-        x = tl.load(
-            v_ptr + mv[:, None] * sP + cols[None, :] * sN, mask=mask, other=0.0
-        ).to(tl.float32)
-        w = tl.load(
-            w_ptr + mv[:, None] * wsP + cols[None, :] * wsN, mask=mask, other=0.0
-        ).to(tl.float32)
-        dot = tl.sum(x * w, axis=0)
-        val = gv[None, :] * (w * inv[None, :] - x * (dot * inv3)[None, :])
-        tl.store(vg_ptr + mv[:, None] * K + cols[None, :], val, mask=mask)
-        tl.store(gg_ptr + cols * ggs, dot * inv, mask=cmask)
-    else:
-        acc = tl.zeros([BLOCK_K], dtype=tl.float32)
-        for base in range(0, M, BLOCK_M):
-            mo = base + mv
-            mask = (mo[:, None] < M) & cmask[None, :]
-            x = tl.load(
-                v_ptr + mo[:, None] * sP + cols[None, :] * sN, mask=mask, other=0.0
-            ).to(tl.float32)
-            w = tl.load(
-                w_ptr + mo[:, None] * wsP + cols[None, :] * wsN, mask=mask, other=0.0
-            ).to(tl.float32)
-            acc += tl.sum(x * w, axis=0)
-        for base in range(0, M, BLOCK_M):
-            mo = base + mv
-            mask = (mo[:, None] < M) & cmask[None, :]
-            x = tl.load(
-                v_ptr + mo[:, None] * sP + cols[None, :] * sN, mask=mask, other=0.0
-            ).to(tl.float32)
-            w = tl.load(
-                w_ptr + mo[:, None] * wsP + cols[None, :] * wsN, mask=mask, other=0.0
-            ).to(tl.float32)
-            val = gv[None, :] * (w * inv[None, :] - x * (acc * inv3)[None, :])
-            tl.store(vg_ptr + mo[:, None] * K + cols[None, :], val, mask=mask)
-        tl.store(gg_ptr + cols * ggs, acc * inv, mask=cmask)
-
-
-# --------------------------------------------------------------------------
 # layout helpers (three-group "slab / reduce / inner" stride model)
 # --------------------------------------------------------------------------
 def _layout_first(v):
@@ -640,6 +571,64 @@ def _norm_vjp(primal, grid, inputs, *sizes, **meta):
     return dv.to(v.dtype), dg.to(g.dtype)
 
 
+_scale_vjp = vtc.autodiff(
+    _wn_fwd_last_scale_kernel, fast_math=True, zeroed_grad_args=("v_ptr", "d_ptr")
+)
+_finish_vjp = vtc.autodiff(
+    _wn_fwd_last_finish_kernel,
+    fast_math=True,
+    zeroed_grad_args=("part_ptr", "g_ptr"),
+    saved_output_args=("norm_ptr",),
+)
+# The scale kernel already contributed to dv. Accumulate the other use.
+_part_vjp = vtc.autodiff(_wn_fwd_last_part_kernel, fast_math=True)
+
+
+def _split_vjp(inputs, M, K, sP, sN, gs):
+    """Replay only the two producers. No partials are saved across calls."""
+    v, g, _, grad, x, w = inputs
+    bk, bm, chunk, nchunk = _last_split_cfg(M, K)
+    bks, bms = min(_p2(K), 256), min(_p2(M), 512)
+    part = torch.empty(nchunk * K, device=x.device, dtype=torch.float32)
+    scale = torch.empty(K, device=x.device, dtype=torch.float32)
+    stat = torch.empty_like(scale)
+    part_grid = (nchunk, triton.cdiv(K, bk))
+    finish_grid = (triton.cdiv(K, bks),)
+    part_args = dict(K=K, sP=sP, sN=sN, CHUNK=chunk, BLOCK_M=bm, BLOCK_K=bk)
+    finish_args = dict(
+        NCHUNK=nchunk, K=K, gs=gs, BLOCK_C=_p2(nchunk), BLOCK_K=bks, STORE_NORM=True
+    )
+    _wn_fwd_last_part_kernel[part_grid](x, part, M, **part_args)
+    _wn_fwd_last_finish_kernel[finish_grid](part, w, scale, stat, **finish_args)
+
+    dv = torch.zeros_like(x)
+    dg = torch.zeros_like(w)
+    dscale = torch.zeros_like(scale)
+    dpart = torch.zeros_like(part)
+    _scale_vjp[(triton.cdiv(M, bms), triton.cdiv(K, bks))](
+        vtc.Duplicated(x, dv),
+        vtc.Duplicated(scale, dscale),
+        vtc.DuplicatedNoNeed.from_seed(_operand(grad)),
+        M,
+        K=K,
+        sP=sP,
+        sN=sN,
+        BLOCK_M=bms,
+        BLOCK_K=bks,
+    )
+    _finish_vjp[finish_grid](
+        vtc.Duplicated(part, dpart),
+        vtc.Duplicated(w, dg),
+        vtc.DuplicatedNoNeed.from_seed(dscale),
+        vtc.Const(stat),
+        **finish_args,
+    )
+    _part_vjp[part_grid](
+        vtc.Duplicated(x, dv), vtc.DuplicatedNoNeed.from_seed(dpart), M, **part_args
+    )
+    return dv.to(v.dtype), dg.to(g.dtype)
+
+
 def _backward(v, g, norm, grad, dim):
     shape = v.shape
     rank = len(shape)
@@ -669,10 +658,13 @@ def _backward(v, g, norm, grad, dim):
             SINGLE=single,
         )
 
-    if d == rank - 1 and not (numel // shape[d] >= 1024 and shape[d] >= 64):
+    if d == rank - 1:
         K = shape[d]
         M = numel // K
         sP, sN, _ = _layout_last(v0)
+        if M >= 1024 and K >= 64:
+            with torch_device_fn.device(v.device):
+                return _split_vjp(inputs, M, K, sP, sN, gs0)
         bm, bk, single = _last_cfg(M, K)
         return _norm_vjp(
             _wn_fwd_last_kernel,
@@ -689,41 +681,6 @@ def _backward(v, g, norm, grad, dim):
             num_warps=1 if (single and M <= 2048) else 4,
         )
 
-    # Separate three-kernel split reduction.
-    vg = torch.empty(shape, dtype=v.dtype, device=v.device)
-    gg = torch.empty(g.shape, dtype=g.dtype, device=g.device)
-    gs = g.stride(d) if g.numel() > 1 else 0
-    ggs = 1
-    for i in range(d + 1, rank):
-        ggs *= g.shape[i]
-    if d == rank - 1:
-        K = shape[rank - 1]
-        M = numel // K
-        sP, sN, ok = _layout_last(v)
-        wsP, wsN, okw = _layout_last(grad)
-        if not (ok and okw) or K == 0:
-            raise NotImplementedError("_weight_norm: unsupported stride layout")
-        bm, bk, single = _last_cfg(M, K)
-        _wn_bwd_last_kernel[(triton.cdiv(K, bk),)](
-            v,
-            grad,
-            g,
-            norm,
-            vg,
-            gg,
-            M,
-            K,
-            sP,
-            sN,
-            wsP,
-            wsN,
-            gs,
-            ggs,
-            BLOCK_M=bm,
-            BLOCK_K=bk,
-            SINGLE=single,
-        )
-        return vg, gg
     P, Q, sP, sN, sQ, _ = _layout_mid(v0, d)
     N = shape[d]
     return _norm_vjp(

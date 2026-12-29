@@ -98,6 +98,7 @@ def test_underscore_weight_norm(shape, dtype, dim):
         ((7, 11, 13), 1),
         ((7, 11, 13), 2),
         ((4099, 5), 1),
+        ((1041, 67), 1),
     ],
 )
 def test_underscore_weight_norm_vjp(shape, dim, dtype):
