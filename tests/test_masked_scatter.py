@@ -415,3 +415,38 @@ def test_masked_scatter_musa_short_source_preserves_destination(n):
         with pytest.raises(RuntimeError, match="source has too few elements"):
             inp.masked_scatter_(mask, source)
     utils.gems_assert_equal(inp.cpu(), host)
+
+
+@pytest.mark.masked_scatter
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="NVIDIA specialization")
+@pytest.mark.parametrize("n", [319, 4229])
+@pytest.mark.parametrize("needs", [(True, True), (True, False), (False, True)])
+def test_vtc_checked_dense(n, needs):
+    from flag_gems.runtime.backend._nvidia.ops.masked_scatter import (
+        masked_scatter,
+        masked_scatter_vjp,
+    )
+
+    torch.manual_seed(42)
+    device = flag_gems.device
+    x = torch.randn(n, device=device)
+    src = torch.randn(n // 2, device=device)
+    mask = torch.arange(n, device=device) % 3 == 1
+    dy = torch.randn(2 * n, device=device)[::2]
+    before = [a.clone() for a in (x, src, mask, dy)]
+    a, b = [p.cpu().double().requires_grad_() for p in (x, src)]
+    out = masked_scatter(x, mask, src)
+    target = torch.masked_scatter(a, mask.cpu(), b)
+    assert torch.equal(out.cpu().double(), target)
+    for seed in (dy, torch.zeros_like(dy), dy):
+        actual = masked_scatter_vjp(seed, x, mask, src, needs)
+        expected = torch.autograd.grad(
+            target, (a, b), seed.cpu().double(), retain_graph=True
+        )
+        for active, got, want in zip(needs, actual, expected):
+            if active:
+                assert torch.equal(got.cpu().double(), want)
+            else:
+                assert got is None
+    for x, y in zip((x, src, mask, dy), before):
+        assert torch.equal(x, y)

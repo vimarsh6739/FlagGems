@@ -17,12 +17,14 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops.masked_scatter import (
     _masked_scatter_impl,
     _masked_scatter_tile_counts,
     _tile_prefix,
 )
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -60,7 +62,7 @@ def _checked_dense(
     tl.store(out + i, tl.where(write, value, original), active & enough)
 
 
-def _try_checked_dense(inp, out, mask, source, dense_output):
+def _try_checked_dense(inp, out, mask, source, dense_output, needs=None):
     # Fuse the copy with the checked functional write for a tight source.
     # The destination is fresh. Retain the existing sparse path for aliases.
     if not dense_output:
@@ -74,6 +76,26 @@ def _try_checked_dense(inp, out, mask, source, dense_output):
         counts = torch.empty(tiles, dtype=dtype, device=out.device)
         _masked_scatter_tile_counts[(tiles,)](mask, counts, n, BLOCK=block)
         prefix = _tile_prefix(counts)
+    if needs is not None:
+        nx, ns = needs
+        dx = torch.zeros_like(inp) if nx else None
+        ds = torch.zeros_like(source) if ns else None
+        active = tuple(name for name, use in zip(("inp", "source"), needs) if use)
+        if active:
+            vtc.autodiff(
+                _checked_dense.jit_function, fast_math=True, zeroed_grad_args=active
+            )[(tiles,)](
+                vtc.Duplicated(inp, dx) if nx else vtc.Const(inp),
+                vtc.DuplicatedNoNeed.from_seed(out),
+                vtc.Const(mask),
+                vtc.Duplicated(source, ds) if ns else vtc.Const(source),
+                vtc.Const(prefix),
+                n,
+                source.numel(),
+                TILED=tiles > 1,
+                BLOCK=block,
+            )
+        return dx, ds
     _checked_dense[(tiles,)](
         inp, out, mask, source, prefix, n, source.numel(), TILED=tiles > 1, BLOCK=block
     )
@@ -83,3 +105,30 @@ def _try_checked_dense(inp, out, mask, source, dense_output):
 def masked_scatter(inp, mask, source):
     logger.debug("GEMS_NVIDIA MASKED_SCATTER")
     return _masked_scatter_impl(inp, mask, source, _try_checked_dense)
+
+
+def masked_scatter_vjp(grad, inp, mask, source, needs=(True, True)):
+    """VJP of the NVIDIA checked functional launch for tight sources.
+
+    Use the public forward for validation. The prefix depends only on
+    the boolean mask and is recomputed inside the pullback.
+    """
+    if not (
+        inp.shape == mask.shape == grad.shape
+        and inp.is_contiguous()
+        and mask.is_contiguous()
+        and source.is_contiguous()
+        and 0 < source.numel() < grad.numel()
+    ):
+        raise ValueError("Expected the checked dense path with a tight source")
+    # The primal is linear in both data arguments. Use separate zero
+    # points so aliases do not turn into overlapping active pointers.
+    with torch_device_fn.device(grad.device):
+        return _try_checked_dense(
+            torch.zeros_like(inp),
+            grad.resolve_neg().contiguous(),
+            mask,
+            torch.zeros_like(source),
+            True,
+            needs,
+        )
