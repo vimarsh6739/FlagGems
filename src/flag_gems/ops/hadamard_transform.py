@@ -126,6 +126,7 @@ def _fht_kernel_256_4row_native(
     stride_out_row,
     N_ROWS,
     SCALE: tl.constexpr,
+    GATHER: tl.constexpr = False,
 ):
     """FHT for dim=256, 4-row ILP: four independent 1D butterflies per program."""
     pid = tl.program_id(0)
@@ -143,38 +144,38 @@ def _fht_kernel_256_4row_native(
     x3 = tl.load(X_ptr + row3 * stride_x_row + col_offs, mask=row3 < N_ROWS, other=0.0)
 
     # Interleaved hardcoded reversed butterfly stages for 4-way ILP
-    x0 = _butterfly_stage_1d(x0, 256, 128)
-    x1 = _butterfly_stage_1d(x1, 256, 128)
-    x2 = _butterfly_stage_1d(x2, 256, 128)
-    x3 = _butterfly_stage_1d(x3, 256, 128)
-    x0 = _butterfly_stage_1d(x0, 256, 64)
-    x1 = _butterfly_stage_1d(x1, 256, 64)
-    x2 = _butterfly_stage_1d(x2, 256, 64)
-    x3 = _butterfly_stage_1d(x3, 256, 64)
-    x0 = _butterfly_stage_1d(x0, 256, 32)
-    x1 = _butterfly_stage_1d(x1, 256, 32)
-    x2 = _butterfly_stage_1d(x2, 256, 32)
-    x3 = _butterfly_stage_1d(x3, 256, 32)
-    x0 = _butterfly_stage_1d(x0, 256, 16)
-    x1 = _butterfly_stage_1d(x1, 256, 16)
-    x2 = _butterfly_stage_1d(x2, 256, 16)
-    x3 = _butterfly_stage_1d(x3, 256, 16)
-    x0 = _butterfly_stage_1d(x0, 256, 8)
-    x1 = _butterfly_stage_1d(x1, 256, 8)
-    x2 = _butterfly_stage_1d(x2, 256, 8)
-    x3 = _butterfly_stage_1d(x3, 256, 8)
-    x0 = _butterfly_stage_1d(x0, 256, 4)
-    x1 = _butterfly_stage_1d(x1, 256, 4)
-    x2 = _butterfly_stage_1d(x2, 256, 4)
-    x3 = _butterfly_stage_1d(x3, 256, 4)
-    x0 = _butterfly_stage_1d(x0, 256, 2)
-    x1 = _butterfly_stage_1d(x1, 256, 2)
-    x2 = _butterfly_stage_1d(x2, 256, 2)
-    x3 = _butterfly_stage_1d(x3, 256, 2)
-    x0 = _butterfly_stage_1d(x0, 256, 1)
-    x1 = _butterfly_stage_1d(x1, 256, 1)
-    x2 = _butterfly_stage_1d(x2, 256, 1)
-    x3 = _butterfly_stage_1d(x3, 256, 1)
+    x0 = _butterfly_stage_1d(x0, 256, 128, GATHER)
+    x1 = _butterfly_stage_1d(x1, 256, 128, GATHER)
+    x2 = _butterfly_stage_1d(x2, 256, 128, GATHER)
+    x3 = _butterfly_stage_1d(x3, 256, 128, GATHER)
+    x0 = _butterfly_stage_1d(x0, 256, 64, GATHER)
+    x1 = _butterfly_stage_1d(x1, 256, 64, GATHER)
+    x2 = _butterfly_stage_1d(x2, 256, 64, GATHER)
+    x3 = _butterfly_stage_1d(x3, 256, 64, GATHER)
+    x0 = _butterfly_stage_1d(x0, 256, 32, GATHER)
+    x1 = _butterfly_stage_1d(x1, 256, 32, GATHER)
+    x2 = _butterfly_stage_1d(x2, 256, 32, GATHER)
+    x3 = _butterfly_stage_1d(x3, 256, 32, GATHER)
+    x0 = _butterfly_stage_1d(x0, 256, 16, GATHER)
+    x1 = _butterfly_stage_1d(x1, 256, 16, GATHER)
+    x2 = _butterfly_stage_1d(x2, 256, 16, GATHER)
+    x3 = _butterfly_stage_1d(x3, 256, 16, GATHER)
+    x0 = _butterfly_stage_1d(x0, 256, 8, GATHER)
+    x1 = _butterfly_stage_1d(x1, 256, 8, GATHER)
+    x2 = _butterfly_stage_1d(x2, 256, 8, GATHER)
+    x3 = _butterfly_stage_1d(x3, 256, 8, GATHER)
+    x0 = _butterfly_stage_1d(x0, 256, 4, GATHER)
+    x1 = _butterfly_stage_1d(x1, 256, 4, GATHER)
+    x2 = _butterfly_stage_1d(x2, 256, 4, GATHER)
+    x3 = _butterfly_stage_1d(x3, 256, 4, GATHER)
+    x0 = _butterfly_stage_1d(x0, 256, 2, GATHER)
+    x1 = _butterfly_stage_1d(x1, 256, 2, GATHER)
+    x2 = _butterfly_stage_1d(x2, 256, 2, GATHER)
+    x3 = _butterfly_stage_1d(x3, 256, 2, GATHER)
+    x0 = _butterfly_stage_1d(x0, 256, 1, GATHER)
+    x1 = _butterfly_stage_1d(x1, 256, 1, GATHER)
+    x2 = _butterfly_stage_1d(x2, 256, 1, GATHER)
+    x3 = _butterfly_stage_1d(x3, 256, 1, GATHER)
 
     x0 = x0 * SCALE
     x1 = x1 * SCALE
@@ -754,6 +755,7 @@ def _launch_kernel(
             _fht_kernel_2d,
             _fht_kernel_1d_native,
             _fht_kernel_256_1d_native,
+            _fht_kernel_256_4row_native,
         ):
             raise NotImplementedError("No generated pullback for this Hadamard launch")
         # The linear transform needs no saved point. The incoming seed
