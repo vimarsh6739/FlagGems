@@ -16,6 +16,7 @@ from flag_gems.ops.mul import (
     _mul,
     _mul_contiguous_tile,
     _mul_launch_for_output,
+    _real_layout,
     _widen_fp8,
     mul_backward,
     mul_broadcast_get_configs,
@@ -216,14 +217,16 @@ def _launch_scalar(tensor, scalar, output, dtype):
 
 
 def _launch_2d_broadcast(
-    a_t, b_t, output, out_shape, a_stride, b_stride, out_stride, dtype
+    a_t, b_t, output, out_shape, a_stride, b_stride, out_stride, dtype, *, needs=None
 ):
     n_elements = output.numel()
     if n_elements == 0:
         return output
     rows, cols = out_shape
+    swapped = False
     if dtype in (torch.float32, torch.bfloat16) and output.is_contiguous():
         if b_stride == (1, 0) and a_stride in ((cols, 1), (0, 1)):
+            swapped = True
             a_t, b_t = b_t, a_t
             a_stride, b_stride = b_stride, a_stride
     tiled = (
@@ -236,6 +239,10 @@ def _launch_2d_broadcast(
     )
 
     if not tiled:
+        if needs is not None:
+            if swapped:
+                a_t, b_t = b_t, a_t
+            return mul_backward(output, a_t, b_t, needs)
         return _launch_runtime_2d_broadcast(
             a_t, b_t, output, out_shape, a_stride, b_stride, out_stride, dtype
         )
@@ -249,6 +256,28 @@ def _launch_2d_broadcast(
         return (triton.cdiv(rows, block_m) * triton.cdiv(cols, block_n),)
 
     with torch_device_fn.device(output.device):
+        if needs is not None:
+            # Match both the padded grid and the small outer-product mode.
+            # Use FP32 shadows to absorb the many-to-one contributions.
+            points = tuple(v.resolve_neg().float() for v in (a_t, b_t, output))
+            grads = product_launch(
+                mul_broadcast_2d_kernel.jit_function,
+                grid({"BLOCK_SIZE": 256}),
+                needs[::-1] if swapped else needs,
+                *points,
+                n_elements,
+                cols,
+                *a_stride,
+                *b_stride,
+                *out_stride,
+                dtype="float32",
+                BLOCK_SIZE=256,
+                TILED=True,
+                SMALL_OUTER=n_elements <= 1048576,
+            )
+            if swapped:
+                grads = grads[::-1]
+            return tuple(g.to(dtype) if g is not None else None for g in grads)
         kernel = mul_broadcast_2d_kernel
         launch = {}
         if any(torch._C._is_alias_of(output, x) for x in (a_t, b_t)):
@@ -543,6 +572,25 @@ class _HopperMulFunction(MulFunction):
                     EVEN_SIZE=n % 256 == 0,
                     NUM_SMS=0,
                 )
+        if (
+            grad_output.ndim == 2
+            and input.dtype == other.dtype
+            and input.is_contiguous()
+            and other.is_contiguous()
+            and input.dtype in (torch.float32, torch.bfloat16)
+            and grad_output.numel()
+        ):
+            seed = grad_output.resolve_neg().contiguous()
+            args = _real_layout(tuple(seed.shape), input, other, seed)
+            return _launch_2d_broadcast(
+                input,
+                other,
+                seed,
+                tuple(seed.shape),
+                *args,
+                seed.dtype,
+                needs=ctx.needs_input_grad,
+            )
         return mul_backward(
             grad_output,
             input,

@@ -21,6 +21,12 @@ import flag_gems
         ("dense", (True, False)),
         ("dense", (False, True)),
         ("scalar", (True, False)),
+        ("outer", (True, True)),
+        ("outer", (True, False)),
+        ("outer", (False, True)),
+        ("tiled", (True, True)),
+        ("tiled", (True, False)),
+        ("tiled", (False, True)),
     ],
 )
 def test_mul_vtc_hopper(kind, needs):
@@ -47,6 +53,10 @@ def test_mul_vtc_hopper(kind, needs):
         return
     if kind == "dense":
         x, w = rand(67, 73), rand(67, 73)
+    elif kind == "outer":
+        x, w = rand(257, 1), rand(1, 257)
+    elif kind == "tiled":
+        x, w = rand(257, 512), rand(257, 1)
     else:
         x = (
             rand(16, 1031, 64).transpose(0, 1)
