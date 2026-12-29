@@ -305,3 +305,34 @@ def test_maximum_backward_empty_broadcast():
     result = torch.autograd.grad(flag_gems.maximum(x, y), (x, y), grad)
     for actual, ref in zip(result, expected):
         utils.gems_assert_equal(actual, ref)
+
+
+@pytest.mark.parametrize("needs", [(True, False), (False, True), (True, True)])
+def test_vtc_maximum(needs):
+    torch.manual_seed(297)
+    x = torch.randn(37, 131, device=flag_gems.device)
+    y = torch.randn(1, 131, device=x.device)
+    x[0] = y[0]
+    x[1, 0:4] = torch.tensor([float("nan"), 0.0, -0.0, float("nan")], device=x.device)
+    y[0, 0:4] = torch.tensor([1.0, -0.0, 0.0, float("nan")], device=x.device)
+    xs = [t.requires_grad_(n) for t, n in zip((x, y), needs)]
+    points = [t.detach().cpu().double().requires_grad_(t.requires_grad) for t in xs]
+    expected = torch.maximum(*points)
+    actual = flag_gems.maximum(*xs)
+    torch.testing.assert_close(actual.cpu(), expected.float(), equal_nan=True)
+    seed = torch.randn(*actual.shape, 2, device=x.device)[..., 1]
+    saved = [v.clone() for v in (*xs, seed)]
+    for g in (seed, torch.zeros_like(seed), seed):
+        want = torch.autograd.grad(
+            expected,
+            [t for t in points if t.requires_grad],
+            g.cpu().double(),
+            retain_graph=True,
+        )
+        got = torch.autograd.grad(
+            actual, [t for t in xs if t.requires_grad], g, retain_graph=True
+        )
+        for a, b in zip(got, want):
+            torch.testing.assert_close(a.cpu(), b.float(), rtol=4e-6, atol=2e-6)
+    for v, u in zip((*xs, seed), saved):
+        torch.testing.assert_close(v, u, equal_nan=True, rtol=0.0, atol=0.0)
