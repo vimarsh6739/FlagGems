@@ -24,6 +24,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.indexing import contiguous_strides
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 from flag_gems.utils.vtc_outer import product_launch
+from flag_gems.utils.vtc_stripe import reverse_stripe
 
 
 @triton.jit
@@ -340,8 +341,17 @@ class _SelectScatterVTC(torch.autograd.Function):
             and tuple(inp.stride()) == contiguous_strides(inp.shape)
             and inp.untyped_storage().nbytes() == inp.numel() * inp.element_size()
         )
+        ctx.layout = None
         if not dense:
-            raise NotImplementedError("Expected dense select")
+            expanded = has_internal_overlapping(inp) == MemOverlap.Yes
+            if not expanded:
+                raise NotImplementedError("Expected dense or expanded input")
+            ctx.copy = None
+            ctx.layout = (
+                out.untyped_storage().nbytes() // out.element_size(),
+                out.stride(),
+                out.storage_offset(),
+            )
         return out
 
     @staticmethod
@@ -353,7 +363,17 @@ class _SelectScatterVTC(torch.autograd.Function):
         needs = ctx.needs_input_grad[:2]
         n = grad.numel()
         with torch_device_fn.device(grad.device):
-
+            if ctx.layout is not None:
+                dx, ds = reverse_stripe(
+                    assign_kernel,
+                    ctx.copy,
+                    ctx.layout,
+                    (dim, index, None),
+                    source,
+                    grad,
+                    needs,
+                )
+                return dx, ds, None, None
             grid = (triton.cdiv(n, 1024),)
             dx, ds = product_launch(
                 _dense_select_forward,
