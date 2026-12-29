@@ -830,6 +830,7 @@ def test_index_add_backward(shape, dim, dtype):
         ("dense", torch.float16),
         ("unique", torch.float32),
         ("unique", torch.bfloat16),
+        ("dense", torch.bfloat16),
     ],
 )
 @pytest.mark.parametrize("needs", [(False, True), (True, False), (True, True)])

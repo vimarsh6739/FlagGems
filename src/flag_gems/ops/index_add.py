@@ -32,6 +32,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
+from flag_gems.utils.vtc_linear import linear_vjp
 
 logger = logging.getLogger(__name__)
 _SCALAR_KEYSET = torch._C.DispatchKeySet(torch._C.DispatchKey.CompositeExplicitAutograd)
@@ -764,7 +765,13 @@ def index_add_inplace_vjp(grad, dim, index, src, alpha=1, needs=(True, True)):
                     enable_fp_fusion=False,
                 )
                 return shadow if nx else None, ds
-
+        if grad.dtype == torch.bfloat16:
+            grid = (triton.cdiv(count, 1024),)
+            meta = (count, count >= 2**31, 1024)
+            staging = grad.new_zeros(grad.shape, dtype=torch.float32)
+            shadow = linear_vjp(
+                _index_add_cast_kernel, grid, shadow, staging, *meta, num_warps=4
+            )
         if shadow.dtype not in (torch.float16, torch.float32):
             raise NotImplementedError("Expected float or half atomic addition")
         block = 256 if n < 65536 else 512
@@ -793,5 +800,13 @@ def index_add_inplace_vjp(grad, dim, index, src, alpha=1, needs=(True, True)):
             check,
             num_warps=4,
         )
-
+        if nx and grad.dtype == torch.bfloat16:
+            shadow = linear_vjp(
+                _index_add_cast_kernel,
+                grid,
+                shadow,
+                grad.new_zeros(grad.shape),
+                *meta,
+                num_warps=4,
+            )
     return shadow if nx else None, ds
