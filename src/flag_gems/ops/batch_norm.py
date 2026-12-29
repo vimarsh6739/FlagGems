@@ -28,6 +28,7 @@ from flag_gems.utils import libentry, tl_extra_shim
 from flag_gems.utils.batch_norm_backward import (
     batch_norm_backward_kernel as _legacy_batch_norm_backward_kernel,
 )
+from flag_gems.utils.vtc_batch import BatchNormVTC
 
 batch_norm_backward_kernel = _legacy_batch_norm_backward_kernel
 
@@ -459,7 +460,6 @@ def native_batch_norm_backward(
 
 
 logger = logging.getLogger(__name__)
-rsqrt = tl_extra_shim.rsqrt
 
 
 def make_3d_for_bn(input: Tensor) -> Tensor:
@@ -500,8 +500,8 @@ def batch_norm_forward_kernel(
     output_pointer,
     running_mean_pointer,
     running_var_pointer,
-    batch_dim,
-    spatial_dim,
+    batch_dim: tl.constexpr,
+    spatial_dim: tl.constexpr,
     input_batch_stride,
     input_feat_stride,
     input_spatial_stride,
@@ -556,28 +556,32 @@ def batch_norm_forward_kernel(
         var = tl.sum(var + cnt * (mean - final_mean) * (mean - final_mean)) / (
             batch_dim * spatial_dim
         )
-        inv_std = rsqrt(var + eps)
+        inv_std = tl.rsqrt(var + eps)
         mean = final_mean
 
         tl.store(feat_pid + mean_pointer, mean)
         tl.store(feat_pid + inv_std_pointer, inv_std)
 
-        running_mean_pointer += feat_pid
-        running_var_pointer += feat_pid
+        # The running update is a forward-only side effect.
+        if running_mean_pointer is not None:
+            running_mean_pointer += feat_pid
+            running_var_pointer += feat_pid
 
-        running_mean = tl.load(running_mean_pointer)
-        running_var = tl.load(running_var_pointer)
+            running_mean = tl.load(running_mean_pointer)
+            running_var = tl.load(running_var_pointer)
 
-        n = batch_dim * spatial_dim
-        tl.store(running_mean_pointer, (1 - momentum) * running_mean + momentum * mean)
-        tl.store(
-            running_var_pointer,
-            (1 - momentum) * running_var + momentum * var * n / (n - 1),
-        )
+            n = batch_dim * spatial_dim
+            tl.store(
+                running_mean_pointer, (1 - momentum) * running_mean + momentum * mean
+            )
+            tl.store(
+                running_var_pointer,
+                (1 - momentum) * running_var + momentum * var * n / (n - 1),
+            )
 
     else:
         mean = tl.load(feat_pid + running_mean_pointer)
-        inv_std = rsqrt(tl.load(feat_pid + running_var_pointer) + eps)
+        inv_std = tl.rsqrt(tl.load(feat_pid + running_var_pointer) + eps)
 
     if weight_pointer:
         weight = tl.load(feat_pid + weight_pointer).to(tl.float32)
@@ -1245,6 +1249,54 @@ def batch_norm(
     momentum=0.1,
     eps=1e-05,
 ):
+    return _batch_norm_primal(
+        input, weight, bias, running_mean, running_var, training, momentum, eps
+    )
+
+
+def batch_norm_vtc(
+    input: Tensor,
+    weight=None,
+    bias=None,
+    running_mean=None,  # self.running_mean if not self.training or self.track_running_state else None
+    running_var=None,
+    training=False,  # (self.running_mean is None) and (self.running_var is None)
+    momentum=0.1,
+    eps=1e-05,
+):
+    """Use the original forward and a VTC pullback of its selected tile."""
+    if not training and running_mean is None and running_var is None:
+        running_mean = torch.zeros(
+            input.shape[1], device=input.device, dtype=input.dtype
+        )
+        running_var = torch.ones_like(running_mean)
+    return BatchNormVTC.apply(
+        _batch_norm_primal,
+        batch_norm_forward_kernel,
+        input,
+        weight,
+        bias,
+        running_mean,
+        running_var,
+        momentum,
+        eps,
+        training,
+        (training, momentum, eps),
+    )
+
+
+def _batch_norm_primal(
+    input: Tensor,
+    weight=None,
+    bias=None,
+    running_mean=None,  # self.running_mean if not self.training or self.track_running_state else None
+    running_var=None,
+    training=False,  # (self.running_mean is None) and (self.running_var is None)
+    momentum=0.1,
+    eps=1e-05,
+    *,
+    _vtc=None,
+):
     logger.debug("GEMS BATCH_NORM")
 
     input_3d = make_3d_for_bn(input)
@@ -1266,7 +1318,7 @@ def batch_norm(
 
     # Launches 1D grid where each program operates over one feature.
     with torch_device_fn.device(input.device):
-        batch_norm_forward_kernel[(feat_dim,)](
+        _, context_meta = batch_norm_forward_kernel[(feat_dim,)](
             input_3d,
             weight,
             bias,
@@ -1283,6 +1335,8 @@ def batch_norm(
             eps,
             is_train=training,
         )
+        if _vtc is not None:
+            _vtc.meta = context_meta
 
     return output.view_as(input), mean, inv_std
 
