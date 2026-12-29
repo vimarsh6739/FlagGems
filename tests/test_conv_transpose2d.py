@@ -520,3 +520,59 @@ def test_conv_transpose2d_noncontiguous_tensors_match_pytorch(
 
     reduce_dim = max(weight.shape[0] * weight.shape[2] * weight.shape[3], 1)
     utils.gems_assert_close(res_out, ref_out, torch.float32, reduce_dim=reduce_dim)
+
+
+@pytest.mark.conv_transpose2d
+@pytest.mark.parametrize(
+    "ci,co,k,st,pad,extra,groups,dl,bias,dtype",
+    [
+        pytest.param(
+            *(6, 5, (1, 1), (1, 1), (0, 0), (0, 0), 2, (1, 1), True, torch.float32),
+            id="pointwise",
+        )
+    ],
+)
+def test_vtc_transpose2d(ci, co, k, st, pad, extra, groups, dl, bias, dtype):
+    torch.manual_seed(42)
+    x = torch.randn(2, ci, 7, 5, device=flag_gems.device, dtype=dtype).transpose(2, 3)
+    w = (
+        torch.randn(ci, co, *k, device=x.device, dtype=dtype)
+        .transpose(2, 3)
+        .contiguous()
+        .transpose(2, 3)
+    )
+    b = (
+        torch.randn(2 * groups * co, device=x.device, dtype=dtype)[::2]
+        if bias
+        else None
+    )
+    args = [x, w] + ([b] if bias else [])
+    points = [t.cpu().double().requires_grad_() for t in args]
+    ref = torch.nn.functional.conv_transpose2d(
+        *points[:2], points[2] if bias else None, st, pad, extra, groups, dl
+    )
+
+    def check(actual, expected):
+        tol = 2.0e-3 if dtype == torch.float16 else 3.0e-6
+        delta = actual.cpu().double() - expected
+        assert delta.norm() <= tol * expected.norm()
+        assert delta.abs().max() <= 3 * tol * expected.abs().max()
+
+    for active in (args, args[:1], args[1:]):
+        for t in args:
+            t.requires_grad_(any(t is a for a in active))
+        y = flag_gems.conv_transpose2d(x, w, b, st, pad, extra, groups, dl)
+        check(y, ref)
+        g = torch.randn_like(y)
+        for seed in (g, torch.zeros_like(g), -g, g):
+            old = seed.clone()
+            got = torch.autograd.grad(y, active, seed, retain_graph=True)
+            need = [p for t, p in zip(args, points) if t.requires_grad]
+            expected = torch.autograd.grad(
+                ref, need, seed.cpu().double(), retain_graph=True
+            )
+            for r, e in zip(got, expected):
+                check(r, e)
+            assert torch.equal(seed, old)
+            for t, p in zip(args, points):
+                assert torch.equal(t.cpu().double(), p)

@@ -29,6 +29,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.utils import libentry
 from flag_gems.utils.dot_precision import dot_input_precision
+from flag_gems.utils.vtc_deconv import deconv_apply, deconv_launch
 
 logger = logging.getLogger(__name__)
 
@@ -1180,7 +1181,7 @@ def _can_use_pointwise_1x1(
     )
 
 
-def _conv_transpose2d_pointwise_1x1(input, weight, bias, groups):
+def _conv_transpose2d_pointwise_1x1(input, weight, bias, groups, *, plan=None):
     batch, input_channels, input_height, input_width = input.shape
     _, output_channels_per_group, _weight_height, _weight_width = weight.shape
     output_channels = output_channels_per_group * groups
@@ -1204,7 +1205,10 @@ def _conv_transpose2d_pointwise_1x1(input, weight, bias, groups):
         groups * co_blocks_per_group,
     )
     bias_pointer = bias if bias is not None else input
-    _conv_transpose2d_1x1_kernel[grid](
+    deconv_launch(
+        plan,
+        _conv_transpose2d_1x1_kernel,
+        grid,
         input,
         weight,
         bias_pointer,
@@ -1239,6 +1243,8 @@ def _conv_transpose2d_scatter_no_overlap(
     output_padding_h,
     output_padding_w,
     groups,
+    *,
+    plan=None,
 ):
     batch, input_channels, input_height, input_width = input.shape
     _, output_channels_per_group, weight_height, weight_width = weight.shape
@@ -1268,6 +1274,10 @@ def _conv_transpose2d_scatter_no_overlap(
 
     init_block = 1024
     bias_pointer = bias if bias is not None else input
+    if plan is not None:
+        raise NotImplementedError(
+            "Missing VTC derivative for _conv_transpose2d_scatter_init_kernel"
+        )
     _conv_transpose2d_scatter_init_kernel[(triton.cdiv(total_elements, init_block),)](
         bias_pointer,
         output,
@@ -1298,6 +1308,10 @@ def _conv_transpose2d_scatter_no_overlap(
         triton.cdiv(output_channels_per_group, block_co),
         groups * weight_height * weight_width,
     )
+    if plan is not None:
+        raise NotImplementedError(
+            "Missing VTC derivative for _conv_transpose2d_scatter_no_overlap_kernel"
+        )
     _conv_transpose2d_scatter_no_overlap_kernel[grid](
         input,
         weight,
@@ -1358,7 +1372,8 @@ def conv_transpose2d(
     if bias is not None and not bias.is_contiguous():
         bias = bias.contiguous()
 
-    output = _conv_transpose2d_4d_dispatch(
+    output = deconv_apply(
+        _conv_transpose2d_4d_dispatch,
         input,
         weight,
         bias,
@@ -1390,6 +1405,8 @@ def _conv_transpose2d_4d_dispatch(
     groups,
     dilation_h,
     dilation_w,
+    *,
+    plan=None,
 ):
     if _can_use_stride2_pad1_3x3_direct(
         input,
@@ -1405,7 +1422,7 @@ def _conv_transpose2d_4d_dispatch(
         dilation_h,
         dilation_w,
     ):
-        return _conv_transpose2d_stride2_pad1_3x3(input, weight)
+        return _conv_transpose2d_stride2_pad1_3x3(input, weight, plan=plan)
 
     direct_tiled_family_params = _direct_tiled_family_params(
         input,
@@ -1435,6 +1452,7 @@ def _conv_transpose2d_4d_dispatch(
             dilation_w,
             output_padding_h,
             output_padding_w,
+            plan=plan,
         )
 
     if _validate_conv_transpose2d_args(
@@ -1460,7 +1478,9 @@ def _conv_transpose2d_4d_dispatch(
             output_padding_h,
             output_padding_w,
         ):
-            return _conv_transpose2d_pointwise_1x1(input, weight, bias, groups)
+            return _conv_transpose2d_pointwise_1x1(
+                input, weight, bias, groups, plan=plan
+            )
         if _can_use_scatter_no_overlap(
             input,
             weight,
@@ -1483,6 +1503,7 @@ def _conv_transpose2d_4d_dispatch(
                 output_padding_h,
                 output_padding_w,
                 groups,
+                plan=plan,
             )
         return _conv_transpose2d_general(
             input,
@@ -1497,6 +1518,7 @@ def _conv_transpose2d_4d_dispatch(
             output_padding_h,
             output_padding_w,
             groups,
+            plan=plan,
         )
 
     return _unsupported_conv_transpose2d(
@@ -1542,7 +1564,7 @@ def _select_stride2_pad1_3x3_schedule(input_dtype, input_channels, output_channe
     return block_nhw, block_ci, block_co, num_warps
 
 
-def _conv_transpose2d_stride2_pad1_3x3(input, weight):
+def _conv_transpose2d_stride2_pad1_3x3(input, weight, *, plan=None):
     batch, input_channels, input_height, input_width = input.shape
     _, output_channels, _weight_height, _weight_width = weight.shape
     output_height = input_height * 2 - 1
@@ -1566,6 +1588,10 @@ def _conv_transpose2d_stride2_pad1_3x3(input, weight):
         triton.cdiv(batch * compact_height * compact_width, block_nhw) * 4,
         triton.cdiv(output_channels, block_co),
     )
+    if plan is not None:
+        raise NotImplementedError(
+            "Missing VTC derivative for _conv_transpose2d_stride2_pad1_3x3_kernel"
+        )
     _conv_transpose2d_stride2_pad1_3x3_kernel[grid](
         input,
         weight,
@@ -1689,6 +1715,8 @@ def _conv_transpose2d_direct(
     dilation_w,
     output_padding_h,
     output_padding_w,
+    *,
+    plan=None,
 ):
     batch, input_channels, input_height, input_width = input.shape
     _, output_channels, weight_height, weight_width = weight.shape
@@ -1731,6 +1759,10 @@ def _conv_transpose2d_direct(
         triton.cdiv(output_channels, block_co),
         n_subgrids,
     )
+    if plan is not None:
+        raise NotImplementedError(
+            "Missing VTC derivative for _conv_transpose2d_direct_kernel"
+        )
     _conv_transpose2d_direct_kernel[grid](
         input,
         weight,
@@ -1772,6 +1804,8 @@ def _conv_transpose2d_general(
     output_padding_h,
     output_padding_w,
     groups,
+    *,
+    plan=None,
 ):
     return _conv_transpose2d_residue(
         input,
@@ -1786,6 +1820,7 @@ def _conv_transpose2d_general(
         output_padding_h,
         output_padding_w,
         groups,
+        plan=plan,
     )
 
 
@@ -1802,6 +1837,8 @@ def _conv_transpose2d_residue(
     output_padding_h,
     output_padding_w,
     groups,
+    *,
+    plan=None,
 ):
     batch, input_channels, input_height, input_width = input.shape
     _, output_channels_per_group, weight_height, weight_width = weight.shape
@@ -1854,6 +1891,10 @@ def _conv_transpose2d_residue(
                     triton.cdiv(batch * compact_height * compact_width, block_nhw),
                     groups * co_blocks_per_group,
                 )
+                if plan is not None:
+                    raise NotImplementedError(
+                        "Missing VTC derivative for _conv_transpose2d_residue_static_kernel"
+                    )
                 _conv_transpose2d_residue_static_kernel[grid](
                     input,
                     weight,
@@ -1935,6 +1976,10 @@ def _conv_transpose2d_residue(
         groups * n_subgrids,
     )
     bias_pointer = bias if bias is not None else input
+    if plan is not None:
+        raise NotImplementedError(
+            "Missing VTC derivative for _conv_transpose2d_residue_kernel"
+        )
     _conv_transpose2d_residue_kernel[grid](
         input,
         weight,
