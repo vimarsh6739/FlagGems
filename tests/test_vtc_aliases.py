@@ -1,0 +1,65 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Exact knees, shared parameters, signed zeros and nonuniform seeds."""
+
+from importlib import import_module
+
+import pytest
+import torch
+
+import flag_gems
+
+
+def sample(*shape, dtype=torch.float32):
+    torch.manual_seed(123)
+    x = torch.randn(*shape, device=flag_gems.device, dtype=dtype)
+    x.view(-1)[:9] = x.new_tensor([-4.0, -0.5, -0.0, 0.0, 0.5, 1.0, 5.0, 6.0, 7.0])
+    return x
+
+
+def check(xs, y, oracle, reverse):
+    points = [x.detach().cpu().double().requires_grad_() for x in xs]
+    expected = oracle(*points)
+    g = torch.randn_like(y)
+    orig = [x.clone() for x in (*xs, y, g)]
+    eps = (
+        2e-3
+        if xs[0].dtype == torch.float16
+        else (8e-3 if xs[0].dtype == torch.bfloat16 else 3e-6)
+    )
+
+    def close(got, want):
+        diff = got.cpu().double() - want.detach()
+        assert diff.norm() <= want.norm() * eps
+        assert diff.abs().max() <= want.abs().max() * max(1.0e-5, 2.5 * eps)
+
+    close(y, expected)
+    gold = torch.autograd.grad(expected, points, g.cpu().double())
+    for seed in (g, torch.zeros_like(g), g):
+        actual = reverse(seed)
+        actual = actual if isinstance(actual, tuple) else (actual,)
+        assert len(gold) == len(actual)
+        for got, want in zip(actual, gold):
+            close(got, want if seed is g else torch.zeros_like(want))
+        assert all(torch.equal(a, b) for a, b in zip((*xs, y, g), orig))
+    return g, gold
+
+
+@pytest.mark.negative
+def test_vtc_negative():
+    m = import_module("flag_gems.ops.negative")
+    x = sample(23, 53)
+    y = m.negative(x)
+    check((x,), y, torch.neg, lambda g: m.primal_vjp(g, x))

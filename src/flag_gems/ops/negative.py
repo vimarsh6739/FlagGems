@@ -66,3 +66,9 @@ def negative(x: torch.Tensor):
 def negative_out(x: torch.Tensor, out: torch.Tensor):
     _launch_negative(x, out)
     return out
+
+
+def primal_vjp(grad, x):
+    from flag_gems.utils.vtc_experimental import unary_vjp
+
+    return unary_vjp(negative_kernel, grad, x)
