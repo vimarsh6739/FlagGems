@@ -859,3 +859,22 @@ def cumprod_rows_vjp(grad, x, y):
         block,
         num_warps=8 if block > 2048 else 4,
     )
+
+
+def cumprod_flat_vjp(grad, x, y):
+    """The single-part scan has a dead scalar total. Keep it passive."""
+    n = x.numel()
+    if n > CUDA_SMALL_SCAN_LIMIT:
+        raise NotImplementedError("Expected a single scan partition")
+    part = torch.empty((1,), device=x.device, dtype=_get_compute_dtype(y.dtype))
+    return _product_scan_vjp(
+        scan_part_product_kernel.jit_function,
+        (1,),
+        x,
+        y,
+        grad,
+        vtc.Const(part),
+        n,
+        1,
+        _scan_block_size(max(1, n)),
+    )

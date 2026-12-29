@@ -277,3 +277,32 @@ def test_vtc_cumprod_rows():
         got = mod.cumprod_rows_vjp(g, x, y)
         torch.testing.assert_close(got.cpu(), want, rtol=6e-6, atol=3e-6)
         assert torch.equal(seed, old) and torch.equal(before, x)
+
+
+def test_vtc_cumprod_flat():
+    import importlib
+
+    mod = importlib.import_module("flag_gems.ops.cumprod")
+    torch.manual_seed(639)
+    x = torch.randn((127,), device=flag_gems.device)
+    x = 1 + 0.025 * x
+    x.select(0, 4).mul_(-1)
+    x.select(0, 10).zero_()
+    x.select(0, 15).zero_()
+    before = x.clone()
+    y = torch.empty(x.shape, device=x.device, dtype=x.dtype)
+    mod.scan_then_fan_col(x, y, x.numel(), x.dtype)
+    a = x.detach().cpu().double().requires_grad_()
+    ref = a.cumprod(0)
+    torch.testing.assert_close(y.cpu(), ref.float(), rtol=5e-6, atol=3e-6)
+    seed = torch.randn_like(y)
+    old = seed.clone()
+    expected = torch.autograd.grad(ref, a, seed.cpu().double())[0].float()
+    for g, want in (
+        (seed, expected),
+        (torch.zeros_like(seed), torch.zeros_like(expected)),
+        (seed, expected),
+    ):
+        got = mod.cumprod_flat_vjp(g, x, y)
+        torch.testing.assert_close(got.cpu(), want, rtol=6e-6, atol=3e-6)
+        assert torch.equal(seed, old) and torch.equal(before, x)
