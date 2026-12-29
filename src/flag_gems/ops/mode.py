@@ -18,12 +18,14 @@ from collections import namedtuple
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.ops.sort import convert_to_uint_preverse_order
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.vtc import pack_operand
 
 logger = logging.getLogger(__name__)
 _ASCEND_MAX_PROGRAMS = 65535
@@ -323,6 +325,8 @@ def _mode_sort(inp, dim=-1, descending=False):
 )
 @triton.jit
 def mode_kernel(
+    point,
+    inner,
     sorted_inp,
     sorted_indices,
     out_value,
@@ -331,46 +335,54 @@ def mode_kernel(
     N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    REUSE_POSITION: tl.constexpr = False,
 ):
     pid_m = tle.program_id(0)
     m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     mask_m = m_offset < M
 
     # Load first element
-    n0 = tl.arange(0, 1)
-    offset0 = m_offset[:, None] * N + n0[None, :]
-    mask0 = mask_m[:, None] & (n0[None, :] < N)
-    val0 = tl.load(sorted_inp + offset0, mask=mask0)
-    idx0 = tl.load(sorted_indices + offset0, mask=mask0)
+    if REUSE_POSITION:
+        best_index = tl.load(out_index + m_offset, mask=mask_m, other=0)
+    else:
+        n0 = tl.arange(0, 1)
+        offset0 = m_offset[:, None] * N + n0[None, :]
+        mask0 = mask_m[:, None] & (n0[None, :] < N)
+        val0 = tl.load(sorted_inp + offset0, mask=mask0)
+        idx0 = tl.load(sorted_indices + offset0, mask=mask0)
 
-    # Squeeze the n-dimension (size 1)
-    cur_value = val0.reshape([BLOCK_M])
-    cur_index = idx0.reshape([BLOCK_M])
-    cur_count = tl.full([BLOCK_M], 1, dtype=tl.int64)
-    best_value = cur_value
-    best_index = cur_index
-    best_count = tl.full([BLOCK_M], 1, dtype=tl.int64)
+        # Squeeze the n-dimension (size 1)
+        cur_value = val0.reshape([BLOCK_M])
+        cur_index = idx0.reshape([BLOCK_M])
+        cur_count = tl.full([BLOCK_M], 1, dtype=tl.int64)
+        best_index = cur_index
+        best_count = tl.full([BLOCK_M], 1, dtype=tl.int64)
 
-    # Scan remaining elements one by one
-    for i in range(1, N):
-        ni = tl.full([1], i, dtype=tl.int32)
-        offset_i = m_offset[:, None] * N + ni[None, :]
-        mask_i = mask_m[:, None] & (ni[None, :] < N)
-        val_i = tl.load(sorted_inp + offset_i, mask=mask_i).reshape([BLOCK_M])
-        idx_i = tl.load(sorted_indices + offset_i, mask=mask_i).reshape([BLOCK_M])
+        # Scan remaining elements one by one
+        for i in range(1, N):
+            ni = tl.full([1], i, dtype=tl.int32)
+            offset_i = m_offset[:, None] * N + ni[None, :]
+            mask_i = mask_m[:, None] & (ni[None, :] < N)
+            val_i = tl.load(sorted_inp + offset_i, mask=mask_i).reshape([BLOCK_M])
+            idx_i = tl.load(sorted_indices + offset_i, mask=mask_i).reshape([BLOCK_M])
 
-        same = val_i == cur_value
-        cur_count = tl.where(same, cur_count + 1, tl.full([BLOCK_M], 1, dtype=tl.int64))
-        cur_value = tl.where(same, cur_value, val_i)
-        cur_index = idx_i  # Always track the latest index in the run
+            same = val_i == cur_value
+            cur_count = tl.where(
+                same, cur_count + 1, tl.full([BLOCK_M], 1, dtype=tl.int64)
+            )
+            cur_value = tl.where(same, cur_value, val_i)
+            cur_index = idx_i  # Always track the latest index in the run
 
-        better = cur_count > best_count
-        best_count = tl.where(better, cur_count, best_count)
-        best_value = tl.where(better, cur_value, best_value)
-        best_index = tl.where(better, cur_index, best_index)
+            better = cur_count > best_count
+            best_count = tl.where(better, cur_count, best_count)
+            best_index = tl.where(better, cur_index, best_index)
 
-    tl.store(out_value + m_offset, best_value, mask=mask_m)
-    tl.store(out_index + m_offset, best_index, mask=mask_m)
+        tl.store(out_index + m_offset, best_index, mask=mask_m)
+    # Preserve the discrete radix sort and count. Use the sample at
+    # the public position, even if a run has several equal members.
+    offset = (m_offset // inner * N + best_index) * inner + m_offset % inner
+    selected = tl.load(point + offset, mask=mask_m, other=0)
+    tl.store(out_value + m_offset, selected, mask=mask_m)
 
 
 @libentry()
@@ -448,6 +460,10 @@ def mode(inp, dim=-1, keepdim=False):
     if torch.is_grad_enabled() and inp.requires_grad:
         values, indices = ModeFunction.apply(inp, dim, keepdim)
         return namedtuple("mode", ["values", "indices"])(values, indices)
+    return _mode(inp, dim, keepdim, None)
+
+
+def _mode(inp, dim, keepdim, ctx):
     if (
         inp.dtype in (torch.int8, torch.uint8)
         and inp.shape[dim] > 0
@@ -478,7 +494,19 @@ def mode(inp, dim=-1, keepdim=False):
 
     grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
     with torch_device_fn.device(inp.device):
-        mode_kernel[grid](sorted_flat, indices_flat, out_value, out_index, M, N)
+        _, _, inner = _mode_backward_geometry(shape, dim)
+        _, meta = mode_kernel[grid](
+            inp.contiguous(),
+            inner,
+            sorted_flat,
+            indices_flat,
+            out_value,
+            out_index,
+            M,
+            N,
+        )
+        if ctx is not None:
+            ctx.meta = meta
 
     out_shape = list(shape)
     out_shape[dim] = 1
@@ -505,124 +533,6 @@ def mode(inp, dim=-1, keepdim=False):
 # element gets zero. ``indices`` is an integer output, so it carries no
 # gradient of its own; nothing else from the forward is needed.
 #
-# The kernels below write that same slab in one pass instead of materializing a
-# zero-filled buffer and scattering into it. The closed form is first-order
-# only, like ATen's helper: the result is a ``where``-style selection whose
-# mask follows an integer index, so ``create_graph=True`` still yields a tensor
-# without a graph.
-
-
-@libentry()
-@triton.jit
-def mode_backward_lastdim_kernel(
-    grad_ptr,
-    index_ptr,
-    out_ptr,
-    N,
-    tiles,
-    BLOCK: tl.constexpr,
-):
-    """Write the gradient slab for a reduction over the innermost dimension.
-
-    Program ``(o, pid)`` owns the ``BLOCK``-wide slice ``[pid*BLOCK,
-    pid*BLOCK+BLOCK)`` of row ``o`` of the flattened ``(outer, N)`` view. Row
-    ``o`` receives ``grad[o]`` exactly at ``index[o]`` and zeros elsewhere, so
-    the whole slab is produced in a single pass. ``o`` is the first grid axis
-    because the row count easily exceeds the 65535 limit of a CUDA y dimension.
-    """
-    pid = tle.program_id(0)
-    row = pid // tiles
-    tile = pid % tiles
-    offsets = tile.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = offsets < N
-    grad = tl.load(grad_ptr + row)
-    index = tl.load(index_ptr + row)
-    value = tl.where(offsets == index, grad, tl.zeros_like(grad))
-    tl.store(out_ptr + row.to(tl.int64) * N + offsets, value, mask=mask)
-
-
-@libentry()
-@triton.jit
-def mode_backward_lastdim_even_kernel(
-    grad_ptr,
-    index_ptr,
-    out_ptr,
-    N,
-    tiles,
-    BLOCK: tl.constexpr,
-):
-    """Same writer, specialised for a reduction axis that ``BLOCK`` divides.
-
-    Then ``offset < N`` holds for every launched program, so the compare, the
-    store predicate and the wide column index all disappear: the fast path is
-    load-load-select-store. The caller only selects this kernel when
-    ``reduction % BLOCK == 0``, so every program writes exactly ``BLOCK`` live
-    elements and the whole slab is still covered.
-    """
-    pid = tle.program_id(0)
-    row = pid // tiles
-    tile = pid % tiles
-    offsets = tile.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    grad = tl.load(grad_ptr + row)
-    index = tl.load(index_ptr + row)
-    value = tl.where(offsets == index, grad, tl.zeros_like(grad))
-    tl.store(out_ptr + row.to(tl.int64) * N + offsets, value)
-
-
-@libentry()
-@triton.jit
-def mode_backward_tile_kernel(
-    grad_ptr,
-    index_ptr,
-    out_ptr,
-    reduction,
-    inner,
-    chunk,
-    tiles,
-    BJ: tl.constexpr,
-    BR: tl.constexpr,
-):
-    """Write the gradient slab when the reduced dimension is interior.
-
-    One program owns ``BJ`` columns of the ``inner`` plane and the ``chunk``
-    long slice of the reduction axis starting at ``pid_r * chunk``. The int64
-    mode index and the upstream gradient are loaded once and reused across the
-    loop, so index traffic stays at ``outer * inner`` elements instead of being
-    re-read at every reduction step. Program ``0`` is the plane index so it is
-    not limited to the 65535 entries of a CUDA y dimension.
-    """
-    pid_oj = tle.program_id(0)
-    outer = pid_oj // tiles
-    pid_j = pid_oj % tiles
-    pid_r = tle.program_id(1)
-    column = pid_j * BJ + tl.arange(0, BJ)
-    column_mask = column < inner
-    flat = outer.to(tl.int64) * inner + column
-    index = tl.load(index_ptr + flat, mask=column_mask, other=-1)
-    grad = tl.load(grad_ptr + flat, mask=column_mask, other=0.0)
-    zero = tl.zeros_like(grad)
-    base = out_ptr + outer.to(tl.int64) * (reduction * inner) + column
-    start = pid_r.to(tl.int64) * chunk
-    for offset_r in range(start, start + chunk, BR):
-        rows = offset_r.to(tl.int64) + tl.arange(0, BR)
-        row_mask = rows < reduction
-        hit = (rows[:, None] == index[None, :]) & row_mask[:, None]
-        value = tl.where(hit, grad[None, :], zero[None, :])
-        tl.store(
-            base + rows[:, None] * inner,
-            value,
-            mask=row_mask[:, None] & column_mask[None, :],
-        )
-
-
-# Column tile and reduction lanes of the interior-dimension gradient kernel.
-# The split of the reduction axis is capped so the grid stays near
-# ``_MODE_BACKWARD_PROGRAMS`` programs, which fills the device without turning a
-# large case into one program per element.
-_MODE_BACKWARD_COLUMNS = 1024
-_MODE_BACKWARD_PROGRAMS = 528
-
-
 def _mode_backward_geometry(sizes, dim):
     """Return ``(outer, reduction, inner)`` of ``dim`` in ``sizes``."""
     ndim = len(sizes)
@@ -639,67 +549,37 @@ def _mode_backward_geometry(sizes, dim):
 
 
 def mode_backward(grad, dim, indices, sizes, keepdim):
-    """Gradient of ``torch.mode(self, dim, keepdim).values`` w.r.t. ``self``.
+    return _mode_vjp(grad, dim, indices, sizes, None)
 
-    Mirrors ``aten::value_selecting_reduction_backward``, the helper ATen's
-    generated ``ModeBackward0`` calls: the values gradient is scattered onto
-    the int64 mode indices and every other element is zero. ``keepdim`` is
-    folded into the index shape, negative ``dim`` is normalized, and ties
-    follow the single index the forward selected.
-    """
-    logger.debug("GEMS MODE_BACKWARD")
-    # ``new_empty`` derives dtype and device from ``grad`` in one call.
-    out = grad.new_empty(sizes)
-    if out.numel() == 0:
-        return out
-    outer, reduction, inner = _mode_backward_geometry(sizes, dim)
-    # ``keepdim`` needs no handling: the flat (outer, reduction, inner) view of
-    # ``grad`` and ``indices`` is the same memory whether or not a size-1 dim
-    # sits at the reduced axis, so unsqueezing only cost host time.
-    # ``contiguous()`` already returns ``self`` for a contiguous tensor, so
-    # calling it unconditionally is cheaper than testing first.
-    grad = grad.contiguous()
-    index = indices.contiguous()
+
+def _mode_vjp(grad, dim, indices, sizes, meta):
+    """The selected load is linear with the forward index held fixed."""
+    outer, n, inner = _mode_backward_geometry(sizes, dim)
+    m = outer * inner
+    if not m * n:
+        return grad.new_empty(sizes)
+    if meta is None:
+        # Direct callers have only the chosen positions and the shape.
+        meta = dict(BLOCK_M=32, BLOCK_N=32)
+    grid = (triton.cdiv(m, meta["BLOCK_M"]),)
     with torch_device_fn.device(grad.device):
-        if inner == 1:
-            # Size the block by bytes rather than elements: 4 KB of output per
-            # program is the footprint the FP32 shapes already run at, and the
-            # 2-byte dtypes need twice the elements to reach it. The block
-            # never exceeds the reduction, so a short reduction keeps its own
-            # power-of-two size and every launch stays exact.
-            block = 4096 // out.element_size()
-            if block > reduction:
-                block = 1 << (reduction - 1).bit_length()
-            tiles = triton.cdiv(reduction, block)
-            grid = (outer * tiles,)
-            if reduction % block == 0:
-                mode_backward_lastdim_even_kernel[grid](
-                    grad, index, out, reduction, tiles, block
-                )
-            else:
-                mode_backward_lastdim_kernel[grid](
-                    grad, index, out, reduction, tiles, block
-                )
-        else:
-            columns = min(_MODE_BACKWARD_COLUMNS, triton.next_power_of_2(inner))
-            lanes = max(1, _MODE_BACKWARD_COLUMNS // columns)
-            tiles = triton.cdiv(inner, columns)
-            budget = max(1, _MODE_BACKWARD_PROGRAMS // (tiles * outer))
-            splits = min(triton.cdiv(reduction, lanes), budget)
-            chunk = triton.cdiv(reduction, splits)
-            splits = triton.cdiv(reduction, chunk)
-            mode_backward_tile_kernel[(outer * tiles, splits)](
-                grad,
-                index,
-                out,
-                reduction,
-                inner,
-                chunk,
-                tiles,
-                columns,
-                lanes,
-            )
-    return out
+        point = grad.new_zeros(sizes)
+        dx = torch.zeros_like(point)
+        pullback = vtc.autodiff(
+            mode_kernel.jit_function, fast_math=True, zeroed_grad_args=("point",)
+        )
+        pullback[grid](
+            vtc.Duplicated(point, dx),
+            inner,
+            None,
+            None,
+            vtc.DuplicatedNoNeed.from_seed(pack_operand(grad)),
+            vtc.Const(pack_operand(indices)),
+            m,
+            n,
+            **{**meta, "REUSE_POSITION": True},
+        )
+        return dx
 
 
 class ModeFunction(torch.autograd.Function):
@@ -713,10 +593,9 @@ class ModeFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, inp, dim, keepdim):
-        values, indices = mode(inp, dim=dim, keepdim=keepdim)
+        values, indices = _mode(inp, dim, keepdim, ctx)
         ctx.save_for_backward(indices)
         ctx.dim = dim
-        ctx.keepdim = keepdim
         ctx.sizes = tuple(inp.shape)
         ctx.mark_non_differentiable(indices)
         return values, indices
@@ -727,7 +606,7 @@ class ModeFunction(torch.autograd.Function):
             return None, None, None
         (indices,) = ctx.saved_tensors
         return (
-            mode_backward(grad_values, ctx.dim, indices, ctx.sizes, ctx.keepdim),
+            _mode_vjp(grad_values, ctx.dim, indices, ctx.sizes, ctx.meta),
             None,
             None,
         )

@@ -509,3 +509,30 @@ def test_mode_backward_large_tile_grid():
     out = flag_gems.mode_backward(grad, 0, indices, list(sizes), False)
     assert out.shape == sizes
     utils.gems_assert_close(out[0], utils.to_reference(grad), torch.float16)
+
+
+@pytest.mark.mode_backward
+@pytest.mark.parametrize("shape,dim", [((37, 31), -1), ((19, 64), 1), ((3, 39, 11), 1)])
+def test_vtc_mode(shape, dim):
+    # A run of equal values must select the last occurrence, not
+    # the first element used by the counting loop to identify the run.
+    x = torch.randint(-3, 4, shape, device=flag_gems.device).float().requires_grad_()
+    original = x.detach().clone()
+    y, i = flag_gems.mode(x, dim, True)
+    r = x.detach().cpu().double().requires_grad_()
+    modal = r.detach().mode(dim, True).values
+    # CPU mode breaks ties after an unstable sort. FlagGems selects
+    # the rightmost original occurrence of the smallest modal value.
+    ind = shape[dim] - 1 - r.detach().eq(modal).flip(dim).long().argmax(dim, True)
+    val = r.gather(dim, ind)
+    assert torch.equal(y.cpu(), val.float())
+    assert torch.equal(i.cpu(), ind)
+    seed = torch.randn_like(y)
+    for g in (seed, torch.zeros_like(seed), -seed, seed):
+        before = g.clone()
+        (dx,) = torch.autograd.grad(y, x, g, retain_graph=True)
+        (ref,) = torch.autograd.grad(val, r, g.cpu().double(), retain_graph=True)
+        assert torch.equal(dx.cpu(), ref.float())
+        assert torch.equal(g, before)
+        assert torch.equal(x, original)
+        assert torch.equal(i.cpu(), ind)
