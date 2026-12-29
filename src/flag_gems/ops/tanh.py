@@ -20,6 +20,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.vtc import saved_pointwise_vjp
 
 pow = tl_extra_shim.pow
 _tanh = tl_extra_shim.tanh
@@ -76,3 +77,8 @@ def tanh_(A):
     logger.debug("GEMS TANH_")
     out = tanh_kernel(A, out0=A)
     return out
+
+
+def tanh_primal_vjp(grad_output, x, result):
+    """Differentiate tanh_kernel given its actual input and saved result."""
+    return saved_pointwise_vjp(tanh_kernel, grad_output, x, result)
