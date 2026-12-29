@@ -402,7 +402,7 @@ def test_xlogy_backward_keeps_cpu_autograd():
 
 
 @pytest.mark.xlogy_backward
-@pytest.mark.parametrize("form", ["tt", "ts"])
+@pytest.mark.parametrize("form", ["tt", "ts", "st"])
 def test_vtc_xlogy(form):
     x = torch.linspace(-1.0, 1.0, 129, device=flag_gems.device)
     y = torch.linspace(0.125, 2.0, 129, device=x.device)

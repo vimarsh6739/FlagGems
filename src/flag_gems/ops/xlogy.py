@@ -82,10 +82,15 @@ def xlogy_func_tensor_scalar(x, y, inactive_x, weight, REVERSE: tl.constexpr):
     return _xlogy_compute(x, y, inactive_x, weight, REVERSE)
 
 
-@pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
+@_binary
+@pointwise_dynamic(
+    is_tensor=[False, True, False, True, False],
+    dtypes=[None, None, None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "INT_TO_FLOAT")],
+)
 @triton.jit
-def xlogy_func_scalar_tensor(x, y):
-    return _xlogy_compute(x, y, x, x, False)
+def xlogy_func_scalar_tensor(x, y, inactive_x, weight, REVERSE: tl.constexpr):
+    return _xlogy_compute(x, y, inactive_x, weight, REVERSE)
 
 
 def _reverse(fn, grad, x, y, needs):
@@ -190,6 +195,8 @@ def xlogy_tensor_scalar_out(self, other, out):
 
 def xlogy_scalar_tensor(self, other):
     logger.debug("GEMS XLOGY_SCALAR_TENSOR")
+    if torch.is_grad_enabled() and other.requires_grad:
+        return _Xlogy.apply(xlogy_func_scalar_tensor, self, other)
     return xlogy_func_scalar_tensor(self, other)
 
 
