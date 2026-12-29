@@ -94,3 +94,27 @@ def test_cummin_with_nan(shape, dtype, nan_ratio):
         res_out[0], ref_out.values, dtype, reduce_dim=shape[dim], equal_nan=True
     )
     utils.gems_assert_equal(res_out[1], ref_out.indices)
+
+
+@pytest.mark.cummin
+@pytest.mark.parametrize("shape,dim", [((313,), 0), ((1027,), 0)])
+def test_vtc_cummin(shape, dim):
+    from flag_gems.ops.cummin import cummin_backward_vtc
+
+    # Duplicate values, repeated selections, and an incomplete tile.
+    x = torch.randn(shape, device=flag_gems.device).round()
+    y, i = flag_gems.cummin(x, dim)
+    ref = x.cpu().double().requires_grad_()
+    expected, order = ref.cummin(dim)
+    assert torch.equal(y.cpu(), expected.float())
+    assert torch.equal(i.cpu(), order)
+    g = torch.randn_like(y)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        before = seed.clone()
+        actual = cummin_backward_vtc(seed, x, i, dim)
+        (want,) = torch.autograd.grad(
+            expected, ref, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(actual.cpu(), want.float(), atol=3e-6, rtol=3e-6)
+        assert torch.equal(seed, before)
+        assert torch.equal(i.cpu(), order)
