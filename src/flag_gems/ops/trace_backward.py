@@ -16,10 +16,10 @@ import logging
 
 import torch
 import triton
-import triton.language as tl
+import vtc
 
+from flag_gems.ops.trace import trace_kernel
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
@@ -27,24 +27,9 @@ logger = logging.getLogger(__name__)
 _LEGACY_TRACE_BACKWARD = tuple(map(int, torch.__version__.split(".")[:2])) < (2, 12)
 
 
-@libentry()
-@triton.jit
-def trace_backward_kernel(
-    grad_ptr,
-    out_ptr,
-    num_diag,
-    diag_stride,
-    BLOCK_SIZE: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < num_diag
-
-    grad = tl.load(grad_ptr).to(out_ptr.type.element_ty)
-
-    # out has been pre-filled with zeros; only the diagonal entries are written.
-    diag_offsets = offsets * diag_stride
-    tl.store(out_ptr + diag_offsets, grad, mask=mask)
+_trace_reverse = vtc.autodiff(
+    trace_kernel.jit_function, fast_math=True, zeroed_grad_args=("inp_ptr",)
+)
 
 
 def trace_backward(grad, sizes):
@@ -74,16 +59,17 @@ def trace_backward(grad, sizes):
     # Older ATen used arange(0, numel, diag_stride), including wrapped rows.
     num_diag = triton.cdiv(numel, diag_stride) if _LEGACY_TRACE_BACKWARD else min(N, M)
 
-    BLOCK_SIZE = 1024
-    grid = (triton.cdiv(num_diag, BLOCK_SIZE),)
-
+    # The ATen backward schema only carries the sizes. Trace is linear, so
+    # evaluating at the origin gives the exact pullback without a saved input.
+    point = torch.zeros_like(out)
+    block = min(1024, triton.next_power_of_2(num_diag))
     with torch_device_fn.device(grad.device):
-        trace_backward_kernel[grid](
-            grad,
-            out,
+        _trace_reverse[(1,)](
+            vtc.Duplicated(point, out),
+            vtc.DuplicatedNoNeed.from_seed(grad),
             num_diag,
-            diag_stride,
-            BLOCK_SIZE=BLOCK_SIZE,
+            M,
+            1,
+            BLOCK_SIZE=block,
         )
-
     return out
