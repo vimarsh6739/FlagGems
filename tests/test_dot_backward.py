@@ -201,3 +201,24 @@ def test_dot_backward_use_gems_entry():
     utils.gems_assert_close(fwd, utils.to_reference(expected_fwd), torch.float32)
     utils.gems_assert_close(res_grad_x, utils.to_reference(ref_grad_x), torch.float32)
     utils.gems_assert_close(res_grad_y, utils.to_reference(ref_grad_y), torch.float32)
+
+
+@pytest.mark.dot_backward
+@pytest.mark.parametrize("n", [4095])
+def test_dot_strided_vjp(n):
+    x, y = (
+        torch.randn(n, 2, device=flag_gems.device)[:, 0].requires_grad_()
+        for _ in range(2)
+    )
+    ref_x, ref_y = (t.detach().cpu().double().requires_grad_() for t in (x, y))
+    out = flag_gems.dot(x, y)
+    target = torch.dot(ref_x, ref_y)
+    torch.testing.assert_close(out.cpu(), target.float(), atol=2e-5, rtol=3e-6)
+    for c in (0.75, 0.0, -1.25):
+        seed = torch.full_like(out, c)
+        actual = torch.autograd.grad(out, (x, y), seed, retain_graph=True)
+        grads = torch.autograd.grad(
+            target, (ref_x, ref_y), seed.cpu().double(), retain_graph=True
+        )
+        for got, expected in zip(actual, grads):
+            torch.testing.assert_close(got.cpu(), expected.float())

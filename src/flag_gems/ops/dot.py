@@ -28,15 +28,22 @@ logger = logging.getLogger(__name__)
 
 @libentry()
 @triton.jit
-def dot_kernel(x_ptr, y_ptr, out_ptr, N, BLOCK_SIZE: tl.constexpr):
+def dot_kernel(
+    x_ptr,
+    y_ptr,
+    out_ptr,
+    N,
+    BLOCK_SIZE: tl.constexpr,
+    OPMATH: tl.constexpr = tl.float32,
+):
     pid = ext.program_id(0)
     block_start = pid * BLOCK_SIZE
 
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
 
     mask = offsets < N
-    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-    y = tl.load(y_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(OPMATH)
+    y = tl.load(y_ptr + offsets, mask=mask, other=0.0).to(OPMATH)
 
     sum = tl.sum(x * y)
     tl.store(out_ptr, sum)
@@ -75,6 +82,8 @@ def _dot_impl(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     ``DotFunction.forward`` calls this directly so the autograd wrapper does
     not re-enter itself.
     """
+    # The kernels use unit strides, including in the pullback.
+    x, y = x.contiguous(), y.contiguous()
     N = x.shape[0]
 
     # Only when N is less than TRITON_MAX_TENSOR_NUMEL can it be processed with a single kernel,
