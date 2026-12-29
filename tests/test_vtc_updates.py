@@ -129,3 +129,14 @@ def _check(name, dtype, broadcast=False):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_addr_inplace(dtype):
     _check("addr", dtype)
+
+
+@pytest.mark.hypot_
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_hypot_inplace(dtype):
+    _check("hypot", dtype)
+
+
+@pytest.mark.hypot_
+def test_vtc_hypot_inplace_broadcast():
+    _check("hypot", torch.float32, True)

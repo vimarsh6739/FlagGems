@@ -19,6 +19,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 
@@ -75,3 +76,42 @@ def hypot_(self: torch.Tensor, other):
         self.copy_(out_buf)
 
     return self
+
+
+def inplace_vjp(grad, x, y, result, *, needs=(True, True)):
+    """Use the overwritten result and independent pre-overwrite data."""
+    from flag_gems.ops.sum_to_size import sum_to_size
+
+    if grad.shape != x.shape or result.shape != x.shape or len(needs) != 2:
+        raise ValueError("Expected two activities and matching result and seed")
+    if not all(t.dtype == x.dtype and t.device == x.device for t in (grad, y, result)):
+        raise ValueError("Expected matching floating point operands")
+    points = (x.resolve_neg().contiguous(), y.resolve_neg().expand_as(x).contiguous())
+    shadows = [
+        torch.zeros_like(t) if active else None for t, active in zip(points, needs)
+    ]
+    if x.numel() and any(needs):
+        bound = [
+            vtc.Duplicated(t, dx) if dx is not None else vtc.Const(t)
+            for t, dx in zip(points, shadows)
+        ]
+        names = tuple(key for key, active in zip(("x_ptr", "y_ptr"), needs) if active)
+        with torch_device_fn.device(x.device):
+            reverse = vtc.autodiff(
+                _hypot_inplace_kernel,
+                fast_math=True,
+                zeroed_grad_args=names,
+                saved_output_args=("out_ptr",),
+            )
+            reverse[(triton.cdiv(x.numel(), 1024),)](
+                *bound,
+                vtc.Duplicated(
+                    result.contiguous(),
+                    grad.resolve_neg().clone(memory_format=torch.contiguous_format),
+                ),
+                x.numel(),
+                BLOCK_SIZE=1024,
+            )
+    if shadows[1] is not None and y.shape != x.shape:
+        shadows[1] = sum_to_size(shadows[1], y.shape)
+    return tuple(shadows)
