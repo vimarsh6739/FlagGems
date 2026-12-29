@@ -38,6 +38,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops.conj_physical_ import conj_physical_
 from flag_gems.ops.copy import copy_
@@ -320,3 +321,57 @@ def reshape_as(self: torch.Tensor, other: torch.Tensor) -> torch.Tensor:
     out = torch.empty(target_shape, dtype=self.dtype, device=self.device)
     _copy_logical(self, out.view(self.shape))
     return out
+
+
+class _TileReshapeVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, target):
+        out = reshape_as(x, target)
+        plan = _tile_plan(x, out.view(x.shape)) if out.is_contiguous() else None
+        if plan is None:
+            raise NotImplementedError("Expected the transposed tile path")
+        ctx.layout = (tuple(x.shape), x.stride(), plan)
+        return out
+
+    @staticmethod
+    def backward(ctx, seed):
+        shape, stride, plan = ctx.layout
+        m, n, batch = plan[:3]
+        bm, bn = _TILE_BY_ELEMENT_SIZE.get(seed.element_size(), _DEFAULT_TILE)
+        grid = (triton.cdiv(m, bm), triton.cdiv(n, bn), batch)
+
+        # The transpose kernel expects the original physical strides
+        # on both the source and its shadow. Only metadata was retained.
+        def allocate():
+            return torch.empty_strided(
+                shape, stride, device=seed.device, dtype=seed.dtype
+            ).zero_()
+
+        point, dx = allocate(), allocate()
+        reverse = vtc.autodiff(
+            _tile_copy_kernel, fast_math=True, zeroed_grad_args=("src_ptr",)
+        )
+        with torch_device_fn.device(seed.device):
+            reverse[grid](
+                vtc.Duplicated(point, dx),
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                *plan,
+                bm,
+                bn,
+                num_warps=_TILE_NUM_WARPS,
+            )
+        return dx, None
+
+
+def reshape_as_vtc(self, other):
+    """VTC entry for the tiled, materializing reshape."""
+    if (
+        not self.is_floating_point()
+        or self.is_neg()
+        or not torch.ops.aten.is_non_overlapping_and_dense(self)
+        or computeStride(self.shape, self.stride(), tuple(other.shape)) is not None
+    ):
+        raise NotImplementedError(
+            "Expected a dense transposed source and a materialized target"
+        )
+    return _TileReshapeVTC.apply(self, other)

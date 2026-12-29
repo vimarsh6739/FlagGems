@@ -395,3 +395,30 @@ def test_reshape_as_tile_plan_rejects_inexpressible(dtype):
         )
         is None
     )
+
+
+@pytest.mark.parametrize("shape", [(53, 97), (3, 7, 51)])
+def test_vtc_reshape_as(shape):
+    import flag_gems
+    from flag_gems.ops.reshape_as import reshape_as_vtc
+
+    torch.manual_seed(921)
+    x = torch.randn(shape, device=flag_gems.device).transpose(-1, -2).requires_grad_()
+    original = x.detach().clone()
+    target = torch.empty(*shape[:-2], shape[-2] * shape[-1], device=x.device)
+    y = reshape_as_vtc(x, target)
+    a = original.cpu().double().requires_grad_()
+    ref = a.reshape(target.shape)
+    torch.testing.assert_close(y.cpu(), ref.float(), atol=0, rtol=0)
+    seed = torch.randn_like(y)
+    old = seed.clone()
+    (want,) = torch.autograd.grad(ref, a, seed.cpu().double())
+    for g in (seed, torch.zeros_like(seed), seed):
+        (dx,) = torch.autograd.grad(y, x, g, retain_graph=True)
+        torch.testing.assert_close(
+            dx.cpu(),
+            want.float() if g is seed else torch.zeros_like(want, dtype=x.dtype),
+            rtol=0,
+            atol=0,
+        )
+    assert torch.equal(x, original) and torch.equal(old, seed)
