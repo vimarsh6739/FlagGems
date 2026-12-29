@@ -807,3 +807,30 @@ def test_registered_scatter_reduce_gradient():
         )
     for got, want in zip(actual, expected):
         utils.gems_assert_equal(got, utils.to_reference(want))
+
+
+@pytest.mark.scatter_reduce_backward
+@pytest.mark.parametrize("include", [True, False])
+@pytest.mark.parametrize("reduce", ["sum", "prod", "mean", "amax", "amin"])
+@pytest.mark.parametrize("values", [(1.25, -0.5), (1.5, 1.5)])
+def test_vtc_scalar_scatter_reduce(include, reduce, values):
+    from flag_gems.ops.scatter_reduce import scatter_reduce_vtc
+
+    a, b = (
+        torch.tensor(v, device=flag_gems.device, requires_grad=True) for v in values
+    )
+    i = torch.tensor(0, device=a.device)
+    if not include and reduce in ("amin", "amax"):
+        with pytest.raises(NotImplementedError, match="tie convention"):
+            scatter_reduce_vtc(a, 0, i, b, reduce, include_self=include)
+        return
+    y = scatter_reduce_vtc(a, 0, i, b, reduce, include_self=include)
+    x, s = (t.detach().cpu().double().requires_grad_() for t in (a, b))
+    ref = x.scatter_reduce(0, i.cpu(), s, reduce, include_self=include)
+    assert torch.equal(y.cpu(), ref.float())
+    for v in (-3.5, 0.0, 1.75):
+        g = y.new_tensor(v)
+        dx = torch.autograd.grad(y, (a, b), g, retain_graph=True)
+        want = torch.autograd.grad(ref, (x, s), g.cpu().double(), retain_graph=True)
+        assert all(torch.equal(d.cpu(), w.float()) for d, w in zip(dx, want))
+        assert g.item() == v

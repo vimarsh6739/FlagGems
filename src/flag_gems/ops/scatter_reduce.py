@@ -20,6 +20,7 @@ from functools import partial
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 import flag_gems
 from flag_gems.runtime import torch_device_fn
@@ -32,6 +33,7 @@ from flag_gems.utils.index_autograd import (
 from flag_gems.utils.indexing import contiguous_strides
 from flag_gems.utils.kernel_utils import PreparedLaunch as Launch
 from flag_gems.utils.kernel_utils import strided_offset as offset
+from flag_gems.utils.vtc import pack_operand
 
 
 def scalar_to_vector(tensor):
@@ -79,6 +81,13 @@ def _scalar_reduce_kernel(
         value = tl.where((x != x) | (src != src), float("nan"), tl.minimum(x, src))
     # Invalid indices must not overwrite the original destination even
     # when device assertions are disabled by the backend.
+    if INCLUDE and (REDUCE == "amin" or REDUCE == "amax"):
+        # At an exact tie the midpoint is also the extremum. This
+        # represents the symmetric choice without ordering the inputs.
+        midpoint = tl.where(
+            tl.abs(x) == float("inf"), 0.5 * x + 0.5 * src, x + (src - x) * 0.5
+        )
+        value = tl.where(x == src, midpoint, value)
     tl.store(Y + lane, tl.where(index == 0, value, x), live)
 
 
@@ -3212,7 +3221,80 @@ def _scatter_reduce_forward_impl(
     return out.to(inp.dtype)
 
 
+class _ScatterReduceVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, index, src, dim, reduce, include, route):
+        ctx.options = (dim, reduce, include, route)
+        ctx.save_for_backward(x, index, src)
+        if route == "scalar":
+            y = scalar_reduce_forward(
+                scalar_to_vector(x),
+                dim,
+                scalar_to_vector(index),
+                scalar_to_vector(src),
+                reduce,
+                include_self=include,
+            )
+            return restore_scalar_layout(y, x)
+
+        raise NotImplementedError(route)
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, index, src = ctx.saved_tensors
+        dim, reduce, include, route = ctx.options
+        nx, _, ns = ctx.needs_input_grad[:3]
+        if ns and (index.ndim == 0 and src.ndim == 1):
+            raise RuntimeError(
+                "scatter backward requires compatible index and src shapes"
+            )
+        if ns and route != "scalar" and index.shape != src.shape:
+            raise RuntimeError("scatter backward requires src.shape == index.shape")
+        x = pack_operand(x)
+        src = pack_operand(src)
+        g = pack_operand(grad)
+        if g.data_ptr() % 16:
+            from flag_gems.utils.kernel_utils import copy_tensor
+
+            g = copy_tensor(g)
+        with torch_device_fn.device(grad.device):
+            dx = torch.zeros_like(x) if nx else None
+            ds = torch.zeros_like(src) if ns else None
+            point = vtc.Duplicated(x, dx) if nx else vtc.Const(x)
+            source = vtc.Duplicated(src, ds) if ns else vtc.Const(src)
+            positions = vtc.Const(index)
+            seed = vtc.DuplicatedNoNeed.from_seed(g)
+            if route == "scalar":
+                entry = _scalar_reduce_kernel
+                names = ("X", "S")
+                args = (1, point, positions, source, seed, reduce, include)
+                grid = (1,)
+
+            else:
+                raise NotImplementedError(route)
+            zeroed = tuple(n for n, needed in zip(names, (nx, ns)) if needed)
+            reverse = vtc.autodiff(entry, fast_math=True, zeroed_grad_args=zeroed)
+            reverse[grid](*args)
+        return dx, None, ds, None, None, None, None
+
+
+def scatter_reduce_vtc(inp, dim, index, src, reduce, *, include_self=True):
+    """Differentiate the selected primal or reject unsupported specializations."""
+    if scalar_scatter_layout(inp, index, src):
+        if dim not in (-1, 0):
+            raise IndexError("dimension out of range for scalar scatter")
+        # ATen counts the excluded base in an exact extrema tie.
+        # This cannot follow from the derivative of a scalar overwrite.
+        if not include_self and reduce in ("amin", "amax"):
+            raise NotImplementedError("ATen tie convention with an excluded base")
+        route = "scalar"
+    else:
+        raise NotImplementedError("Expected scalar scatter reduce")
+    return _ScatterReduceVTC.apply(inp, index, src, dim, reduce, include_self, route)
+
+
 __all__ = [
+    "scatter_reduce_vtc",
     "scatter_reduce",
     "scatter_reduce_backward",
     "scatter_reduce_",
