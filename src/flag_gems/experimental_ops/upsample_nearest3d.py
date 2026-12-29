@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import layout_vjp
+
 
 @triton.jit
 def upsample_nearest3d_kernel(
@@ -161,6 +163,8 @@ def _launch_upsample_nearest3d(
     kscale_d: float,
     kscale_h: float,
     kscale_w: float,
+    *,
+    _entry=upsample_nearest3d_kernel,
 ):
     N, C, ID, IH, IW = input.shape
     OD, OH, OW = output.shape[2], output.shape[3], output.shape[4]
@@ -175,7 +179,7 @@ def _launch_upsample_nearest3d(
     BLOCK_SIZE = 1024
     grid = lambda meta: (triton.cdiv(total, meta["BLOCK_SIZE"]),)
 
-    upsample_nearest3d_kernel[grid](
+    _entry[grid](
         input,
         output,
         N,
@@ -279,3 +283,20 @@ def upsample_nearest3d_out(
 
     _launch_upsample_nearest3d(x, out, ksd, ksh, ksw)
     return out
+
+
+def primal_vjp(grad, x, output_size=None, scale_factors=None):
+    """Reuse the actual output dimensions and sampling scales."""
+    x = _ensure_5d_input(x)
+    size = _normalize_output_size(output_size)
+    scales = _normalize_scale_factors(scale_factors) if size is None else None
+    od, oh, ow, *scale = _compute_out_size_and_kernel_scales(
+        *x.shape[-3:], size, scales
+    )
+    if grad.shape != (*x.shape[:2], od, oh, ow):
+        raise ValueError("Cotangent does not match the 3D upsampling output")
+
+    def launch(entry, a, g):
+        _launch_upsample_nearest3d(a, g, *scale, _entry=entry)
+
+    return layout_vjp(upsample_nearest3d_kernel, grad, x, launch, scatter=True)

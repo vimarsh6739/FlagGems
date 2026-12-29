@@ -92,3 +92,21 @@ def test_vtc_replication_pad2d(dtype):
             lambda g, t: (primal_vjp(g, t, pad),),
             x,
         )
+
+
+@pytest.mark.upsample_nearest3d
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_upsample_nearest3d(dtype):
+    from flag_gems.experimental_ops.upsample_nearest3d import (
+        primal_vjp,
+        upsample_nearest3d,
+    )
+
+    x = _rand(dtype, 2, 3, 5, 9, 11)
+    size = (11, 17, 23)
+    _check(
+        lambda t: upsample_nearest3d(t, size),
+        lambda t: F.interpolate(t, size=size, mode="nearest"),
+        lambda g, t: (primal_vjp(g, t, size),),
+        x,
+    )
