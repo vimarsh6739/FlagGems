@@ -18,6 +18,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import broadcastable_to, libentry
@@ -25,8 +26,7 @@ from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
-# Square tiles coalesce the outer-product writes. The matrix-vector reduction
-# can use a different tile in the same launch to spread work across more SMs.
+# Keep the fixed backward tile sizes separate from forward autotuning.
 BACKWARD_BLOCK_M = 32 if device.vendor_name == "ascend" else 64
 BACKWARD_BLOCK_N = 32 if device.vendor_name == "ascend" else 64
 
@@ -74,7 +74,7 @@ def addmv_kernel(
     Inp,
     Out,
     N,
-    M,
+    M: tl.constexpr,
     alpha,
     beta,
     stride_an,
@@ -84,162 +84,71 @@ def addmv_kernel(
     stride_outn,
     BLOCK_N: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    OPMATH: tl.constexpr = tl.float32,
 ):
     pid = ext.program_id(0)
     offset_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)[:, None]
     offset_m = tl.arange(0, BLOCK_M)[None, :]
     n_mask = offset_n < N
-    acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=OPMATH)
     for m in range(0, M, BLOCK_M):
         m_mask = m + offset_m < M
         A_block_ptrs = A + offset_n * stride_an + (m + offset_m) * stride_am
         B_block_ptrs = B + (m + offset_m) * stride_bm
-        a = tl.load(A_block_ptrs, mask=n_mask & m_mask, other=0.0).to(tl.float32)
-        b = tl.load(B_block_ptrs, mask=m_mask, other=0.0).to(tl.float32)
+        a = tl.load(A_block_ptrs, mask=n_mask & m_mask, other=0.0).to(OPMATH)
+        b = tl.load(B_block_ptrs, mask=m_mask, other=0.0).to(OPMATH)
         acc += a * b
 
     acc = tl.sum(acc, axis=1)[:, None]
     Inp_ptrs = Inp + offset_n * stride_in
-    inp = tl.load(Inp_ptrs, mask=n_mask, other=0.0).to(tl.float32)
+    inp = tl.load(Inp_ptrs, mask=n_mask, other=0.0).to(OPMATH)
     Out_ptrs = Out + offset_n * stride_outn
     out_block = acc * alpha + inp * beta
     tl.store(Out_ptrs, out_block, mask=n_mask)
 
 
-@triton.jit(do_not_specialize=["alpha", "beta"])
-def addmv_backward_kernel(
-    grad_output_ptr,
-    mat_ptr,
-    vec_ptr,
-    grad_self_ptr,
-    grad_mat_ptr,
-    grad_vec_ptr,
-    alpha,
-    beta,
-    stride_gm,
-    stride_mat_m,
-    stride_mat_n,
-    stride_vec_n,
-    stride_ds_m,
-    stride_dm_m,
-    stride_dm_n,
-    stride_dv_n,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    NUM_COL_TILES: tl.constexpr,
-    NUM_MAT_TILES: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    REDUCE_M: tl.constexpr,
-    REDUCE_N: tl.constexpr,
-):
-    pid = ext.program_id(0)
-    compute_dtype: tl.constexpr = (
-        tl.float64 if grad_output_ptr.dtype.element_ty == tl.float64 else tl.float32
-    )
-
-    if pid < NUM_MAT_TILES:
-        pid_m = pid // NUM_COL_TILES
-        pid_n = pid % NUM_COL_TILES
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        mask_m = offs_m < M
-        mask_n = offs_n < N
-        grad = tl.load(grad_output_ptr + offs_m * stride_gm, mask=mask_m, other=0.0).to(
-            compute_dtype
-        )
-        vec = tl.load(vec_ptr + offs_n * stride_vec_n, mask=mask_n, other=0.0).to(
-            compute_dtype
-        )
-        tl.store(
-            grad_mat_ptr
-            + offs_m[:, None] * stride_dm_m
-            + offs_n[None, :] * stride_dm_n,
-            grad[:, None] * vec[None, :] * alpha,
-            mask=mask_m[:, None] & mask_n[None, :],
-        )
-        if pid_n == 0:
-            tl.store(
-                grad_self_ptr + offs_m * stride_ds_m,
-                grad * beta,
-                mask=mask_m,
-            )
-    else:
-        reduce_pid_n = pid - NUM_MAT_TILES
-        reduce_offs_n = reduce_pid_n * REDUCE_N + tl.arange(0, REDUCE_N)
-        reduce_mask_n = reduce_offs_n < N
-        accumulator = tl.zeros((REDUCE_N,), dtype=compute_dtype)
-        for m_start in range(0, M, REDUCE_M):
-            reduce_offs_m = m_start + tl.arange(0, REDUCE_M)
-            reduce_mask_m = reduce_offs_m < M
-            mat = tl.load(
-                mat_ptr
-                + reduce_offs_m[:, None] * stride_mat_m
-                + reduce_offs_n[None, :] * stride_mat_n,
-                mask=reduce_mask_m[:, None] & reduce_mask_n[None, :],
-                other=0.0,
-            ).to(compute_dtype)
-            reduce_grad = tl.load(
-                grad_output_ptr + reduce_offs_m * stride_gm,
-                mask=reduce_mask_m,
-                other=0.0,
-            ).to(compute_dtype)
-            accumulator += tl.sum(mat * reduce_grad[:, None], axis=0)
-        tl.store(
-            grad_vec_ptr + reduce_offs_n * stride_dv_n,
-            accumulator * alpha,
-            mask=reduce_mask_n,
-        )
+_reverse = vtc.autodiff(
+    addmv_kernel.jit_function, fast_math=True, zeroed_grad_args=("A", "B", "Inp")
+)
 
 
 def addmv_backward(grad_output, mat, vec, beta=1.0, alpha=1.0):
-    """Compute all addmv input gradients with one tiled Triton launch."""
+    """The affine input is not saved. Its value does not affect the Jacobian."""
     logger.debug("GEMS ADDMV_BACKWARD")
-    M, N = mat.shape
-    grad_self = torch.empty_like(grad_output)
-    grad_mat = torch.empty_like(mat)
-    grad_vec = torch.empty_like(vec)
-
-    num_row_tiles = triton.cdiv(M, BACKWARD_BLOCK_M)
-    # Keep one masked column tile when N == 0 so grad_self is still produced.
-    num_col_tiles = max(1, triton.cdiv(N, BACKWARD_BLOCK_N))
-    num_mat_tiles = num_row_tiles * num_col_tiles
-    reduce_m = BACKWARD_BLOCK_M
-    reduce_n = BACKWARD_BLOCK_N
-    if device.vendor_name != "ascend" and M >= 512 and N >= 512 and mat.stride(1) == 1:
-        # Narrow column tiles increase CTA count for row-major inputs, and
-        # taller tiles cut the number of serial reduction steps.
-        reduce_m, reduce_n = 512, 16
-    grid = (num_mat_tiles + max(1, triton.cdiv(N, reduce_n)),)
-    with torch_device_fn.device(mat.device):
-        addmv_backward_kernel[grid](
-            grad_output,
-            mat,
-            vec,
-            grad_self,
-            grad_mat,
-            grad_vec,
-            alpha,
-            beta,
-            grad_output.stride(0),
-            mat.stride(0),
-            mat.stride(1),
-            vec.stride(0),
-            grad_self.stride(0),
-            grad_mat.stride(0),
-            grad_mat.stride(1),
-            grad_vec.stride(0),
-            M=M,
-            N=N,
-            NUM_COL_TILES=num_col_tiles,
-            NUM_MAT_TILES=num_mat_tiles,
-            BLOCK_M=BACKWARD_BLOCK_M,
-            BLOCK_N=BACKWARD_BLOCK_N,
-            REDUCE_M=reduce_m,
-            REDUCE_N=reduce_n,
-            num_warps=4,
-        )
-    return grad_self, grad_mat, grad_vec
+    m, n = mat.shape
+    dtype = torch.float64 if mat.dtype == torch.float64 else torch.float32
+    a, b = mat.contiguous().to(dtype), vec.contiguous().to(dtype)
+    seed = grad_output.contiguous().to(dtype)
+    bias = torch.zeros_like(seed)
+    dbias = torch.zeros_like(bias)
+    da, db = torch.zeros_like(a), torch.zeros_like(b)
+    if m:
+        with torch_device_fn.device(mat.device):
+            _reverse[(triton.cdiv(m, BACKWARD_BLOCK_N),)](
+                vtc.Duplicated(a, da),
+                vtc.Duplicated(b, db),
+                vtc.Duplicated(
+                    bias, dbias
+                ),  # Empty inner products still have a bias. The omitted-output
+                # binding requires nonempty storage for all arguments.
+                (
+                    vtc.DuplicatedNoNeed.from_seed(seed)
+                    if n
+                    else vtc.Duplicated(torch.empty_like(seed), seed.clone())
+                ),
+                m,
+                n,
+                alpha,
+                beta,
+                *a.stride(),
+                b.stride(0),
+                bias.stride(0),
+                seed.stride(0),
+                BLOCK_M=BACKWARD_BLOCK_M,
+                BLOCK_N=BACKWARD_BLOCK_N,
+                OPMATH=tl.float64 if dtype == torch.float64 else tl.float32,
+            )
+    return dbias.to(grad_output.dtype), da.to(mat.dtype), db.to(vec.dtype)
 
 
 class AddmvFunction(torch.autograd.Function):
