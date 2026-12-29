@@ -481,6 +481,7 @@ def test_cudnn_batch_norm_out_fast_path(shape, dtype):
         ((3, 5, 2, 17), False, torch.float32),
         ((3, 5, 2, 17), False, torch.float64),
         ((3, 5, 2, 17), True, torch.float32),
+        ((3, 5, 7, 113), True, torch.float32),
     ],
 )
 @pytest.mark.parametrize("layout", ["contiguous", "channels_last"])

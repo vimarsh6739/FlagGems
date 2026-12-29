@@ -171,7 +171,7 @@ def _bn_merge(
     mean = tl.sum(means * counts, 0) / M
     delta = means - mean
     var = tl.sum(tl.where(p < PARTS, m2 + counts * delta * delta, 0), 0) / M
-    inv = _bn_rsqrt(var + EPS)
+    inv = (1.0 / tl.sqrt(var + EPS)) if DOUBLE else tl.rsqrt(var + EPS)
     tl.store(MeanDelta + c, mean)
     anchor = tl.load(X + c * CS).to(acc)
     anchor = tl.where(tl.abs(anchor) < float("inf"), anchor, 0)
@@ -770,6 +770,13 @@ class _CudnnBatchNormVTC(_CudnnBatchNorm):
         double = x.dtype == torch.float64
         # Normalize the replay layout. Match the forward's accumulation
         # precision when the activation is narrower than the parameters.
+        param_dtype = w.dtype
+        if ctx.training and m > 2048 and not double:
+            # Centering creates large, cancelling cotangents at the first
+            # sample of each channel. Replay the same anchored kernels in
+            # their existing FP64 specialization before the final cast.
+            double = True
+            w = w.double()
         point = x.contiguous().to(w.dtype)
         bias = torch.zeros(ctx.bias_shape, dtype=w.dtype, device=w.device)
         args = point, w, bias
@@ -854,8 +861,81 @@ class _CudnnBatchNormVTC(_CudnnBatchNorm):
                     triton.next_power_of_2(m),
                     double,
                 )
+            else:
+                # The saved mean is absolute. Apply consumes the shift from
+                # the anchor. Recompute it locally from the original partials.
+                parts = triton.cdiv(m, _STAT_BLOCK)
+                p, r = [point.new_empty((c, parts)) for _ in range(2)]
+                shift, mu, inv = [point.new_empty(c) for _ in range(3)]
+                pg = (c, parts)
+                ps = (m, s, c * s, s, 1, parts, _STAT_BLOCK, double)
+                ms = (
+                    m,
+                    parts,
+                    _STAT_BLOCK,
+                    triton.next_power_of_2(parts),
+                    False,
+                    0.0,
+                    eps,
+                    double,
+                )
+                _bn_partial[pg](point, p, r, *ps)
+                _bn_merge[(c,)](point, shift, s, p, r, mu, inv, None, None, *ms)
+                ds, di = [
+                    torch.zeros_like(shift) if needs[0] else None for _ in range(2)
+                ]
+                size = point.numel()
+                apply_zeros = names + (("Mean", "Stat") if needs[0] else ())
+                apply = vtc.autodiff(
+                    _bn_apply.jit_function, fast_math=True, zeroed_grad_args=apply_zeros
+                )
+                apply[(triton.cdiv(size, _ELEMENT_BLOCK),)](
+                    *active,
+                    bind(shift, ds),
+                    bind(inv, di),
+                    seed,
+                    size,
+                    c,
+                    s,
+                    False,
+                    True,
+                    eps,
+                    _ELEMENT_BLOCK,
+                    double,
+                )
+                if needs[0]:
+                    dp, dr = torch.zeros_like(p), torch.zeros_like(r)
+                    # The direct input contribution is already in dx.
+                    merge = vtc.autodiff(
+                        _bn_merge.jit_function,
+                        fast_math=True,
+                        zeroed_grad_args=("PMean", "PM2"),
+                        saved_output_args=("MeanDelta", "Mean", "Inv"),
+                    )
+                    merge[(c,)](
+                        active[0],
+                        bind(shift, ds),
+                        s,
+                        bind(p, dp),
+                        bind(r, dr),
+                        bind(mu),
+                        bind(inv, di),
+                        None,
+                        None,
+                        *ms,
+                    )
+                    partial = vtc.autodiff(
+                        _bn_partial.jit_function,
+                        fast_math=True,
+                        saved_output_args=("PMean", "PM2"),
+                    )
+                    partial[pg](active[0], bind(p, dp), bind(r, dr), *ps)
         if dx is not None:
             dx = dx.to(x.dtype)
+        if dw is not None:
+            dw = dw.to(param_dtype)
+        if db is not None:
+            db = db.to(param_dtype)
         return dx, dw, db, None, None, None, None, None, None, None
 
 
@@ -870,10 +950,7 @@ def cudnn_batch_norm_vtc(
     epsilon,
 ):
     """Generate derivatives of the generic cuDNN-compatible Triton kernels."""
-    if training and input.numel() > 2048 * input.shape[1]:
-        raise NotImplementedError(
-            "No generated derivative for this cuDNN batch normalization specialization"
-        )
+
     return _CudnnBatchNormVTC.apply(
         input,
         weight,
