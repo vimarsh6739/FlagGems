@@ -16,8 +16,10 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -109,3 +111,35 @@ def dropout_(input, p=0.5, train=True):
         philox_seed, philox_offset = philox_backend_seed_offset(increment)
         dropout_inplace_kernel[grid_fn](input, N, p, philox_seed, philox_offset)
     return input
+
+
+def replay_vjp(grad, x, p, seed, offset):
+    """Replay this train-mode launch at its original counter.
+
+    No tensor mask is saved and the generator is never advanced here.
+    """
+    if (
+        grad.device != x.device
+        or grad.shape != x.shape
+        or grad.dtype != x.dtype
+        or not x.is_floating_point()
+    ):
+        raise ValueError("Expected a matching real point and cotangent")
+    if not 0.0 < p < 1.0:
+        raise ValueError(
+            "The stochastic launch requires a probability between zero and one"
+        )
+    n = x.numel()
+    dx = grad.resolve_neg().clone(memory_format=torch.contiguous_format)
+    if n:
+        point = x.resolve_neg().clone(memory_format=torch.contiguous_format)
+        kernel = dropout_inplace_kernel
+        launch = {
+            name: heuristic({"N": n}) for name, heuristic in kernel.values.items()
+        }
+        with torch_device_fn.device(x.device):
+            reverse = vtc.autodiff(kernel.fn, fast_math=True, zeroed_grad_args=())
+            reverse[(triton.cdiv(n, launch["BLOCK"] * 4),)](
+                vtc.Duplicated(point, dx), n, p, seed, offset, **launch
+            )
+    return dx
