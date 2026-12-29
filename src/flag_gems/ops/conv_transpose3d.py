@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import libentry
+from flag_gems.utils.vtc_transpose import transpose_apply
 
 logger = logging.getLogger(__name__)
 
@@ -290,6 +291,14 @@ def conv_transpose3d(
     Returns:
         Output tensor of shape (N, out_channels, oD, oH, oW)
     """
+    return transpose_apply(
+        _forward, input, weight, bias, stride, padding, output_padding, groups, dilation
+    )
+
+
+def _forward(
+    input, weight, bias, stride, padding, output_padding, groups, dilation, *, ctx=None
+):
     logger.debug("GEMS CONV_TRANSPOSE3D")
 
     assert input.ndim == 5, f"Input must be 5D, received shape {input.shape}"
@@ -374,14 +383,14 @@ def conv_transpose3d(
             out_channels, device=input.device, dtype=output_dtype
         )
     else:
-        bias_pointer = bias
+        bias_pointer = bias.contiguous()
 
     input_contig = input.contiguous()
     weight_contig = weight.contiguous()
 
     in_channels_per_group = in_channels // groups
 
-    conv_transpose3d_forward_kernel[grid](
+    _, selected = conv_transpose3d_forward_kernel[grid](
         input_contig,
         weight_contig,
         output,
@@ -413,4 +422,13 @@ def conv_transpose3d(
         groups=groups,
     )
 
+    if ctx is not None:
+        ctx.params = (
+            conv_transpose3d_forward_kernel,
+            selected,
+            (stride_depth, stride_height, stride_width),
+            (padding_depth, padding_height, padding_width),
+            (dilation_depth, dilation_height, dilation_width),
+            groups,
+        )
     return output

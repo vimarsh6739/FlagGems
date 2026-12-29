@@ -608,3 +608,50 @@ def test_conv_transpose3d_ascend_shared_halo(monkeypatch, depth, width, channels
     for source, actual in zip((x, w), inputs):
         utils.gems_assert_equal(actual, source)
         assert out.untyped_storage().data_ptr() != actual.untyped_storage().data_ptr()
+
+
+@pytest.mark.conv_transpose3d
+@pytest.mark.parametrize("active", [(0,), (1,), (2,), (0, 1), (0, 1, 2)])
+def test_vtc_conv_transpose3d(active):
+    rank = 3
+    x = (
+        torch.randn(2, 6, *(7, 5, 6)[:rank], device=flag_gems.device)
+        .transpose(-1, -2)
+        .contiguous()
+        .transpose(-1, -2)
+    )
+    w = (
+        torch.randn(6, 5, *(3, 2, 2)[:rank], device=x.device)
+        .transpose(-1, -2)
+        .contiguous()
+        .transpose(-1, -2)
+    )
+    b = None if active == (0, 1) else torch.randn(20, device=x.device)[::2]
+    args = (x, w, b)
+    leaves = [args[i].requires_grad_() for i in active]
+    points = [
+        t.detach().cpu().double().requires_grad_() if t is not None else None
+        for t in args
+    ]
+    st, pad, extra, dl = (
+        (2, 1, 1)[:rank],
+        (1,) * rank,
+        (1, 0, 0)[:rank],
+        (1, 2, 1)[:rank],
+    )
+    y = flag_gems.conv_transpose3d(x, w, b, st, pad, extra, 2, dl)
+    ref = torch.nn.functional.conv_transpose3d(*points, st, pad, extra, 2, dl)
+    torch.testing.assert_close(y.cpu().double(), ref, rtol=3e-5, atol=3e-5)
+    g = torch.randn_like(y)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        actual = torch.autograd.grad(y, leaves, seed, retain_graph=True)
+        expect = torch.autograd.grad(
+            ref, [points[i] for i in active], seed.cpu().double(), retain_graph=True
+        )
+        for r, e in zip(actual, expect):
+            torch.testing.assert_close(r.cpu().double(), e, rtol=3e-5, atol=3e-5)
+        assert torch.equal(seed, old)
+        for t, point in zip(args, points):
+            if t is not None:
+                assert torch.equal(t.cpu().double(), point)

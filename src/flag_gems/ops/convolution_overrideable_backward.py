@@ -280,6 +280,27 @@ def convolution_overrideable_backward(
             n_groups,
         )[0]
 
+    if transposed and ndim == 3:
+        from flag_gems.ops.conv_transpose3d import conv_transpose3d_forward_kernel
+        from flag_gems.utils.vtc_transpose import transpose_vjp
+
+        tile = dict(
+            BLOCK_N_ODHW=32, BLOCK_IC=32, BLOCK_OC=32, num_warps=4, num_stages=1
+        )
+        return transpose_vjp(
+            g,
+            x,
+            w,
+            None,
+            (True, False, False),
+            conv_transpose3d_forward_kernel,
+            tile,
+            _spatial(stride, 3, 1),
+            _spatial(padding, 3, 0),
+            _spatial(dilation, 3, 1),
+            n_groups,
+        )[0]
+
     n_batch = int(x.shape[0])
     cin_g = int(x.shape[1]) // n_groups
     cout_g = int(g.shape[1]) // n_groups
