@@ -601,7 +601,7 @@ def layer_norm_loop_kernel(
     out_mean_ptr,  # pointer to the mean
     out_rstd_ptr,  # pointer to the 1/std
     M,
-    N,
+    N: tl.constexpr,
     eps,
     TILE_N: tl.constexpr,
 ):
@@ -791,7 +791,7 @@ def _layer_norm_forward(input, normalized_shape, weight, bias, eps, ctx=None):
                 )
         else:
             grid = (M, 1, 1)
-            layer_norm_loop_kernel[grid](
+            launch = layer_norm_loop_kernel[grid](
                 input,
                 y,
                 weight,
@@ -802,6 +802,13 @@ def _layer_norm_forward(input, normalized_shape, weight, bias, eps, ctx=None):
                 N,
                 eps,
             )
+            if ctx is not None:
+                ctx.launch = (
+                    layer_norm_loop_kernel.jit_function,
+                    grid,
+                    (M, N, eps),
+                    launch[1],
+                )
     return y, mean, rstd
 
 
@@ -863,10 +870,6 @@ class _LayerNormVTC(torch.autograd.Function):
                 for need, a in zip(needs, (x, w, b))
             )
         else:
-            if ctx.launch is None:
-                raise NotImplementedError(
-                    "Layer normalization kernel has no generated VJP"
-                )
             dx, dw, db = affine_vjp(*ctx.launch, grad, x, w, b, mean, rstd, needs)
         return dx, None, dw, db, None
 
