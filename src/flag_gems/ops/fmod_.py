@@ -62,9 +62,13 @@ def fmod_tt(x, y, PORTABLE: tl.constexpr):
     return result.to(dtype)
 
 
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
+@pointwise_dynamic(
+    is_tensor=[True, False, False],
+    dtypes=[None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "DEFAULT")],
+)
 @triton.jit
-def fmod_ts(x, y):
+def fmod_ts(x, y, PORTABLE: tl.constexpr):
     """fmod for tensor-scalar"""
     if x.dtype.is_int():
         # The scalar y carries no dtype of its own; cast it into the tensor's
@@ -74,6 +78,8 @@ def fmod_ts(x, y):
     dtype = x.dtype
     xf = x.to(tl.float32)
     yf = y.to(tl.float32)
+    if PORTABLE:
+        return _fmod_reduction(x.to(tl.float32), y.to(tl.float32)).to(dtype)
     result = _fmod(xf, yf)
     # fmod(x, ±inf) = x (ATen); the raw div_rz path turns inf*0 into NaN.
     return tl.where(tl_extra_shim.isinf(yf), xf, result).to(dtype)
@@ -110,7 +116,7 @@ def fmod(A, B):
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         return fmod_tt(A, B, False)
     elif isinstance(A, torch.Tensor):
-        return fmod_ts(A, B)
+        return fmod_ts(A, B, False)
     elif isinstance(B, torch.Tensor):
         return fmod_st(A, B, False)
     else:
@@ -129,7 +135,7 @@ def fmod_(A, B):
         # remainder (-1 / 4294967295), not the float path.
         if isinstance(B, bool):
             B = int(B)
-        return fmod_ts(A, B, out0=A)
+        return fmod_ts(A, B, False, out0=A)
 
 
 def tensor_vjp(grad, x, y, needs=(True, True)):
@@ -158,3 +164,10 @@ def divisor_vjp(grad, scalar, y):
     from flag_gems.utils.vtc import pointwise_vjp
 
     return pointwise_vjp(fmod_st, grad, scalar, y, True, active=(1,))[0]
+
+
+def scalar_value_vjp(grad, x, other):
+    """Joint value and VJP of the finite scalar-divisor overwrite."""
+    from flag_gems.ops.fmod import _scalar_value_vjp
+
+    return _scalar_value_vjp(fmod_ts, x, grad, other, True)
