@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -82,7 +83,8 @@ def _leaky_relu_kernel(
     mask = offsets < n_elements
 
     x = tl.load(input_ptr + offsets, mask=mask)
-    output = tl.where(x >= 0, x, x * negative_slope)
+    # At zero the ATen subgradient belongs to the negative branch.
+    output = tl.where(x > 0, x, x * negative_slope)
     tl.store(output_ptr + offsets, output, mask=mask)
 
 
@@ -100,27 +102,28 @@ def leaky_relu(A, negative_slope=0.01):
     return output
 
 
-@libentry()
-@triton.autotune(configs=_leaky_relu_autotune_configs(), key=["n_elements"])
-@triton.jit(do_not_specialize=["negative_slope"])
-def _leaky_relu_backward_kernel(
-    grad_output_ptr,
-    input_ptr,
-    grad_input_ptr,
-    n_elements,
-    negative_slope,
-    BLOCK_SIZE: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
+class _LeakyReLUReverse:
+    # Pass raw arguments to the autotuner to let it reset the input gradient
+    # before each trial. The primal's in-place restore hook is unnecessary.
+    fn = _leaky_relu_kernel.jit_function
+    arg_names = ["dy", "x", "dx", "n_elements", "negative_slope", "BLOCK_SIZE"]
+    reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("input_ptr",))
 
-    grad_output = tl.load(grad_output_ptr + offsets, mask=mask)
-    x = tl.load(input_ptr + offsets, mask=mask)
-    # aten leaky_relu_backward uses a strict `> 0` boundary: at x == 0 the
-    # gradient is scaled by negative_slope (verified against torch.ops.aten).
-    grad_input = tl.where(x > 0, grad_output, grad_output * negative_slope)
-    tl.store(grad_input_ptr + offsets, grad_input, mask=mask)
+    def run(self, dy, x, dx, n_elements, negative_slope, *, grid, warmup, **meta):
+        return self.reverse.run(
+            vtc.Duplicated(x, dx),
+            vtc.DuplicatedNoNeed.from_seed(dy),
+            n_elements,
+            negative_slope,
+            grid=grid,
+            warmup=warmup,
+            **meta,
+        )
+
+
+_leaky_relu_backward_kernel = triton.autotune(
+    configs=_leaky_relu_autotune_configs(), key=["n_elements"], reset_to_zero=["dx"]
+)(_LeakyReLUReverse())
 
 
 def leaky_relu_backward(grad_output, self, negative_slope=0.01, self_is_result=False):
@@ -129,7 +132,7 @@ def leaky_relu_backward(grad_output, self, negative_slope=0.01, self_is_result=F
         grad_output = grad_output.contiguous()
     if not self.is_contiguous():
         self = self.contiguous()
-    grad_input = torch.empty_like(self)
+    grad_input = torch.zeros_like(self)
     n_elements = self.numel()
     if n_elements == 0:
         return grad_input

@@ -84,3 +84,17 @@ def test_leaky_relu_backward(shape, dtype):
     )
 
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.leaky_relu_backward
+def test_leaky_relu_vjp_repeated():
+    x = torch.linspace(-1.0, 1.0, 517, device=flag_gems.device)
+    x[258] = 0.0
+    seed = torch.linspace(1, -2, x.numel(), device=x.device)
+    ref = x.cpu().double().requires_grad_()
+    for slope in (0.125, -0.375):
+        out = torch.nn.functional.leaky_relu(ref, slope)
+        (dx,) = torch.autograd.grad(out, ref, seed.cpu().double())
+        for _ in range(2):
+            grad = flag_gems.leaky_relu_backward(seed, x, slope)
+            torch.testing.assert_close(grad.cpu(), dx.float(), atol=1e-7, rtol=1e-6)
