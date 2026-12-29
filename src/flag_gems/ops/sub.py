@@ -23,6 +23,7 @@ from flag_gems.utils.arithmetic_contracts import (
     validate_alpha,
 )
 from flag_gems.utils.pointwise_dynamic import ComplexMode
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +171,26 @@ class _Sub(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
+
+        needs = ctx.needs_input_grad[:2]
+        seed = grad_output.resolve_neg()
+        if not seed.is_complex():
+            active = tuple(i for i, on in enumerate(needs) if on)
+
+            def point():
+                return seed.new_zeros(seed.shape)
+
+            if ctx.a_is_tensor and ctx.b_is_tensor:
+                fn = sub_func
+                args = (point(), point())
+            else:
+                fn = None
+            if fn is not None:
+                # The Jacobian only depends on alpha. Autograd reduces
+                # the elementwise gradients to the original shapes.
+                grads = pointwise_vjp(fn, seed, *args, ctx.alpha, active=active)
+                result = dict(zip(active, grads))
+                return result.get(0), result.get(1), None
         grad_A = grad_B = None
         if ctx.a_is_tensor and ctx.needs_input_grad[0]:
             grad_A = _reduce_to_shape(grad_output, ctx.a_shape).to(ctx.a_dtype)

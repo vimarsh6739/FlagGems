@@ -328,3 +328,68 @@ def test_sub_backward_cpu_isolation_while_enabled(monkeypatch):
         lib._destroy()
     for actual_grad, expected_grad in zip(actual, expected):
         utils.gems_assert_close(actual_grad, expected_grad, expected_grad.dtype)
+
+
+@pytest.mark.sub_backward
+@pytest.mark.parametrize("kind", ["rr"])
+@pytest.mark.parametrize("activity", ["both", "only"])
+def test_vtc_sub(kind, activity):
+    torch.manual_seed(488)
+    a = 0.5 - 0.25j if "c" in kind else -0.625
+
+    def operand(c, shape):
+        if c == "s":
+            return 0.875
+        return torch.randn(
+            shape,
+            dtype=torch.complex64 if c == "c" else torch.float32,
+            device=flag_gems.device,
+        )
+
+    args = [operand(kind[0], (19, 1)), operand(kind[1], (1, 73))]
+    ids = [i for i, t in enumerate(args) if torch.is_tensor(t)]
+    if activity == "only":
+        ids = ids[-1:]
+    for i in ids:
+        args[i].requires_grad_()
+    ref = [
+        (
+            v.detach()
+            .cpu()
+            .to(torch.complex128 if v.is_complex() else torch.float64)
+            .requires_grad_()
+            if torch.is_tensor(v)
+            else v
+        )
+        for v in args
+    ]
+    if kind[0] == "s":
+        left = torch.tensor(ref[0], dtype=torch.float64)
+    else:
+        left = ref[0]
+    target = torch.sub(left, ref[1], alpha=a)
+    out = flag_gems.sub(*args, alpha=a)
+    g = torch.randn((*out.shape, 2), device=out.device, dtype=out.dtype)[..., 1]
+    tensors = [t for t in (*args, g) if torch.is_tensor(t)]
+    before = [v.detach().clone() for v in tensors]
+
+    def check(got, want):
+        err = (got.detach().cpu().to(want.dtype) - want.detach()).abs()
+        assert err.norm() <= 3e-6 * want.norm()
+        assert err.max() <= 1e-5 * want.abs().max()
+
+    check(out, target)
+    for seed in (g, torch.zeros_like(g), g):
+        want = torch.autograd.grad(
+            target,
+            [ref[i] for i in ids],
+            seed.cpu().to(target.dtype),
+            retain_graph=True,
+        )
+        actual = torch.autograd.grad(
+            out, [args[i] for i in ids], seed, retain_graph=True
+        )
+        for t, r in zip(actual, want):
+            check(t, r)
+
+    assert all(torch.equal(v, w) for v, w in zip(tensors, before))
