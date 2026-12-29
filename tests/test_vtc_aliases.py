@@ -141,3 +141,17 @@ def test_vtc_native_channel_shuffle():
     check(
         (x,), y, lambda a: torch.channel_shuffle(a, 3), lambda g: m.primal_vjp(g, x, 3)
     )
+
+
+@pytest.mark.fused_dropout
+def test_vtc_masked_scale():
+    m = import_module("flag_gems.ops._masked_scale")
+    x = sample(19, 67)
+    mask = x > -0.5
+    y = m._masked_scale(x, mask, 1.25)
+    check(
+        (x,),
+        y,
+        lambda a: torch.where(mask.cpu(), 1.25 * a, 0.0),
+        lambda g: m.primal_vjp(g, x, mask, 1.25),
+    )

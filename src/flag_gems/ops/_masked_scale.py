@@ -34,3 +34,12 @@ def _masked_scale(input, mask, scale):
     if not input.is_floating_point():
         raise ValueError(f"Only floating-point dtype is supported, got {input.dtype}")
     return _masked_scale_kernel(input, mask, scale)
+
+
+def primal_vjp(grad, x, mask, scale):
+    """Mask and scale are passive. The linear map is self-adjoint."""
+    from flag_gems.utils.vtc import pointwise_vjp
+
+    if mask.shape != x.shape or grad.shape != x.shape:
+        raise ValueError("Expected matching input, mask and seed")
+    return pointwise_vjp(_masked_scale_kernel, grad, x, mask, scale)[0]
