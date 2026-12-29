@@ -170,3 +170,33 @@ def test_vtc_matrix_exp(batch, n, dtype):
         check(dx, expect)
         assert torch.equal(x, original)
         assert torch.equal(seed, old)
+
+
+@pytest.mark.linalg_matrix_exp_backward
+@pytest.mark.parametrize("dtype", MATRIX_EXP_BACKWARD_DTYPES)
+@pytest.mark.parametrize("stage", ["bmm"])
+def test_vtc_matrix_stage(dtype, stage):
+    import importlib
+
+    m = importlib.import_module("flag_gems.ops.linalg_matrix_exp")
+    torch.manual_seed(42)
+    shape = (2, 33, 33)
+    s = torch.tensor([0, 2], dtype=torch.int32, device=flag_gems.device)
+    count = dict(bmm=3, polynomial=4, add=2, square=1)[stage]
+    args = [_scaled_randn(shape, dtype).requires_grad_() for _ in range(count)]
+    points = [v.detach().cpu().double().requires_grad_() for v in args]
+    scale = 2.0 ** (-s.cpu().double()[:, None, None])
+    if stage == "bmm":
+        a, b, c = args
+        u, v, w = points
+        y = m._product(a, b, s, c, scale_b=True)
+        ref = u @ (v * scale) + w
+
+    tol = 3e-6 if dtype == torch.float32 else 1e-11
+    g = torch.randn_like(y)
+    dx = torch.autograd.grad(y, args, g)
+    want = torch.autograd.grad(ref, points, g.cpu().double())
+    for a, b in zip((y, *dx), (ref, *want)):
+        err = a.detach().cpu().double() - b.detach()
+        assert err.norm() <= tol * b.norm()
+        assert err.abs().max() <= 3 * tol * b.abs().max()

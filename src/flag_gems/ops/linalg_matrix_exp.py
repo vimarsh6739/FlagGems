@@ -185,7 +185,7 @@ def _matrix_exp_bmm_kernel(
     C_IN,
     C_OUT,
     S,
-    N,
+    N: tl.constexpr,
     SCALE_A: tl.constexpr,
     SCALE_B: tl.constexpr,
     HAS_ACC: tl.constexpr,
@@ -637,6 +637,71 @@ def _linalg_matrix_exp_impl(A):
                 r, tmp = tmp, r
 
     return r.reshape(A.shape)
+
+
+class _MatrixStage(torch.autograd.Function):
+    """Differentiate a single original T18 launch during backward replay."""
+
+    @staticmethod
+    def forward(ctx, kernel, slot, shape, sizes, options, *args):
+        n = args[0].shape[-1]
+        block = 32 if args[0].dtype == torch.float64 or n <= 32 else 64
+        grid = (args[0].shape[0] * triton.cdiv(n, block) ** 2,)
+        meta = dict(options, BLOCK_M=block, BLOCK_N=block, num_warps=4)
+        if "BLOCK_K" in meta:
+            meta["BLOCK_K"] = block
+        y = args[0].new_empty(shape)
+        kernel[grid](*args[:slot], y, *args[slot:], *sizes, **meta)
+        ctx.launch = kernel.jit_function, slot, grid, sizes, meta
+        ctx.save_for_backward(*args)
+        return y
+
+    @staticmethod
+    def backward(ctx, seed):
+        fn, slot, grid, sizes, meta = ctx.launch
+        needs = ctx.needs_input_grad[5:]
+        names = list(fn.arg_names)
+        del names[slot]
+        active = tuple(name for name, use in zip(names, needs) if use)
+        reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=active)
+        # In A @ A the same point plays two roles. Give VTC distinct
+        # arguments and let autograd accumulate into the shared leaf.
+        seen = set()
+        bound = []
+        grads = []
+        for x, use in zip(ctx.saved_tensors, needs):
+            if x is not None:
+                ptr = x.untyped_storage().data_ptr()
+                if ptr in seen:
+                    x = x.clone()
+                seen.add(ptr)
+            dx = torch.zeros_like(x) if use else None
+            bound.append(
+                vtc.Duplicated(x, dx)
+                if use
+                else (vtc.Const(x) if x is not None else None)
+            )
+            grads.append(dx)
+        bound.insert(slot, vtc.DuplicatedNoNeed.from_seed(seed.contiguous()))
+        if meta.get("BLOCK_K") == 64:
+            # Avoid over-allocating shared memory in the reversed K loop.
+            meta = dict(meta, num_stages=1)
+        reverse[grid](*bound, *sizes, **meta)
+        return None, None, None, None, None, *grads
+
+
+def _product(a, b, s, c=None, *, scale_a=False, scale_b=False):
+    return _MatrixStage.apply(
+        _matrix_exp_bmm_kernel,
+        3,
+        a.shape,
+        (a.shape[-1],),
+        dict(BLOCK_K=True, HAS_ACC=c is not None, SCALE_A=scale_a, SCALE_B=scale_b),
+        a,
+        b,
+        c,
+        s,
+    )
 
 
 def linalg_matrix_exp_backward(A, grad):
