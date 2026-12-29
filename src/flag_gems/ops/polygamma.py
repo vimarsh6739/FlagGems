@@ -34,177 +34,6 @@ def copy_tensor(x):
     return x
 
 
-@triton.jit
-def linear_offset(index, shape: tl.constexpr, strides: tl.constexpr):
-    remaining = index.to(tl.int64)
-    result = tl.full(index.shape, 0, tl.int64)
-    for axis in tl.static_range(len(shape) - 1, -1, -1):
-        coordinate = remaining % shape[axis]
-        result = result + coordinate * strides[axis]
-        remaining = remaining // shape[axis]
-    return result
-
-
-_CODE = {}
-
-
-_HAS_FP64 = tl.constexpr(device.support_fp64)
-
-
-@triton.jit
-def _polygamma_value(g, x, order: tl.constexpr, scale: tl.constexpr):
-    # Repeated reciprocal powers accumulate order-dependent FP32 error.
-    # Use FP64 for large orders as well as double inputs, then round the
-    # derivative to the input dtype before multiplying the upstream gradient.
-    dtype: tl.constexpr = (
-        tl.float64
-        if x.dtype == tl.float64 or (_HAS_FP64 and order > 16)
-        else tl.float32
-    )
-    q = x.to(dtype)
-    s = order
-    total = tl.full(x.shape, 0, dtype)
-    # Keep order-dependent multiplication in an ordinary loop rather than
-    # expanding n+1 operations into the Triton source for each order.
-    for i in range(16):
-        if not _HAS_FP64 and order > 16:
-            # Invert after multiplying to avoid magnifying reciprocal error.
-            # Splitting the power keeps the intermediate denominator in range.
-            base = q + i
-            half_power = base
-            for j in range(order // 2 - 1):
-                half_power *= base
-            inv_half = 1.0 / half_power
-            power = inv_half * inv_half
-            if order % 2:
-                power /= base
-        else:
-            inverse = 1.0 / (q + i)
-            power = inverse
-            for j in range(order - 1):
-                power *= inverse
-        total += power
-    w = q + 16.0
-    inverse = 1.0 / w
-    b = inverse
-    for j in range(order - 1):
-        b *= inverse
-    total += b * w / (s - 1.0) + 0.5 * b
-    a = s
-    b = b / w
-    total += a * b / 12.0
-    a = a * (s + 1.0) * (s + 2.0)
-    b = b / (w * w)
-    total -= a * b / 720.0
-    a = a * (s + 3.0) * (s + 4.0)
-    b = b / (w * w)
-    total += a * b / 30240.0
-    a = a * (s + 5.0) * (s + 6.0)
-    b = b / (w * w)
-    total -= a * b / 1209600.0
-    derivative = (scale * total).to(x.dtype)
-    return (g.to(dtype) * derivative.to(dtype)).to(x.dtype)
-
-
-@triton.jit
-def _polygamma_kernel(
-    G,
-    X,
-    O,
-    N: tl.constexpr,
-    SH: tl.constexpr,
-    XS: tl.constexpr,
-    GS: tl.constexpr,
-    XC: tl.constexpr,
-    GC: tl.constexpr,
-    ORDER: tl.constexpr,
-    SCALE: tl.constexpr,
-    B: tl.constexpr,
-):
-    i = tl.program_id(0) * B + tl.arange(0, B)
-    xo = i if XC else linear_offset(i, SH, XS)
-    go = i if GC else linear_offset(i, SH, GS)
-    x = tl.load(X + xo, i < N, other=1)
-    g = tl.load(G + go, i < N, other=0)
-    value = _polygamma_value(g, x, ORDER, SCALE)
-    tl.store(O + i, value, i < N)
-
-
-def _make_strided_polygamma_plan(x, n):
-    shape, dtype, device, count = (tuple(x.shape), x.dtype, x.device, x.numel())
-    scale = (-1.0 if n % 2 else 1.0) * math.factorial(n + 1)
-    grid = (count + 255) // 256
-
-    def backward(grad, saved):
-        out = torch.empty(shape, dtype=dtype, device=device)
-        if count:
-            xc, gc = (saved.is_contiguous(), grad.is_contiguous())
-            xs = () if xc else tuple(saved.stride())
-            gs = () if gc else tuple(grad.stride())
-            constants = (count, shape, xs, gs, xc, gc, n + 2, scale, 256)
-            key = (
-                device,
-                dtype,
-                grad.dtype,
-                constants,
-                saved.data_ptr() & 15,
-                grad.data_ptr() & 15,
-            )
-            with torch_device_fn.device(device):
-                launch = _CODE.get(key)
-                if launch is None:
-                    compiled = _polygamma_kernel[grid,](
-                        grad, saved, out, *constants, enable_fp_fusion=False
-                    )
-                    _CODE[key] = compiled[grid, 1, 1]
-                else:
-                    launch(grad, saved, out, *constants)
-        return out
-
-    return backward
-
-
-def make_polygamma_plan(x, n):
-    shape, dtype, device, count = tuple(x.shape), x.dtype, x.device, x.numel()
-    scale = (-1.0 if n % 2 else 1.0) * math.factorial(n + 1)
-    grid = ((count + 255) // 256, 1, 1)
-    constants = (count, shape, (), (), True, True, n + 2, scale, 256)
-    common_key = (device, dtype, dtype, constants, 0, 0)
-    common = _CODE.get(common_key)
-    strided = _make_strided_polygamma_plan(x, n)
-
-    def backward(grad, saved):
-        nonlocal common
-        if not saved.is_contiguous() or not grad.is_contiguous() or grad.dtype != dtype:
-            return strided(grad, saved)
-        if count and torch_device_fn.current_device() != device.index:
-            with torch_device_fn.device(device):
-                return backward(grad, saved)
-        out = torch.empty_like(saved, memory_format=torch.contiguous_format)
-        if count:
-            sa, ga = saved.data_ptr() & 15, grad.data_ptr() & 15
-            aligned = sa == 0 and ga == 0
-            launch = (
-                common
-                if aligned
-                else _CODE.get((device, dtype, dtype, constants, sa, ga))
-            )
-            args = (grad, saved, out, *constants)
-            if launch is None:
-                compiled = _polygamma_kernel[grid](*args, enable_fp_fusion=False)
-                launch = compiled[grid]
-                _CODE[(device, dtype, dtype, constants, sa, ga)] = launch
-            else:
-                launch(*args)
-            if aligned:
-                common = launch
-        return out
-
-    # Plans retain metadata/executables only. Each call consumes current saved
-    # tensors and gradients, allocates a fresh result and uses the current stream.
-    return backward
-
-
 _pow = tl_extra_shim.pow
 logger = logging.getLogger(__name__)
 
@@ -385,8 +214,29 @@ def trigamma_func(x):
     return _trigamma_body(x.to(tl.float32))
 
 
+_HAS_FP64 = tl.constexpr(device.support_fp64)
+
+
+@triton.jit
+def _zeta_power(x, s, INTEGER: tl.constexpr):
+    if INTEGER == 0:
+        return _pow(x, -s)
+    else:
+        # s = order + 1 is a positive integer. Squaring works for
+        # negative bases too, unlike exp(-s*log(x)).
+        base = 1.0 / x
+        result = tl.full(x.shape, 1.0, x.dtype)
+        for bit in tl.static_range(32):
+            if (INTEGER >> bit) & 1:
+                result = result * base
+            if (INTEGER >> (bit + 1)) > 0:
+                base = base * base
+        return result
+
+
 @pointwise_dynamic(
-    is_tensor=[True, False, False],
+    is_tensor=[True, False, False, False],
+    dtypes=[None, None, None, tl.constexpr],
     promotion_methods=[(0, "INT_TO_FLOAT")],
     # The zeta expansion exceeds the Ascend 910B unified buffer at tile 512.
     config=(
@@ -396,23 +246,24 @@ def trigamma_func(x):
     ),
 )
 @triton.jit
-def polygamma_zeta_func(x, s, scale):
+def polygamma_zeta_func(x, s, scale, INTEGER: tl.constexpr):
     # Cephes Euler-Maclaurin expansion of the Hurwitz zeta function.
-    q = x.to(tl.float32)
-    s = s.to(tl.float32)
-    scale = scale.to(tl.float32)
-    total = _pow(q, -s)
+    dtype: tl.constexpr = tl.float64 if INTEGER and _HAS_FP64 else tl.float32
+    q = x.to(dtype)
+    s = s.to(dtype)
+    scale = scale.to(dtype)
+    total = _zeta_power(q, s, INTEGER)
     a = q
     for _ in range(9):
         a += 1.0
-        total += _pow(a, -s)
+        total += _zeta_power(a, s, INTEGER)
     for _ in range(7):
         cont = a <= 9.0
         a = tl.where(cont, a + 1.0, a)
-        total = tl.where(cont, total + _pow(a, -s), total)
+        total = tl.where(cont, total + _zeta_power(a, s, INTEGER), total)
     w = a
     w2 = w * w
-    b = _pow(w, -s)
+    b = _zeta_power(w, s, INTEGER)
     total += b * w / (s - 1.0) - 0.5 * b
     ap = s
     b = b / w
@@ -499,7 +350,7 @@ def _polygamma_inplace_raw(A, n):
         trigamma_func(A, out0=A)
     else:
         s, scale = _polygamma_zeta_args(n)
-        polygamma_zeta_func(A, s, scale, out0=A)
+        polygamma_zeta_func(A, s, scale, 0, out0=A)
     return A
 
 
@@ -517,7 +368,7 @@ def polygamma_out(n, A, out):
         trigamma_func(A, out0=out)
     else:
         s, scale = _polygamma_zeta_args(n)
-        polygamma_zeta_func(A, s, scale, out0=out)
+        polygamma_zeta_func(A, s, scale, 0, out0=out)
     return out
 
 
@@ -538,7 +389,7 @@ def _polygamma_raw(n, A):
             )
         return trigamma_func(A)
     s, scale = _polygamma_zeta_args(n)
-    return polygamma_zeta_func(A, s, scale)
+    return polygamma_zeta_func(A, s, scale, 0)
 
 
 def _reverse_spec(x, order, inplace):
@@ -556,7 +407,7 @@ def _reverse_spec(x, order, inplace):
             block = _SMALL_BLOCK if x.numel() <= _SMALL_N_THRESHOLD else 1024
             return trigamma_kernel_small, dict(BLOCK=block, num_warps=8), ()
         return trigamma_kernel, "auto", ()
-    return None
+    return polygamma_zeta_func, None, (*_polygamma_zeta_args(order), order + 1)
 
 
 def _reverse(spec, grad, x):
@@ -600,8 +451,6 @@ class _PolygammaFunction(torch.autograd.Function):
         if n < 0:
             raise RuntimeError("polygamma(n, x) does not support negative n.")
         ctx.spec = _reverse_spec(value, n, inplace)
-        if ctx.spec is None:
-            ctx.poly_plan = make_polygamma_plan(value, n)
         ctx.save_for_backward(copy_tensor(value) if inplace else value)
         if inplace:
             ctx.mark_dirty(value)
@@ -609,7 +458,7 @@ class _PolygammaFunction(torch.autograd.Function):
         result = _polygamma_raw(n, value)
         # Capture the actual forward tuning decision. Do not depend
         # on which shape ran most recently when backward is called.
-        if ctx.spec is not None and ctx.spec[1] == "auto" and value.numel():
+        if ctx.spec[1] == "auto" and value.numel():
             tuner = ctx.spec[0]
             ctx.spec = (tuner.fn, tuner.best_config.all_kwargs(), ())
         return result
@@ -617,6 +466,4 @@ class _PolygammaFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         (value,) = ctx.saved_tensors
-        if ctx.spec is None:
-            return (None, ctx.poly_plan(grad, value), None)
         return None, _reverse(ctx.spec, grad, value), None

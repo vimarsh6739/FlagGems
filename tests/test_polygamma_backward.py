@@ -491,6 +491,7 @@ def test_higher_order_index_uses_compact_derivative_loop(dtype, order, strided):
         (1, "small"),
         (1, "tuned"),
         (1, "pointwise"),
+        (2, "pointwise"),
     ],
 )
 def test_vtc_polygamma(order, layout):
