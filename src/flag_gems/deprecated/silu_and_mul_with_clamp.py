@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -37,36 +38,6 @@ def silu_and_mul_with_clamp_kernel(x, y, limit):
     return gate_silu * up
 
 
-@pointwise_dynamic(
-    promotion_methods=[
-        (0, 1, 2, 3, "DEFAULT"),
-        (0, 1, 2, 3, "DEFAULT"),
-    ],
-    num_outputs=2,
-)
-@triton.jit
-def silu_and_mul_with_clamp_grad_kernel(x, y, dgrad, limit):
-    x_fp32 = x.to(tl.float32)
-    y_fp32 = y.to(tl.float32)
-    dgrad_fp32 = dgrad.to(tl.float32)
-    limit_fp32 = limit.to(tl.float32)
-
-    gate = tl.minimum(x_fp32, limit_fp32)
-    up = tl.minimum(tl.maximum(y_fp32, -limit_fp32), limit_fp32)
-
-    sig = 1 / (1 + tl.exp(-gate))
-    gate_silu = gate * sig
-    d_gate_silu = sig * (1 + gate * (1 - sig))
-
-    gate_mask = x_fp32 <= limit_fp32
-    up_mask = (y_fp32 >= -limit_fp32) & (y_fp32 <= limit_fp32)
-
-    dx = dgrad_fp32 * up * d_gate_silu * gate_mask.to(tl.float32)
-    dy = dgrad_fp32 * gate_silu * up_mask.to(tl.float32)
-
-    return dx, dy
-
-
 class SiluAndMulWithClamp(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, y, limit):
@@ -79,7 +50,9 @@ class SiluAndMulWithClamp(torch.autograd.Function):
     def backward(ctx, dgrad):
         x, y, limit_tensor = ctx.saved_tensors
         logger.debug("GEMS SILU_AND_MUL_WITH_CLAMP_BACKWARD")
-        dx, dy = silu_and_mul_with_clamp_grad_kernel(x, y, dgrad, limit_tensor)
+        dx, dy = pointwise_vjp(
+            silu_and_mul_with_clamp_kernel, dgrad, x, y, limit_tensor, active=(0, 1)
+        )
         return dx, dy, None
 
 

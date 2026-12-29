@@ -78,3 +78,19 @@ def test_silu_and_mul_with_clamp_out(shape, dtype, limit):
 
     assert ret is out
     utils.gems_assert_close(out, ref_out, dtype)
+
+
+@pytest.mark.silu_and_mul_with_clamp
+def test_clamp_boundary_vjp():
+    x = torch.tensor(
+        [1.5, -1.5, 2.0, -2.0], device=flag_gems.device, requires_grad=True
+    )
+    y = torch.tensor([1.5, -1.5, 0.5, 3.0], device=x.device, requires_grad=True)
+    dy = torch.tensor([-2.0, 1.0, 3.0, 0.7], device=x.device)
+    out = flag_gems.silu_and_mul_with_clamp(x, y, 1.5)
+    ref = torch.nn.functional.silu(x.double().clamp(max=1.5)) * y.double().clamp(
+        -1.5, 1.5
+    )
+    actual = torch.autograd.grad(out, (x, y), dy)
+    expected = torch.autograd.grad(ref, (x, y), dy.double())
+    torch.testing.assert_close(actual, expected)
