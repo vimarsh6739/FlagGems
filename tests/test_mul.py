@@ -1195,9 +1195,19 @@ def test_mul_backward_fused_kernel_count(dtype):
         for event in prof.key_averages()
         if event.device_time_total > 0
     ]
-    backward = [(name, count) for name, count in launches if "mul_backward" in name]
+    backward = [
+        (name, count) for name, count in launches if "revdiffemul_kernel" in name
+    ]
     assert len(backward) == 1 and backward[0][1] == 1, launches
-    assert sum(count for _, count in launches) == 1, launches
+    # The generated reverse has one compute kernel and two input
+    # shadows that are explicitly initialized before the launch.
+    fills = [
+        (name, count)
+        for name, count in launches
+        if "FillFunctor" in name or "Memset" in name
+    ]
+    assert sum(count for _, count in fills) == 2, launches
+    assert sum(count for _, count in launches) == 3, launches
 
 
 @pytest.mark.mul
@@ -1368,6 +1378,7 @@ def test_train_heads(hopper_device):
         ((7, 5, 13), (1, 5, 1), False, False),
         ((7, 5, 13), (1, 5, 1), False, True),
         ((7, 5, 13), (1, 5, 1), True, False),
+        ((7, 5, 13), (1, 5, 1), True, True),
     ],
 )
 @pytest.mark.parametrize("mask", [(True, True), (True, False), (False, True)])
