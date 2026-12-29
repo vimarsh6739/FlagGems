@@ -85,7 +85,7 @@ def _bn_fused(
     shift = tl.sum(centered, 0) / M
     delta = tl.where(r < M, centered - shift, 0)
     var = tl.sum(delta * delta, 0) / M
-    inv = _bn_rsqrt(var + EPS)
+    inv = (1.0 / tl.sqrt(var + EPS)) if DOUBLE else tl.rsqrt(var + EPS)
     mean = anchor + shift
     tl.store(Mean + c, mean)
     tl.store(Inv + c, inv)
@@ -784,31 +784,74 @@ class _CudnnBatchNormVTC(_CudnnBatchNorm):
         active = tuple(bind(a, g) for a, g in zip(args, grads))
         seed = vtc.DuplicatedNoNeed.from_seed(grad_output.contiguous().to(w.dtype))
         with torch_device_fn.device(x.device):
-            if double and x.is_contiguous():
-                block = min(triton.next_power_of_2(m), _ELEMENT_BLOCK)
+            if not ctx.training:
+                if double and x.is_contiguous():
+                    block = min(triton.next_power_of_2(m), _ELEMENT_BLOCK)
+                    reverse = vtc.autodiff(
+                        _bn_eval_fp64.jit_function,
+                        fast_math=True,
+                        zeroed_grad_args=names,
+                    )
+                    reverse[(c, triton.cdiv(m, block))](
+                        *active,
+                        bind(mean),
+                        bind(stat),
+                        seed,
+                        m,
+                        s,
+                        c * s,
+                        s,
+                        1,
+                        eps,
+                        block,
+                    )
+                else:
+                    size = point.numel()
+                    reverse = vtc.autodiff(
+                        _bn_apply.jit_function, fast_math=True, zeroed_grad_args=names
+                    )
+                    reverse[(triton.cdiv(size, _ELEMENT_BLOCK),)](
+                        *active,
+                        bind(mean),
+                        bind(stat),
+                        seed,
+                        size,
+                        c,
+                        s,
+                        False,
+                        False,
+                        eps,
+                        _ELEMENT_BLOCK,
+                        double,
+                    )
+            elif m <= 2048:
+                # Disable the running update on reverse. Per-channel moments
+                # are computed before that side effect and are independent of it.
+                reuse = x.is_contiguous() and x.dtype == point.dtype
                 reverse = vtc.autodiff(
-                    _bn_eval_fp64.jit_function, fast_math=True, zeroed_grad_args=names
+                    _bn_fused.jit_function,
+                    fast_math=True,
+                    zeroed_grad_args=names,
+                    saved_output_args=("Mean", "Inv") if reuse else (),
                 )
-                reverse[(c, triton.cdiv(m, block))](
-                    *active, bind(mean), bind(stat), seed, m, s, c * s, s, 1, eps, block
-                )
-            else:
-                size = point.numel()
-                reverse = vtc.autodiff(
-                    _bn_apply.jit_function, fast_math=True, zeroed_grad_args=names
-                )
-                reverse[(triton.cdiv(size, _ELEMENT_BLOCK),)](
+                if not reuse:
+                    mean, stat = torch.empty_like(mean), torch.empty_like(stat)
+                reverse[(c,)](
                     *active,
+                    None,
+                    None,
+                    seed,
                     bind(mean),
                     bind(stat),
-                    seed,
-                    size,
-                    c,
+                    m,
                     s,
+                    c * s,
+                    s,
+                    1,
                     False,
-                    False,
+                    0.0,
                     eps,
-                    _ELEMENT_BLOCK,
+                    triton.next_power_of_2(m),
                     double,
                 )
         if dx is not None:
@@ -827,7 +870,7 @@ def cudnn_batch_norm_vtc(
     epsilon,
 ):
     """Generate derivatives of the generic cuDNN-compatible Triton kernels."""
-    if training:
+    if training and input.numel() > 2048 * input.shape[1]:
         raise NotImplementedError(
             "No generated derivative for this cuDNN batch normalization specialization"
         )
