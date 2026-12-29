@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import unary_vjp
+
 
 @triton.jit
 def erfinv_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
@@ -44,7 +46,8 @@ def erfinv_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     pl = 2.46640727e-01 + pl * wl
     pl = 1.50140941e00 + pl * wl
 
-    wh = tl.sqrt(w) - 3.0
+    # Keep sqrt away from its pole on lanes using the low polynomial.
+    wh = tl.sqrt(tl.where(use_low, 5.0, w)) - 3.0
     ph = -2.00214257e-04
     ph = 1.00950558e-04 + ph * wh
     ph = 1.34934322e-03 + ph * wh
@@ -119,3 +122,8 @@ def erfinv_out(x: torch.Tensor, out: torch.Tensor):
         _launch_erfinv_kernel(x_in, tmp)
         out.copy_(tmp)
         return out
+
+
+def primal_vjp(grad, x):
+    """Differentiate the contiguous CUDA specialization at x."""
+    return unary_vjp(erfinv_kernel, grad, x)
