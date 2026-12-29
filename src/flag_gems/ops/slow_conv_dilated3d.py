@@ -54,6 +54,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.dot_precision import dot_input_precision
+from flag_gems.utils.vtc_conv import conv_launch
 
 logger = logging.getLogger(__name__)
 
@@ -81,14 +82,14 @@ def _conv3d_mixed(
     b_ptr,
     out_ptr,
     N,
-    CIN,
+    CIN: tl.constexpr,
     D,
     H,
     W,
     COUT,
-    KD,
-    KH,
-    KW,
+    KD: tl.constexpr,
+    KH: tl.constexpr,
+    KW: tl.constexpr,
     SD,
     SH,
     SW,
@@ -403,6 +404,7 @@ def _launch(
     HO,
     WO,
     P_TOTAL,
+    needs=None,
 ):
     KD, KH, KW = kernel_size
     SD, SH, SW = stride
@@ -444,9 +446,16 @@ def _launch(
     num_warps = 8 if BLOCK_CO * BLOCK_P > 2048 else 4
     stage_args = {"num_stages": 1} if runtime.device.vendor_name == "metax" else {}
 
+    # Three stages of a 64-wide FP64 load tile exceed 100 KiB on
+    # Blackwell. Keep the contraction and tile, but stream one stage.
+    if fp64 and BK >= 64:
+        stage_args = {"num_stages": 1}
     grid = (triton.cdiv(P_TOTAL, BLOCK_P), triton.cdiv(COUT, BLOCK_CO), N)
     with torch_device_fn.device(inp.device):
-        _conv3d_mixed[grid](
+        return conv_launch(
+            _conv3d_mixed,
+            grid,
+            needs,
             inp,
             weight,
             bias if bias is not None else weight,

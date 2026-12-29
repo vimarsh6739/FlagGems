@@ -90,3 +90,33 @@ def _run_slow_conv_dilated3d_backward(
     )
     utils.gems_assert_close(gi, ref_grads[0], dtype, atol=_atol(dtype))
     utils.gems_assert_close(gw, ref_grads[1], dtype, atol=_atol(dtype))
+
+
+@pytest.mark.slow_conv_dilated3d_backward
+@pytest.mark.parametrize("batched", [False, True])
+def test_vtc_dilated3d(batched):
+    x = torch.randn(2, 3, 6, 8, 7, device=flag_gems.device).transpose(-1, -2)
+    x = x if batched else x[0]
+    weight = torch.randn(5, 3, 2, 3, 2, device=x.device).transpose(2, 4)
+    kernel = (2, 3, 2)
+    stride, pad, dilation = (2, 1, 2), (1, 2, 1), (1, 2, 1)
+    a, w = [t.cpu().double().requires_grad_() for t in (x, weight)]
+    expected = torch.nn.functional.conv3d(a, w, None, stride, pad, dilation)
+    out = flag_gems.slow_conv_dilated3d(x, weight, kernel, None, stride, pad, dilation)
+    torch.testing.assert_close(out.cpu().double(), expected, atol=1e-5, rtol=1e-5)
+    g = torch.randn_like(out).contiguous()
+    for dy in (g, torch.zeros_like(g), -g, g):
+        old = dy.clone()
+        grads = flag_gems.slow_conv_dilated3d_backward(
+            dy, x, weight, kernel, stride, pad, dilation
+        )
+        ref = torch.autograd.grad(
+            expected, (a, w), dy.cpu().double(), retain_graph=True
+        )
+        for actual, want in zip(grads, ref):
+            torch.testing.assert_close(
+                actual.cpu().double(), want, rtol=1e-5, atol=1e-5
+            )
+        assert torch.equal(dy, old)
+        assert torch.equal(x.cpu().double(), a)
+        assert torch.equal(weight.cpu().double(), w)
