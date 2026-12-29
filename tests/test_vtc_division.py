@@ -109,3 +109,20 @@ def _check(module, specialization, dtype, monkeypatch, broadcast=False):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_true_divide_flat(dtype, monkeypatch):
     _check("true_divide", "flat", dtype, monkeypatch)
+
+
+@pytest.mark.true_divide
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_true_divide_general(dtype, monkeypatch):
+    _check("true_divide", "general", dtype, monkeypatch)
+
+
+@pytest.mark.true_divide
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_general_broadcast(dtype, monkeypatch):
+    _check("true_divide", "general", dtype, monkeypatch, True)
+
+
+@pytest.mark.true_divide
+def test_vtc_general_expanded(monkeypatch):
+    _check("true_divide", "general", torch.float32, monkeypatch, "expanded")

@@ -135,15 +135,20 @@ def _div_general_kernel(
     NDIM: tl.constexpr,
     A_SCALAR: tl.constexpr,
     B_SCALAR: tl.constexpr,
+    STEPS: tl.constexpr = 0,
 ):
     pid = tl.program_id(0)
     arange = tl.arange(0, BLOCK).to(tl.int64)
     base = pid.to(tl.int64) * BLOCK
     step = tl.num_programs(0).to(tl.int64) * BLOCK
 
-    for start in range(base, n, step):
+    # The forward keeps the exact per-program trip count. For AD
+    # use a host-known upper bound and mask the final partial wave.
+    trips = STEPS if STEPS else 1 + (n - 1 - base) // step
+    for k in range(trips):
+        start = base + k * step
         tid = start + arange
-        mask = tid < n
+        mask = (tid >= 0) & (tid < n)
 
         t = tid
         i0 = t % d0
@@ -444,3 +449,37 @@ def flat_vjp(grad, x, y, needs=(True, True)):
                 num_warps=1,
             )
     return tuple(parts)
+
+
+def general_vjp(grad, x, y, needs=(True, True)):
+    """Reverse the original eight-dimensional offset and broadcast mapping."""
+    points, parts, args, zeroed = _bind_inputs(x, y, grad, needs)
+    shape = grad.shape
+    if len(shape) > _MAX_DIMS:
+        raise ValueError("Too many dimensions for the general launch")
+    n = grad.numel()
+    if n and zeroed:
+        a, b = (_padded(_broadcast_strides(t, shape)) for t in points)
+        strides = _padded(tuple(grad.contiguous().stride()))
+        grid = (min(triton.cdiv(n, _BLOCK), _MAX_GRID),)
+        with torch_device_fn.device(x.device):
+            reverse = vtc.autodiff(
+                _div_general_kernel, fast_math=True, zeroed_grad_args=zeroed
+            )
+            reverse[grid](
+                *args,
+                0.0,
+                0.0,
+                *a,
+                *b,
+                *strides,
+                *_padded(shape, fill=1),
+                n,
+                BLOCK=_BLOCK,
+                NDIM=len(shape),
+                A_SCALAR=False,
+                B_SCALAR=False,
+                STEPS=triton.cdiv(n, grid[0] * _BLOCK),
+                num_warps=_NUM_WARPS,
+            )
+    return tuple(t.to(grad.dtype) if t is not None else None for t in parts)
