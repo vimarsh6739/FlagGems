@@ -22,6 +22,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc_linear import linear_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -146,3 +147,52 @@ def diag_embed(x, offset=0, dim1=-2, dim2=-1):
     copy_func.instantiate(x.ndim)(x, out0=y_diagonal_view)
 
     return y
+
+
+class _DiagEmbedVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, offset, d1, d2):
+        y = diag_embed(x, offset, d1, d2)
+        rank = y.ndim
+        d1, d2 = d1 % rank, d2 % rank
+        if d1 > d2:
+            d1, d2, offset = d2, d1, -offset
+        ctx.geometry = (x.shape, d1, d2, offset)
+        ctx.dense = (
+            runtime.device.vendor_name == "nvidia"
+            and y.numel() <= 2**22
+            and not (x.is_neg() or x.is_conj())
+        )
+        return y
+
+    @staticmethod
+    def backward(ctx, grad):
+        shape, d1, d2, offset = ctx.geometry
+        point = grad.new_zeros(shape)
+        count = grad.numel()
+        if ctx.dense:
+            block = 256 if count <= 65536 else 1024
+            dx = linear_vjp(
+                _diag_embed_dense,
+                (triton.cdiv(count, block),),
+                grad,
+                point,
+                count,
+                tuple(grad.shape),
+                point.stride(),
+                d1,
+                d2,
+                offset,
+                False,
+                block,
+                num_warps=4,
+            )
+        else:
+            raise NotImplementedError("Expected dense embedding")
+        return dx, None, None, None
+
+
+def diag_embed_vtc(x, offset=0, dim1=-2, dim2=-1):
+    if not x.is_floating_point():
+        raise TypeError("Expected real floating input")
+    return _DiagEmbedVTC.apply(x, offset, dim1, dim2)

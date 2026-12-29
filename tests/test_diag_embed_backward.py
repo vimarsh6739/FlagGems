@@ -114,3 +114,28 @@ def test_diag_embed_backward_use_gems_entry():
         flag_gems.current_work_registrar = previous_registrar
 
     utils.gems_assert_equal(res_grad, ref_grad.to(torch.float32))
+
+
+@pytest.mark.parametrize("shape,k,d1,d2", [((3, 7, 15), -2, 3, 1), ((2, 41), 4, 0, -1)])
+def test_vtc_diag_embed(shape, k, d1, d2):
+    from flag_gems.ops.diag_embed import diag_embed_vtc
+
+    torch.manual_seed(912)
+    x = torch.randn(*shape, device=flag_gems.device)
+    original = x.clone()
+    a = x.cpu().double().requires_grad_()
+    ref = torch.diag_embed(a, k, d1, d2)
+    y = diag_embed_vtc(x.requires_grad_(), k, d1, d2)
+    torch.testing.assert_close(y.cpu(), ref.float(), rtol=0, atol=0)
+    seed = torch.randn_like(y)
+    old = seed.clone()
+    (want,) = torch.autograd.grad(ref, a, seed.cpu().double())
+    for g in (seed, torch.zeros_like(seed), seed):
+        (dx,) = torch.autograd.grad(y, x, g, retain_graph=True)
+        torch.testing.assert_close(
+            dx.cpu(),
+            want.float() if g is seed else torch.zeros_like(want, dtype=x.dtype),
+            rtol=0,
+            atol=0,
+        )
+    assert torch.equal(x, original) and torch.equal(seed, old)
