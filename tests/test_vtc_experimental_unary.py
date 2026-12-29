@@ -101,3 +101,11 @@ def test_vtc_threshold(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_erfinv(dtype):
     _check("erfinv", dtype)
+
+
+@pytest.mark.trunc
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float16, torch.bfloat16, torch.float64]
+)
+def test_vtc_trunc(dtype):
+    _check("trunc", dtype)

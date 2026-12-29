@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import unary_vjp
+
 
 @triton.jit
 def trunc_kernel(
@@ -135,3 +137,8 @@ def trunc_out(input: torch.Tensor, out: torch.Tensor):
             out.copy_(out_c)
 
     return out
+
+
+def primal_vjp(grad, x):
+    """Differentiate the contiguous CUDA specialization at x."""
+    return unary_vjp(trunc_kernel, grad, x, DTYPE_CODE=_dtype_code(x))
