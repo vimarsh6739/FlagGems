@@ -252,7 +252,7 @@ def _std_mean_row_complex_kernel(
     out_std,
     out_mean,
     M,
-    N,
+    N: tl.constexpr,
     denominator,
     denominator_low_bits,
     denominator_high_bits,
@@ -2362,7 +2362,5 @@ def _reverse_moments(x, dims, n, denom, saved):
             len(dims),
             block,
         )
-    if complex_input:
-        raise NotImplementedError("Expected a real input")
-    kernel = _std_mean_row_kernel
+    kernel = _std_mean_row_complex_kernel if complex_input else _std_mean_row_kernel
     return _moment_reverse(kernel, (m,), point, saved, m, n, *denom, block)
