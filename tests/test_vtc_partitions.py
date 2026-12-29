@@ -59,3 +59,27 @@ def test_vtc_cumsum_blocks(steps):
         return torch.stack([b.sum(1) for b in a.split(chunk, 1)], dim=1)
 
     _check(x, y, oracle, lambda g: m.block_totals_vjp(g, x, tile, steps))
+
+
+@pytest.mark.cumprod
+@pytest.mark.parametrize("steps", [1, 3])
+def test_vtc_cumprod_blocks(steps):
+    torch.manual_seed(41)
+    m = import_module("flag_gems.ops.cumprod")
+    x = torch.randn(7, 1559, device=flag_gems.device)
+    x = x.sign()
+    x[:, ::17] *= -1
+    x[0, 19] = 0
+    x[1, 57:59] = 0
+    tile = 128
+    chunk = tile * steps
+    count = (x.size(1) + chunk - 1) // chunk
+    y = x.new_empty(len(x), count)
+    m.reduce_then_scan_block_product_kernel_row[(len(x), count, 1)](
+        x, y, x.size(1), steps, tile, num_warps=4
+    )
+
+    def oracle(a):
+        return torch.stack([b.prod(1) for b in a.split(chunk, 1)], dim=1)
+
+    _check(x, y, oracle, lambda g: m.block_totals_vjp(g, x, tile, steps))

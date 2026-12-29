@@ -353,18 +353,20 @@ def reduce_then_scan_block_product_kernel_row(
     in_ptr,
     block_product_ptr,
     N,
-    tiles_per_cta,
+    tiles_per_cta: tl.constexpr,
     TILE_SIZE: tl.constexpr,
 ):
     pid_n = tl.program_id(1).to(tl.int64)
     pid_m = tl.program_id(0).to(tl.int64)
     num_programs_n = tl.num_programs(1)
     block_offset = pid_n * (tiles_per_cta * TILE_SIZE)
-    block_end = min(block_offset + tiles_per_cta * TILE_SIZE, N)
 
     acc_dtype: tl.constexpr = get_prod_accum_type(block_product_ptr.type.element_ty)
     acc = tl.full((TILE_SIZE,), value=1, dtype=acc_dtype)
-    for start in range(block_offset, block_end, TILE_SIZE):
+    # The grid already partitions the row. A constexpr bound
+    # also covers a final partial group with the original mask.
+    for tile in range(tiles_per_cta):
+        start = block_offset + tile * TILE_SIZE
         offsets = start + tl.arange(0, TILE_SIZE)
         x = tl.load(in_ptr + pid_m * N + offsets, mask=offsets < N, other=1).to(
             acc_dtype
@@ -900,4 +902,13 @@ def cumprod_axis_vjp(grad, x, y, dim):
         c,
         1,
         _scan_block_size(max(1, b)),
+    )
+
+
+def block_totals_vjp(grad, x, tile, tiles_per_cta=1):
+    """Reverse an isolated row reduction into contiguous block totals."""
+    from flag_gems.utils.vtc_partitions import block_vjp
+
+    return block_vjp(
+        reduce_then_scan_block_product_kernel_row, grad, x, tile, tiles_per_cta
     )
