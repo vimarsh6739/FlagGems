@@ -19,8 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry, pointwise_dynamic
+from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -28,30 +28,11 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "COMPLEX_TO_FLOAT")])
 @triton.jit
 def abs_func(x):
+    if x.dtype.is_floating():
+        # Make the value at zero independent of x. Preserve unordered values
+        # without propagating a nonzero subgradient through them.
+        return tl.where(x == 0, 0.0, tl.where(x == x, tl.abs(x), float("nan")))
     return tl.abs(x)
-
-
-@libentry()
-@triton.jit
-def _abs_backward_kernel(
-    grad_output_ptr,
-    input_ptr,
-    grad_input_ptr,
-    n_elements,
-    BLOCK_SIZE: tl.constexpr,
-    LARGE: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    if LARGE:
-        pid = pid.to(tl.int64)
-    tile_start = pid * BLOCK_SIZE
-    offsets = tile_start + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-
-    grad_output = tl.load(grad_output_ptr + offsets, mask=mask, other=0.0)
-    input = tl.load(input_ptr + offsets, mask=mask, other=0.0)
-    sign = (input > 0).to(tl.float32) - (input < 0).to(tl.float32)
-    tl.store(grad_input_ptr + offsets, grad_output * sign, mask=mask)
 
 
 def abs_backward(grad_output, input):
@@ -64,26 +45,7 @@ def abs_backward(grad_output, input):
     if grad_output.dtype != input.dtype:
         raise ValueError("abs_backward: grad_output and input must have the same dtype")
 
-    input = input.contiguous()
-    grad_output = grad_output.contiguous()
-    grad_input = torch.empty_like(input, memory_format=torch.contiguous_format)
-    n_elements = input.numel()
-    if n_elements == 0:
-        return grad_input
-
-    # A 1024-element tile amortizes launch overhead for this memory-bound kernel
-    # while providing enough blocks to saturate large NVIDIA GPUs.
-    block_size = 1024
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
-    with torch_device_fn.device(input.device):
-        _abs_backward_kernel[grid](
-            grad_output.reshape(-1),
-            input.reshape(-1),
-            grad_input.reshape(-1),
-            n_elements,
-            BLOCK_SIZE=block_size,
-            LARGE=n_elements > 2147483647,
-        )
+    (grad_input,) = pointwise_vjp(abs_func, grad_output, input)
     return grad_input
 
 

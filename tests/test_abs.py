@@ -150,5 +150,5 @@ def test_abs_backward_fused_kernel_count(dtype):
         for event in prof.key_averages()
         if event.device_time_total > 0
     ]
-    backward = [(name, count) for name, count in launches if "abs_backward" in name]
+    backward = [(name, count) for name, count in launches if "revdiffeabs_func" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
