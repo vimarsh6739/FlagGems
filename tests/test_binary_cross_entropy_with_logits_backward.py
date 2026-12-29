@@ -248,7 +248,9 @@ def _restore_registrar_state():
 
 
 @pytest.mark.binary_cross_entropy_with_logits_backward
-@pytest.mark.parametrize("weighted, positive", [(False, False), (True, False)])
+@pytest.mark.parametrize(
+    "weighted, positive", [(False, False), (True, False), (False, True)]
+)
 @pytest.mark.parametrize("active", [(0,), (1,), (0, 1)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_logits_vtc(dtype, active, weighted, positive):
@@ -288,3 +290,23 @@ def test_logits_vtc(dtype, active, weighted, positive):
         )
         for a, b in zip(got, ref):
             torch.testing.assert_close(a.cpu(), b.to(dtype))
+
+
+@pytest.mark.binary_cross_entropy_with_logits_backward
+def test_logits_infinite_weighted_scores():
+    x = torch.tensor(
+        [float("-inf"), float("-inf"), 0.0, float("inf"), float("inf")],
+        device=flag_gems.device,
+        requires_grad=True,
+    )
+    t = torch.linspace(0.0, 1.0, 5, device=x.device, requires_grad=True)
+    p = torch.tensor([0.5, 2.0, 0.5, 1.0, 2.0], device=x.device)
+    seed = torch.linspace(-1.0, 2.0, 5, device=x.device)
+    out = flag_gems.binary_cross_entropy_with_logits(x, t, pos_weight=p, reduction=0)
+    gold = torch.nn.functional.binary_cross_entropy_with_logits(
+        x.double(), t.double(), pos_weight=p.double(), reduction="none"
+    )
+    torch.testing.assert_close(out, gold.float(), equal_nan=True)
+    actual = torch.autograd.grad(out, (x, t), seed)
+    expected = torch.autograd.grad(gold, (x, t), seed.double())
+    torch.testing.assert_close(actual, expected, equal_nan=True)

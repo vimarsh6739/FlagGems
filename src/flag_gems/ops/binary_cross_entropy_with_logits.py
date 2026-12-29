@@ -53,10 +53,15 @@ def _bce_value(x, target, weight, positive, HAS_W: tl.constexpr, HAS_P: tl.const
     total = 1.0 + e
     log_term = tl.log(total) + (e - (total - 1.0)) / total
     log_sigmoid = tl.where(negative, value, 0.0) - log_term
-    coefficient = 1.0
     if HAS_P:
-        coefficient = 1.0 + (positive.to(tl.float32) - 1.0) * t
-    loss = (1.0 - t) * value - coefficient * log_sigmoid
+        # Separate the two label costs. Combining the coefficients first
+        # produces inf - inf in the target VJP at a negative infinite logit.
+        log_complement = tl.where(negative, 0.0, -value) - log_term
+        loss = -(1.0 - t) * log_complement - positive.to(tl.float32) * t * log_sigmoid
+        # ATen's primal is indeterminate for -inf logits with valid labels.
+        loss += tl.where(value == -float("inf"), float("nan"), 0.0)
+    else:
+        loss = (1.0 - t) * value - log_sigmoid
     if HAS_W:
         loss *= weight.to(tl.float32)
     return loss
@@ -246,6 +251,9 @@ class BCEWithLogitsFunction(torch.autograd.Function):
         elif weight is not None and pos_weight is None:
             fn = binary_cross_entropy_with_logits_weight_kernel
             params = (weight,)
+        elif weight is None and pos_weight is not None:
+            fn = binary_cross_entropy_with_logits_pos_weight_kernel
+            params = (pos_weight,)
         else:
             fn = None
         if fn is not None:
