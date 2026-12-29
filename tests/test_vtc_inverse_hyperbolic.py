@@ -100,3 +100,9 @@ def _check(name, dtype, shape=(67, 83)):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_arcsinh(dtype):
     _check("arcsinh", dtype)
+
+
+@pytest.mark.arcsinh_
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_arcsinh_inplace(dtype):
+    _check("arcsinh_inplace", dtype)

@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc_experimental import overwrite_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -32,12 +33,17 @@ def arcsinh_kernel_(x_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     mask = offsets < n_elements
 
     x = tl.load(x_ptr + offsets, mask=mask)
-    x32 = x.to(tl.float32)
-    x2 = x32 * x32
-    tmp = tl.sqrt(x2 + 1.0)
-    y32 = tl.log(x32 + tmp)
-    y = y32.to(x.dtype)
-
+    # Use the odd symmetry before evaluating the original log formula.
+    # For large negative x, x + sqrt(1+x*x) can round to zero.
+    z = x.to(tl.float32)
+    a = tl.where(z < 0.0, -z, z)
+    big = a > 1.0e10
+    safe = tl.where(big, 1.0, a)
+    mag = tl.log(safe + tl.sqrt(safe * safe + 1.0))
+    mag = tl.where(big, tl.log(tl.where(big, a, 1.0)) + 0.6931471805599453, mag)
+    signed = tl.where(z < 0.0, -mag, mag)
+    y_f32 = tl.where(a < 1.0e-4, z, signed)
+    y = y_f32.to(x.dtype)
     tl.store(x_ptr + offsets, y, mask=mask)
 
 
@@ -58,3 +64,8 @@ def arcsinh_(*args, **kwargs):
     with torch_device_fn.device(x.device):
         arcsinh_kernel_[grid](x, n_elements, BLOCK_SIZE=1024)
     return x
+
+
+def primal_vjp(grad, x):
+    """Differentiate the logarithmic core at the original point."""
+    return overwrite_vjp(arcsinh_kernel_, grad, x)
