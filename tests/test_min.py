@@ -319,20 +319,11 @@ def test_min_backward_dim_non_contiguous(dtype):
 
 
 @pytest.mark.min_backward
-def test_min_backward_grid_stride_and_large_grid_limit(monkeypatch):
+def test_min_backward_multi_tile_tail():
+    # The VTC path has no fill grid. Keep the original uneven shape and
+    # check every lane of its generated two-stage backward exactly.
     if flag_gems.vendor_name == "ascend":
         pytest.skip("Ascend min/min_dim vendor override is forward-only")
-    import importlib
-
-    module = importlib.import_module(flag_gems.min.__module__)
-    assert module._global_plan(65536 * 4096)[2] == 65535
-    original_plan = module._global_plan
-
-    def force_grid_stride(n_elements):
-        count_grid, count_block, _, fill_block, wide = original_plan(n_elements)
-        return count_grid, count_block, 1, fill_block, wide
-
-    monkeypatch.setattr(module, "_global_plan", force_grid_stride)
     inp = torch.randn(8193, device=flag_gems.device, requires_grad=True)
     ref_inp = inp.detach().clone().requires_grad_(True)
     (grad,) = torch.autograd.grad(flag_gems.min(inp), inp)
@@ -358,3 +349,38 @@ def test_vtc_min_single_ties(fill):
         (gold,) = torch.autograd.grad(ref, point, dy.double().cpu(), retain_graph=True)
         torch.testing.assert_close(grad.cpu(), gold.float())
     torch.testing.assert_close(x.cpu(), point.float(), equal_nan=True)
+
+
+@pytest.mark.min_backward
+@pytest.mark.parametrize("fill", [0.0, float("inf")])
+def test_vtc_min_multi_ties(fill):
+    x = torch.full((8195,), fill, device=flag_gems.device)
+    if fill == 0.0 or fill != fill:
+        x.zero_()
+        x[0] = x[1] = x[-1] = -32.0 if fill == 0.0 else fill
+    x.requires_grad_()
+    point = x.detach().cpu().double().requires_grad_()
+    out = flag_gems.min(x)
+    ref = point.min()
+    torch.testing.assert_close(out.cpu(), ref.float(), equal_nan=True)
+    seed = out.new_tensor(-3.75)
+    for dy in (seed, torch.zeros_like(seed), seed):
+        (grad,) = torch.autograd.grad(out, x, dy, retain_graph=True)
+        (gold,) = torch.autograd.grad(ref, point, dy.double().cpu(), retain_graph=True)
+        torch.testing.assert_close(grad.cpu(), gold.float())
+    torch.testing.assert_close(x.cpu(), point.float(), equal_nan=True)
+
+
+@pytest.mark.min_backward
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_vtc_min_many_unequal_ties(dtype):
+    # Counts 127 and 129 occur in different 256-lane tiles.
+    x = torch.full((65536,), 1.0, dtype=dtype, device=flag_gems.device)
+    x.view(256, 256)[:, :127] = 0.0
+    x.view(256, 256)[::3, 127:129] = 0.0
+    x.requires_grad_()
+    out = flag_gems.min(x)
+    (grad,) = torch.autograd.grad(out, x, out.new_tensor(0.813))
+    tied = grad[x == 0.0]
+    assert torch.equal(tied, tied[0].expand_as(tied))
+    torch.testing.assert_close(grad.sum(), out.new_tensor(0.813))

@@ -26,7 +26,12 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.limits import get_dtype_max
-from flag_gems.utils.vtc_extrema import flat_extremum, flat_vjp
+from flag_gems.utils.vtc_extrema import (
+    flat_extremum,
+    flat_vjp,
+    full_vjp,
+    global_storage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,13 +73,22 @@ def min_kernel_1(
 
 @libentry()
 @triton.jit
-def min_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
+def min_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr, multiplicity, peaks):
     offset = tl.arange(0, BLOCK_MID)
     mid_ptrs = mid + offset
     mask = offset < mid_size
     max_value = get_dtype_max(mid.type.element_ty)
     mid_val = tl.load(mid_ptrs, mask=mask, other=max_value)
-    min_val = tl.min(mid_val)
+    if (
+        mid.type.element_ty.is_floating()
+        and mid.type.element_ty.primitive_bitwidth >= 16
+    ):
+        peak = tl.load(peaks + offset, mask, other=max_value)
+        min_val, _, _, _ = flat_extremum(
+            peak, mask, mid_val, multiplicity, offset, False
+        )
+    else:
+        min_val = tl.min(mid_val)
     tl.store(out, min_val)
 
 
@@ -146,12 +160,12 @@ def min(inp):
     block_mid = triton.next_power_of_2(mid_size)
 
     dtype = inp.dtype
-    mid = torch.empty((mid_size,), dtype=dtype, device=inp.device)
+    (mid,), (counts, peaks) = global_storage(inp, mid_size, 1)
     out = torch.empty([], dtype=dtype, device=inp.device)
 
     with torch_device_fn.device(inp.device):
-        min_kernel_1[(mid_size, 1, 1)](inp, mid, M, block_size, None, None)
-        min_kernel_2[(1, 1, 1)](mid, out, mid_size, block_mid)
+        min_kernel_1[(mid_size, 1, 1)](inp, mid, M, block_size, counts, peaks)
+        min_kernel_2[(1, 1, 1)](mid, out, mid_size, block_mid, counts, peaks)
     return out
 
 
@@ -392,65 +406,6 @@ def min_dim(inp, dim=None, keepdim=False):
 
 @libentry(cache_binding=True)
 @triton.jit
-def min_backward_global_count_kernel(
-    inp,
-    result,
-    partials,
-    n_elements,
-    NUM_PROGRAMS: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-    INT64_OFFSET: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    if INT64_OFFSET:
-        pid = pid.to(tl.int64)
-    min_value = tl.load(result)
-    value_is_nan = min_value != min_value
-    total = tl.zeros((1,), dtype=tl.int32)
-    for start in range(pid * BLOCK_SIZE, n_elements, NUM_PROGRAMS * BLOCK_SIZE):
-        offset = start + tl.arange(0, BLOCK_SIZE)
-        mask = offset < n_elements
-        value = tl.load(inp + offset, mask=mask, other=0)
-        is_min = (value == min_value) | ((value != value) & value_is_nan)
-        total += tl.sum((is_min & mask).to(tl.int32))
-    # One partial sum per program: the buffer is freshly allocated, so it needs
-    # no pre-zeroing and the whole global adjoint costs two launches.
-    tl.store(partials + pid, tl.sum(total, axis=0))
-
-
-@libentry(cache_binding=True)
-@triton.jit
-def min_backward_global_fill_kernel(
-    inp,
-    grad_output,
-    result,
-    partials,
-    out,
-    n_elements,
-    NUM_PARTIALS: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-    INT64_OFFSET: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    if INT64_OFFSET:
-        pid = pid.to(tl.int64)
-    dtype = inp.type.element_ty
-    acc_dtype = tl.float64 if dtype is tl.float64 else tl.float32
-    min_value = tl.load(result)
-    value_is_nan = min_value != min_value
-    count = tl.sum(tl.load(partials + tl.arange(0, NUM_PARTIALS)).to(tl.int64), axis=0)
-    scale = tl.load(grad_output).to(acc_dtype) / count.to(acc_dtype)
-    for start in range(pid * BLOCK_SIZE, n_elements, tl.num_programs(0) * BLOCK_SIZE):
-        offset = start + tl.arange(0, BLOCK_SIZE)
-        mask = offset < n_elements
-        value = tl.load(inp + offset, mask=mask, other=0)
-        is_min = (value == min_value) | ((value != value) & value_is_nan)
-        grad_input = tl.where(is_min, scale, 0.0)
-        tl.store(out + offset, grad_input.to(dtype), mask=mask)
-
-
-@libentry(cache_binding=True)
-@triton.jit
 def min_backward_dim_kernel(
     grad_output,
     indices,
@@ -503,30 +458,8 @@ def min_backward_dim_kernel(
 
 # Launch-shape caches: the backward is host-bound at small sizes, so the tile
 # arithmetic must not be recomputed on every call.
-_GLOBAL_PLAN_CACHE = {}
 _DIM_PLAN_CACHE = {}
 _PLAN_CACHE_LIMIT = 64
-
-
-def _global_plan(n_elements):
-    plan = _GLOBAL_PLAN_CACHE.get(n_elements)
-    if plan is None:
-        count_block = 4096
-        # `tl.arange` needs a power of two, and the count buffer is sized from
-        # it, so round up; programs with an empty range just store 0.
-        count_grid = triton.next_power_of_2(triton.cdiv(n_elements, count_block))
-        # The public `min` below shadows the builtin inside this module.
-        if count_grid > 1024:
-            count_grid = 1024
-        fill_block = 4096
-        fill_grid = triton.cdiv(n_elements, fill_block)
-        if fill_grid > 65535:
-            fill_grid = 65535
-        wide = n_elements >= 2147483648
-        plan = (count_grid, count_block, fill_grid, fill_block, wide)
-        if len(_GLOBAL_PLAN_CACHE) < _PLAN_CACHE_LIMIT:
-            _GLOBAL_PLAN_CACHE[n_elements] = plan
-    return plan
 
 
 def _dim_launch_config(outer_size, n_reduce, inner_size):
@@ -600,38 +533,14 @@ def _dim_plan(shape, dim):
 def _min_backward_global(grad_output, inp, result):
     if runtime.device.vendor_name == "nvidia" and inp.numel() <= 4096:
         return flat_vjp(min_kernel_1, inp, result, grad_output)
-    """Adjoint of the global reduction: `evenly_distribute_backward`."""
-    n_elements = inp.numel()
-    out = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
-    if n_elements == 0:
-        return out
-    # The forward kernels index `inp` linearly, so the adjoint inherits the same
-    # contiguous-input requirement.
-    source = inp if inp.is_contiguous() else inp.contiguous()
-    count_grid, count_block, fill_grid, fill_block, wide = _global_plan(n_elements)
-    partials = torch.empty(count_grid, dtype=torch.int32, device=inp.device)
-    with torch_device_fn.device(inp.device):
-        min_backward_global_count_kernel[(count_grid,)](
-            source,
-            result,
-            partials,
-            n_elements,
-            NUM_PROGRAMS=count_grid,
-            BLOCK_SIZE=count_block,
-            INT64_OFFSET=wide,
-        )
-        min_backward_global_fill_kernel[(fill_grid,)](
-            source,
-            grad_output,
-            result,
-            partials,
-            out,
-            n_elements,
-            NUM_PARTIALS=count_grid,
-            BLOCK_SIZE=fill_block,
-            INT64_OFFSET=wide,
-        )
-    return out
+    return full_vjp(
+        min_kernel_1,
+        min_kernel_2,
+        inp,
+        (result,),
+        (grad_output,),
+        storage=global_storage,
+    )
 
 
 def _min_backward_dim(grad_output, inp, indices, dim):
