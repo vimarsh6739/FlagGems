@@ -41,7 +41,7 @@ def celoss_indices_kernel(
     out_ptr,
     w_tgt_ptr,
     ignore_index,
-    C,
+    C: tl.constexpr,
     D,
     BLOCK_C: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -54,7 +54,7 @@ def celoss_indices_kernel(
     tgt_mask = offset_d < D
     tgt = tl.load(tgt_ptrs, mask=tgt_mask, other=0)
 
-    ignore_mask = not (tgt == ignore_index) and tgt_mask
+    ignore_mask = (tgt != ignore_index) & tgt_mask
 
     tmp_max = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
     tmp_sum = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
@@ -62,7 +62,7 @@ def celoss_indices_kernel(
     for off in range(0, C, BLOCK_C):
         offset_c = off + tl.arange(0, BLOCK_C)
         inp_ptrs = inp_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
-        inp_mask = offset_c[:, None] < C and offset_d[None, :] < D
+        inp_mask = (offset_c[:, None] < C) & (offset_d[None, :] < D)
         inp = tl.load(inp_ptrs, inp_mask, other=-float("inf")).to(tl.float32)
         cur_max = tl.maximum(tmp_max, inp)
         cur_exp = tl.exp(inp - cur_max)
@@ -73,7 +73,7 @@ def celoss_indices_kernel(
     final_sum = tl.log(tl.sum(tmp_sum, axis=0))
 
     inp_tgt_ptrs = inp_ptr + pid_n * C * D + tgt * D + offset_d
-    inp_tgt = tl.load(inp_tgt_ptrs, mask=tgt_mask, other=-float("inf")).to(tl.float32)
+    inp_tgt = tl.load(inp_tgt_ptrs, mask=ignore_mask, other=0.0).to(tl.float32)
 
     out = final_sum + final_max - inp_tgt
     w_tgt_ptrs = w_tgt_ptr + pid_n * D + offset_d
@@ -84,7 +84,7 @@ def celoss_indices_kernel(
         w_tgt = tl.load(w_ptr + tgt, mask=ignore_mask, other=0).to(tl.float32)
 
     tl.store(w_tgt_ptrs, w_tgt, mask=tgt_mask)
-    out *= w_tgt
+    out = tl.where(ignore_mask, out * w_tgt, 0.0)
     out_ptrs = out_ptr + pid_n * D + offset_d
     tl.store(out_ptrs, out, mask=tgt_mask)
 
@@ -596,6 +596,7 @@ def _tuned_reverse(primal):
 
 
 _probability_reverse = _tuned_reverse(celoss_probability_kernel)
+_indices_reverse = _tuned_reverse(celoss_indices_kernel)
 
 
 def _loss_vjp(ctx, seed, inp, tgt, weight):
@@ -607,6 +608,8 @@ def _loss_vjp(ctx, seed, inp, tgt, weight):
     grid = lambda meta: (triton.cdiv(ctx.D, meta["BLOCK_D"]), ctx.N)
     if probability:
         pullback = _probability_reverse
+    elif ctx.label_smoothing == 0:
+        pullback = _indices_reverse
     else:
         raise NotImplementedError("Unsupported loss")
     with torch_device_fn.device(inp.device):
@@ -720,7 +723,7 @@ class CrossEntropyLoss(torch.autograd.Function):
         logger.debug("GEMS CrossEntropyLoss VJP")
 
         inp, tgt, weight = ctx.saved_tensors
-        if ctx.reduction == 0 and tgt.ndim == inp.ndim:
+        if ctx.reduction == 0 and (tgt.ndim == inp.ndim or ctx.label_smoothing == 0):
             dx = _loss_vjp(ctx, out_grad.contiguous().float(), inp, tgt, weight)
             return dx, None, None, None, None, None
         N = ctx.N
