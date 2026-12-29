@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -923,14 +924,19 @@ class CtcLossFunction(torch.autograd.Function):
         if output.dtype != original_dtype:
             output = output.to(original_dtype)
 
+        # The VTC path recomputes the recurrence in private scratch.
+        saved = (
+            ()
+            if getattr(ctx, "from_logits", False)
+            else (raw_neg_log_likelihood, log_alpha)
+        )
         ctx.save_for_backward(
             work_log_probs,
             work_targets,
             work_input_lengths,
             work_target_lengths,
             work_target_offsets,
-            raw_neg_log_likelihood,
-            log_alpha,
+            *saved,
         )
         ctx.blank = blank
         ctx.reduction = reduction
@@ -1033,4 +1039,87 @@ def ctc_loss(
         blank,
         reduction,
         zero_infinity,
+    )
+
+
+class _LogProbabilities(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, logits):
+        from flag_gems.ops.log_softmax import log_softmax
+
+        probs = log_softmax(logits, -1)
+        ctx.save_for_backward(logits, probs)
+        return probs
+
+    @staticmethod
+    def backward(ctx, grad):
+        from flag_gems.ops.log_softmax import log_softmax_inner_vjp
+
+        return log_softmax_inner_vjp(grad, *ctx.saved_tensors)
+
+
+class _AlignmentLoss(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, log_probs, targets, input_lengths, target_lengths, blank):
+        ctx.from_logits = True
+        return CtcLossFunction.forward(
+            ctx, log_probs, targets, input_lengths, target_lengths, blank, "none", False
+        )
+
+    @staticmethod
+    def backward(ctx, dloss):
+        log_probs, targets, il, tlens, offsets = ctx.saved_tensors
+        t, b, c = log_probs.shape
+        dx = torch.zeros_like(log_probs)
+        if dx.numel():
+            # Each program stores and subsequently reloads its own DP
+            # rows. This is active in/out workspace, not a saved output.
+            with torch_device_fn.device(log_probs.device):
+                work = torch.empty(
+                    (b, t, ctx.state_count_max),
+                    dtype=torch.float32,
+                    device=log_probs.device,
+                )
+                pb = vtc.autodiff(
+                    _ctc_loss_forward_kernel.jit_function,
+                    fast_math=True,
+                    strong_zero=True,
+                    zeroed_grad_args=("log_probs",),
+                )
+                pb[(b,)](
+                    vtc.Duplicated(log_probs, dx),
+                    vtc.Const(targets),
+                    vtc.Const(il),
+                    vtc.Const(tlens),
+                    vtc.Const(offsets),
+                    vtc.DuplicatedNoNeed.from_seed(
+                        dloss.reshape(b).float().contiguous()
+                    ),
+                    vtc.Duplicated(work, torch.zeros_like(work)),
+                    t,
+                    b,
+                    c,
+                    ctx.max_target,
+                    ctx.state_count_max,
+                    ctx.blank,
+                    ctx.target_1d,
+                    triton.next_power_of_2(ctx.state_count_max),
+                    num_stages=1,
+                )
+        if ctx.unbatched:
+            dx = dx.squeeze(1)
+        return dx.to(ctx.original_dtype), None, None, None, None
+
+
+def ctc_loss_from_logits(logits, targets, input_lengths, target_lengths, blank=0):
+    """Unreduced CTC on logits, for finite alignments.
+
+    The ATen derivative handed out for normalized log probabilities is
+    already projected through log-softmax. An unconstrained VJP of the
+    alignment kernel alone gives a different derivative. Start at the
+    actual logits so VTC can differentiate both launches. Apply any outer
+    reduction to these per-example losses.
+    """
+    return _AlignmentLoss.apply(
+        _LogProbabilities.apply(logits), targets, input_lengths, target_lengths, blank
     )

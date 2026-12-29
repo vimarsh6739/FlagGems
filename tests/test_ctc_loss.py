@@ -886,3 +886,35 @@ def test_ctc_loss_float_targets_match_pytorch(path, target_layout):
     )
 
     utils.gems_assert_close(res_out, ref_out, torch.float32, reduce_dim=t_steps)
+
+
+@pytest.mark.ctc_loss
+@pytest.mark.parametrize("layout", ["padded", "concatenated", "unbatched"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_ctc_loss_from_logits_vtc(layout, dtype):
+    from flag_gems.ops.ctc_loss import ctc_loss_from_logits
+
+    generator = torch.Generator().manual_seed(710)
+    q = torch.randn(3, 12, 7, generator=generator).to(dtype).transpose(0, 1)
+    labels = torch.tensor([[1, 1, 2, 3], [2, 3, 1, 0], [4, 0, 0, 0]], dtype=torch.long)
+    il, tlens = [12, 10, 9], [4, 3, 1]
+    if layout == "concatenated":
+        labels = torch.cat([y[:l] for y, l in zip(labels, tlens)])
+    elif layout == "unbatched":
+        q = q[:, 0]
+        labels = labels[0]
+        il, tlens = il[:1], tlens[:1]
+    ref = q.double().requires_grad_()
+    x = q.to(flag_gems.device).requires_grad_()
+    expected = F.ctc_loss(
+        ref.log_softmax(-1), labels, il, tlens, reduction="none", blank=6
+    )
+    got = ctc_loss_from_logits(x, labels.to(x.device), il, tlens, blank=6)
+    seed = torch.randn(got.shape, generator=generator).to(dtype)
+    tol = {torch.float32: 3.0e-6, torch.float16: 0.002, torch.bfloat16: 0.008}[dtype]
+    torch.testing.assert_close(got.double().cpu(), expected, rtol=tol, atol=tol)
+    for grad in (seed, -seed, torch.zeros_like(seed)):
+        want = torch.autograd.grad(expected, ref, grad.double(), retain_graph=True)[0]
+        actual = torch.autograd.grad(got, x, grad.to(x.device), retain_graph=True)[0]
+        torch.testing.assert_close(actual.cpu().double(), want, rtol=tol, atol=tol)
+    assert torch.equal(x.cpu(), q)
