@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.vtc_linear import linear_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -115,11 +116,32 @@ def _flipud_impl(self: torch.Tensor) -> torch.Tensor:
 class Flipud(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input):
+        ctx.dense = input.is_contiguous()
         return _flipud_impl(input)
 
     @staticmethod
     def backward(ctx, grad_output):
-        return _flipud_impl(grad_output)
+        if not ctx.dense:
+            return _flipud_impl(grad_output)
+        dy = (
+            torch.view_as_real(grad_output.resolve_conj())
+            if grad_output.is_complex()
+            else grad_output
+        )
+        point = dy.new_zeros(dy.shape)
+        n = dy.numel()
+        grid = (triton.cdiv(n, 1024),)
+        dx = linear_vjp(
+            flipud_contiguous_kernel.jit_function,
+            grid,
+            dy,
+            point,
+            n,
+            point.size(0),
+            math.prod(point.shape[1:]),
+            BLOCK_SIZE=1024,
+        )
+        return torch.view_as_complex(dx) if grad_output.is_complex() else dx
 
 
 def flipud(self: torch.Tensor) -> torch.Tensor:

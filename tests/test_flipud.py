@@ -306,3 +306,22 @@ def test_accuracy_flipud_range_noncontiguous(make_input, dtype):
 
     utils.gems_assert_equal(result.to(ref_dtype), expected)
     assert result.stride() == expected.stride()
+
+
+@pytest.mark.flipud
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_flipud_linear_vjp(dtype):
+    x = torch.randn((67, 73), device=flag_gems.device, dtype=dtype).requires_grad_()
+    ref = x.detach().cpu().double().requires_grad_()
+    result = flag_gems.flipud(x)
+    expected = torch.flipud(ref)
+    torch.testing.assert_close(result.cpu(), expected.to(dtype), atol=0, rtol=0)
+    seed = torch.randn((*result.shape, 2), device=x.device, dtype=dtype)[..., 1]
+    saved = seed.clone()
+    for dy in (seed, torch.zeros_like(seed), seed):
+        (grad,) = torch.autograd.grad(result, x, dy, retain_graph=True)
+        (gold,) = torch.autograd.grad(
+            expected, ref, dy.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(grad.cpu(), gold.to(dtype), atol=0, rtol=0)
+        assert torch.equal(seed, saved)
