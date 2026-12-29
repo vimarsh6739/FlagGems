@@ -211,3 +211,33 @@ def pack_operand(t, dtype=None):
     from flag_gems.ops.copy import copy_
 
     return copy_(t.new_empty(t.shape, dtype=dtype), t)
+
+
+def view_copy_vjp(fn, point, seed, *, input_view=None, output_view=None):
+    """Differentiate a generated copy with the original strided tensor ABI.
+
+    Apply each forward view to its shadow as well. An explicit strided
+    output binding needs a private seed because the reverse can clear it.
+    """
+    dx = torch.zeros_like(point)
+    if not seed.numel() or not point.numel():
+        return dx
+    src, dsrc = (
+        (point, dx) if input_view is None else (input_view(point), input_view(dx))
+    )
+    if output_view is None:
+        out = seed.contiguous()
+        result = vtc.DuplicatedNoNeed.from_seed(out)
+    else:
+        out = output_view(seed.new_empty(seed.shape))
+        result = vtc.DuplicatedNoNeed(
+            out,
+            output_view(
+                seed.resolve_neg().clone(memory_format=torch.contiguous_format)
+            ),
+        )
+    primal = fn.materialize(src.ndim)
+    reverse = _reverse(primal.jit_function, (0,), False)
+    bindings = (vtc.Duplicated(src, dsrc), result)
+    primal.wrapper(src, out0=out, _entry=_BoundEntry(reverse, bindings))
+    return dx

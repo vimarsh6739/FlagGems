@@ -116,7 +116,9 @@ def test_diag_embed_backward_use_gems_entry():
     utils.gems_assert_equal(res_grad, ref_grad.to(torch.float32))
 
 
-@pytest.mark.parametrize("shape,k,d1,d2", [((3, 7, 15), -2, 3, 1), ((2, 41), 4, 0, -1)])
+@pytest.mark.parametrize(
+    "shape,k,d1,d2", [((3, 7, 15), -2, 3, 1), ((2, 41), 4, 0, -1), ((5, 917), -2, 2, 1)]
+)
 def test_vtc_diag_embed(shape, k, d1, d2):
     from flag_gems.ops.diag_embed import diag_embed_vtc
 

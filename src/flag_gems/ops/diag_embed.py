@@ -22,6 +22,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import view_copy_vjp
 from flag_gems.utils.vtc_linear import linear_vjp
 
 logger = logging.getLogger(__name__)
@@ -188,7 +189,11 @@ class _DiagEmbedVTC(torch.autograd.Function):
                 num_warps=4,
             )
         else:
-            raise NotImplementedError("Expected dense embedding")
+
+            def view(t):
+                return torch.diagonal(t, offset, d1, d2)
+
+            dx = view_copy_vjp(copy_func, point, grad, output_view=view)
         return dx, None, None, None
 
 
