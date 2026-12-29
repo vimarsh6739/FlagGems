@@ -1191,3 +1191,26 @@ def cumsum_flat_vjp(grad, x):
         1,
         triton.next_power_of_2(max(1, n)),
     )
+
+
+def cumsum_axis_vjp(grad, x, dim):
+    """Reverse one independent scan per outer index and inner lane."""
+    if not -x.ndim <= dim < x.ndim:
+        raise IndexError("Dimension out of range")
+    d = dim % x.ndim
+    a, b, c = math.prod(x.shape[:d]), x.shape[d], math.prod(x.shape[d + 1 :])
+    if b > 4096:
+        raise NotImplementedError("Expected a single scan partition")
+    if grad.shape != x.shape:
+        raise ValueError("Wrong cumsum seed shape")
+    return linear_vjp(
+        scan_part_sum_abc_kernel.jit_function,
+        (a * c,),
+        grad,
+        x.contiguous(),
+        None,
+        b,
+        c,
+        1,
+        triton.next_power_of_2(max(1, b)),
+    )
