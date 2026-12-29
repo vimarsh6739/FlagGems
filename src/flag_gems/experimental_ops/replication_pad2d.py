@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import layout_vjp
+
 
 @triton.jit
 def replication_pad2d_kernel(
@@ -123,7 +125,11 @@ def _prepare_dims_and_out(input: torch.Tensor, padding, out: torch.Tensor | None
 
 
 def _launch_replication_pad2d_kernel(
-    input: torch.Tensor, out: torch.Tensor, kernel_params
+    input: torch.Tensor,
+    out: torch.Tensor,
+    kernel_params,
+    *,
+    _entry=replication_pad2d_kernel,
 ):
     if not input.is_cuda or not out.is_cuda:
         raise ValueError("Tensors must be CUDA tensors")
@@ -138,7 +144,7 @@ def _launch_replication_pad2d_kernel(
     BLOCK_SIZE = 1024
     grid = (triton.cdiv(total_elems, BLOCK_SIZE),)
 
-    replication_pad2d_kernel[grid](
+    _entry[grid](
         input,
         out,
         N,
@@ -163,3 +169,13 @@ def replication_pad2d(input: torch.Tensor, padding):
 def replication_pad2d_out(input: torch.Tensor, padding, out: torch.Tensor):
     kernel_params, out = _prepare_dims_and_out(input, padding, out=out)
     return _launch_replication_pad2d_kernel(input, out, kernel_params)
+
+
+def primal_vjp(grad, x, padding):
+    """Accumulate all replicated edge and corner contributions."""
+    params, _ = _prepare_dims_and_out(x, padding, grad)
+
+    def launch(entry, a, g):
+        _launch_replication_pad2d_kernel(a, g, params, _entry=entry)
+
+    return layout_vjp(replication_pad2d_kernel, grad, x, launch, scatter=True)

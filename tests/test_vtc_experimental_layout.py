@@ -73,3 +73,22 @@ def test_vtc_im2col(dtype):
         lambda g, t: (primal_vjp(g, t, *params),),
         x,
     )
+
+
+@pytest.mark.replication_pad2d
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_replication_pad2d(dtype):
+    from flag_gems.experimental_ops.replication_pad2d import (
+        primal_vjp,
+        replication_pad2d,
+    )
+
+    pad = (1, 3, 2, 1)
+    for shape in ((3, 11, 17), (2, 3, 11, 17)):
+        x = _rand(dtype, *shape)
+        _check(
+            lambda t: replication_pad2d(t, pad),
+            lambda t: F.pad(t, pad, "replicate"),
+            lambda g, t: (primal_vjp(g, t, pad),),
+            x,
+        )
