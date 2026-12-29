@@ -83,7 +83,7 @@ def _reverse_selection(
         k = g.shape[-1] // chunks
         batch = x.numel() // n
         if entry is None:
-            entry = kernels.topk_single_stage_kernel
+            entry = kernels._dispatch_topk_single_stage_kernel
         fn = entry.jit_function
         point = vtc.Duplicated(x, dx)
         out = vtc.DuplicatedNoNeed.from_seed(g)
