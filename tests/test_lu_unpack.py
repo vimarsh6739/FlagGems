@@ -433,7 +433,7 @@ def test_lu_unpack_backward_dispatch(dtype):
 
 
 @pytest.mark.lu_unpack_backward
-@pytest.mark.parametrize("active", ["l"])
+@pytest.mark.parametrize("active", ["l", "u", "lu"])
 @pytest.mark.parametrize("m,n", [(13, 9), (7, 1057)])
 def test_vtc_lu_unpack(m, n, active):
     torch.manual_seed(728)
