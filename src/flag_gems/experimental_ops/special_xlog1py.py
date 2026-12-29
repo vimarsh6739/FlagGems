@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import binary_vjp
+
 
 @triton.jit
 def _xlog1py_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
@@ -128,3 +130,8 @@ def special_xlog1py_other_scalar_out(x, other, out):
     _launch_xlog1py(xb_fp32, yb_fp32, out_fp32)
     out.copy_(out_fp32.to(out.dtype))
     return out
+
+
+def primal_vjp(grad, x, y, needs=(True, True)):
+    """Use the same expanded FP32 operands and result as the primal."""
+    return binary_vjp(_xlog1py_kernel, grad, x, y, needs, dtype=torch.float32)
