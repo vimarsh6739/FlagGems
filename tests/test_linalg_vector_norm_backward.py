@@ -138,6 +138,7 @@ def test_linalg_vector_norm_backward_noncontiguous(ord_value, dtype):
         (float("inf"), True),
         (-float("inf"), True),
         (1, False),
+        (1, True),
     ],
 )
 @pytest.mark.parametrize("layout", ["dense", "transposed", "ties"])

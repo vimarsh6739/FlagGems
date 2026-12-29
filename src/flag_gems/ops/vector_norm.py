@@ -339,7 +339,9 @@ def v_norm_kernel(
 
 @libentry()
 @triton.jit(do_not_specialize=["ord"])
-def l1_norm_kernel_1(X, Mid, ord, M, BLOCK_SIZE: tl.constexpr):
+def l1_norm_kernel_1(
+    X, Mid, ord, M, BLOCK_SIZE: tl.constexpr, UNIT: tl.constexpr = False
+):
     pid = ext.program_id(0).to(tl.int64)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     X = X + offset
@@ -354,13 +356,20 @@ def l1_norm_kernel_1(X, Mid, ord, M, BLOCK_SIZE: tl.constexpr):
     x = tl.load(X, mask=mask, other=0.0).to(acc_dtype)
     # Masked lanes load as 0.0; for negative orders tl_extra_shim.pow(0, ord) is +inf
     # and would corrupt the reduction (issue #4600), so exclude them.
-    mid = tl.sum(tl.where(mask, tl_extra_shim.pow(tl.abs(x), ord.to(acc_dtype)), 0.0))
+    if UNIT:
+        mid = tl.sum(_norm_abs(x))
+    else:
+        mid = tl.sum(
+            tl.where(mask, tl_extra_shim.pow(tl.abs(x), ord.to(acc_dtype)), 0.0)
+        )
     tl.store(Mid, mid)
 
 
 @libentry()
 @triton.jit(do_not_specialize=["ord"])
-def l1_norm_kernel_2(Mid, Out, ord, MID_SIZE, BLOCK_MID: tl.constexpr):
+def l1_norm_kernel_2(
+    Mid, Out, ord, MID_SIZE, BLOCK_MID: tl.constexpr, UNIT: tl.constexpr = False
+):
     offset = tl.arange(0, BLOCK_MID)
     Mid = Mid + offset
     mask = offset < MID_SIZE
@@ -370,7 +379,10 @@ def l1_norm_kernel_2(Mid, Out, ord, MID_SIZE, BLOCK_MID: tl.constexpr):
     else:
         acc_dtype = tl.float32
     mid = tl.load(Mid, mask=mask, other=0.0).to(acc_dtype)
-    out = tl_extra_shim.pow(tl.sum(mid), (1 / ord).to(acc_dtype))
+    if UNIT:
+        out = tl.sum(mid)
+    else:
+        out = tl_extra_shim.pow(tl.sum(mid), (1 / ord).to(acc_dtype))
     tl.store(Out, out)
 
 
@@ -604,8 +616,10 @@ def _vector_norm_impl(x, ord, dim, keepdim, dtype):
                 l0_norm_kernel_1[(MID_SIZE,)](x, mid, M, BLOCK_SIZE)
                 l0_norm_kernel_2[(1,)](mid, out, MID_SIZE, BLOCK_MID)
             else:
-                l1_norm_kernel_1[(MID_SIZE,)](x, mid, ord, M, BLOCK_SIZE)
-                l1_norm_kernel_2[(1,)](mid, out, ord, MID_SIZE, BLOCK_MID)
+                l1_norm_kernel_1[(MID_SIZE,)](x, mid, ord, M, BLOCK_SIZE, UNIT=ord == 1)
+                l1_norm_kernel_2[(1,)](
+                    mid, out, ord, MID_SIZE, BLOCK_MID, UNIT=ord == 1
+                )
         else:
             shape = list(x.shape)
             x, order = _compress_with_order(x, dim)
@@ -809,6 +823,7 @@ def _norm_full_vjp(x, y, grad, p):
         2: (l2_norm_kernel_1, l2_norm_kernel_2),
         float("inf"): (max_norm_kernel_1, max_norm_kernel_2),
         -float("inf"): (min_norm_kernel_1, min_norm_kernel_2),
+        1: (l1_norm_kernel_1, l1_norm_kernel_2),
     }
     if p not in available:
         raise NotImplementedError(f"No full VTC norm for order {p}")
@@ -825,11 +840,11 @@ def _norm_full_vjp(x, y, grad, p):
     final_width = triton.next_power_of_2(groups)
     dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
     mid = torch.empty(groups, dtype=dtype, device=x.device)
-
+    extra, opts = ((p,), dict(UNIT=True)) if p == 1 else ((), {})
     # Recompute only the partial values needed by the second VJP.
-    first[(groups,)](x, mid, n, block)
-    dmid = _norm_pullback(last, (1,), mid, y, grad, groups, final_width)
-    return _norm_pullback(first, (groups,), x, mid, dmid, n, block)
+    first[(groups,)](x, mid, *extra, n, block, **opts)
+    dmid = _norm_pullback(last, (1,), mid, y, grad, *extra, groups, final_width, **opts)
+    return _norm_pullback(first, (groups,), x, mid, dmid, *extra, n, block, **opts)
 
 
 class _VTCVectorNorm(torch.autograd.Function):
