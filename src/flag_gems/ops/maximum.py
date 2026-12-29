@@ -116,9 +116,25 @@ def _maximum_with_cpu_scalar(scalar, tensor):
         tensor = tensor.to(result_dtype)
     # Python floats reach Triton as fp32. Materialise an fp64 scalar on the
     # device so its low mantissa bits survive.
-    if scalar.dtype == torch.float64:
-        return maximum_kernel(tensor, scalar.to(tensor))
-    return maximum_kernel_tensor_scalar(tensor, _host_scalar(scalar, result_dtype))
+    if scalar.dtype == torch.float64 or scalar.requires_grad:
+        return maximum(tensor, scalar.to(tensor))
+    value = _host_scalar(scalar, result_dtype)
+    if torch.is_grad_enabled() and tensor.requires_grad:
+        return _ScalarMaximum.apply(tensor, value)
+    return maximum_kernel_tensor_scalar(tensor, value)
+
+
+class _ScalarMaximum(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, other):
+        ctx.save_for_backward(x)
+        ctx.other = other
+        return maximum_kernel_tensor_scalar(x, other)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (x,) = ctx.saved_tensors
+        return pointwise_vjp(maximum_kernel_tensor_scalar, grad, x, ctx.other)[0], None
 
 
 def maximum(X, Y):

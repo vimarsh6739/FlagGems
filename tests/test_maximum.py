@@ -336,3 +336,20 @@ def test_vtc_maximum(needs):
             torch.testing.assert_close(a.cpu(), b.float(), rtol=4e-6, atol=2e-6)
     for v, u in zip((*xs, seed), saved):
         torch.testing.assert_close(v, u, equal_nan=True, rtol=0.0, atol=0.0)
+
+
+def test_vtc_maximum_scalar():
+    torch.manual_seed(853)
+    x = torch.randn(37, 17, device=flag_gems.device)
+    x[:, 0] = 0.75
+    x.requires_grad_()
+    a = x.detach().cpu().double().requires_grad_()
+    scalar = torch.tensor(0.75)
+    gold = torch.maximum(a, scalar)
+    y = flag_gems.maximum(scalar, x)
+    torch.testing.assert_close(y.cpu(), gold.float())
+    g = torch.randn_like(y)
+    for seed in (g, torch.zeros_like(g), g):
+        dx = torch.autograd.grad(y, x, seed, retain_graph=True)[0]
+        ref = torch.autograd.grad(gold, a, seed.double().cpu(), retain_graph=True)[0]
+        torch.testing.assert_close(dx.cpu(), ref.float())
