@@ -18,25 +18,28 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 from triton.language.extra import libdevice
 
 import flag_gems
+from flag_gems.ops.special_i1 import _bessel_i_fp64
 from flag_gems.ops.special_i1e import _i1e_math
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
-from flag_gems.utils.kernel_utils import strided_offset
 
 logger = logging.getLogger(__name__)
 _NVIDIA = tl.constexpr(runtime_device.vendor_name == "nvidia")
 
 
 @triton.jit
-def _scaled_bessel64(a, order: tl.constexpr):
+def _scaled_bessel64(a, order: tl.constexpr, PORTABLE: tl.constexpr = False):
     # Unscaled I_n overflows in the far tail. There use the expansion
     # in 1/a for exp(-a) I_n(a), with mu = 4 n**2.
     z = tl.minimum(a, 64.0)
-    if order == 0:
+    if PORTABLE:
+        value = _bessel_i_fp64(z, order, True)
+    elif order == 0:
         value = libdevice.cyl_bessel_i0(z)
     else:
         value = libdevice.cyl_bessel_i1(z)
@@ -50,7 +53,9 @@ def _scaled_bessel64(a, order: tl.constexpr):
 
 
 @triton.jit
-def _special_i0e_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+def _special_i0e_kernel(
+    x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr, PORTABLE: tl.constexpr = False
+):
     pid = tl.program_id(axis=0)
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
@@ -58,16 +63,17 @@ def _special_i0e_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
     x = tl.load(x_ptr + offsets, mask=mask)
 
-    tl.store(out_ptr + offsets, _i0e_value(x), mask=mask)
+    tl.store(out_ptr + offsets, _i0e_value(x, PORTABLE), mask=mask)
 
 
 @triton.jit
-def _i0e_value(x):
+def _i0e_value(x, PORTABLE: tl.constexpr = False):
     if x.dtype == tl.float64 and _NVIDIA:
-        return _scaled_bessel64(tl.abs(x), 0)
+        return _scaled_bessel64(tl.where(x == 0.0, 0.0, tl.abs(x)), 0, PORTABLE)
     else:
         xf = x if x.dtype == tl.float64 else x.to(tl.float32)
-        ax = tl.abs(xf)
+        # At the cusp use the symmetric zero subgradient.
+        ax = tl.where(xf == 0.0, 0.0, tl.abs(xf))
 
         # Small region: x <= 3.75
         t_small = ax / 3.75
@@ -141,63 +147,27 @@ def _run_special_i0e_kernel(x: torch.Tensor, out: torch.Tensor):
     return out
 
 
-@triton.jit
-def _special_i0e_derivative(grad, x):
-    # Subtract in fp32 before rounding. For large |x| the two scaled
-    # Bessel functions can round to the same half-precision value.
-    xf = x.to(tl.float64) if x.dtype == tl.float64 else x.to(tl.float32)
-    if x.dtype == tl.float64 and _NVIDIA:
-        i1e = _scaled_bessel64(tl.abs(x), 1)
-        i1e = tl.where(x < 0, -i1e, i1e)
-    else:
-        i1e = _i1e_math(xf, x.dtype == tl.float64)
-    sign_x = tl.where(xf > 0, 1.0, -1.0)
-    derivative = i1e - sign_x * _i0e_value(xf)
-    # I1e is odd, but its polynomial has a small residual at zero.
-    return grad * tl.where(xf == 0.0, 0.0, derivative)
-
-
-@triton.jit
-def _special_i0e_backward_kernel(
-    grad_ptr,
-    x_ptr,
-    out_ptr,
-    n,
-    shape: tl.constexpr,
-    grad_stride: tl.constexpr,
-    x_stride: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    start = tl.program_id(0).to(tl.int64) * BLOCK
-    for base in range(start, n, tl.num_programs(0) * BLOCK):
-        idx = base + tl.arange(0, BLOCK)
-        mask = idx < n
-        grad_offset = (
-            idx if grad_stride is None else strided_offset(idx, shape, grad_stride)
-        )
-        grad = tl.load(grad_ptr + grad_offset, mask, other=0.0)
-        x_offset = idx if x_stride is None else strided_offset(idx, shape, x_stride)
-        x = tl.load(x_ptr + x_offset, mask, other=0.0)
-        tl.store(out_ptr + idx, _special_i0e_derivative(grad, x), mask)
-
-
 def _special_i0e_backward(grad, x):
-    out = torch.empty(grad.shape, device=grad.device, dtype=grad.dtype)
-    n = grad.numel()
+    point = x.resolve_neg().contiguous()
+    seed = grad.resolve_neg().contiguous()
+    dx = torch.zeros_like(point)
+    n = point.numel()
     if n:
-        with torch_device_fn.device(grad.device):
-            # Grid-stride over 1K tiles to respect the 65535-program limit.
-            _special_i0e_backward_kernel[(min(triton.cdiv(n, 1024), 65535),)](
-                grad,
-                x,
-                out,
-                n,
-                tuple(grad.shape),
-                None if grad.is_contiguous() else grad.stride(),
-                None if x.is_contiguous() else x.stride(),
-                1024,
+        with torch_device_fn.device(point.device):
+            reverse = vtc.autodiff(
+                _special_i0e_kernel,
+                fast_math=True,
+                strong_zero=True,
+                zeroed_grad_args=("x_ptr",),
             )
-    return out
+            reverse[(triton.cdiv(n, 1024),)](
+                vtc.Duplicated(point, dx),
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                n,
+                1024,
+                True,
+            )
+    return dx
 
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])

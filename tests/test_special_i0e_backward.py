@@ -209,3 +209,23 @@ def test_special_i0e_backward_fp64_large_inputs():
     # Scale out the 1/sqrt(|x|) tail so an erroneous zero in I0e cannot
     # hide under the absolute gradient tolerance.
     _check_backward(x, x.abs().sqrt())
+
+
+@pytest.mark.special_i0e_backward
+def test_vtc_special_i0e():
+    x = torch.linspace(-5.0, 5.0, 257, device=flag_gems.device, requires_grad=True)
+    r = x.detach().cpu().double().requires_grad_()
+    y = flag_gems.special_i0e(x)
+    ref = torch.special.i0e(r)
+    torch.testing.assert_close(y.cpu(), ref.float(), rtol=3e-6, atol=2e-6)
+    seed = torch.randn_like(x)
+    original = x.detach().clone()
+    saved = y.detach().clone()
+    for g in (seed, torch.zeros_like(seed), -seed, seed):
+        before = g.clone()
+        (dx,) = torch.autograd.grad(y, x, g, retain_graph=True)
+        (want,) = torch.autograd.grad(ref, r, g.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(dx.cpu(), want.float(), rtol=3e-6, atol=3e-6)
+        assert torch.equal(before, g)
+        assert torch.equal(x, original)
+        assert torch.equal(y, saved)
