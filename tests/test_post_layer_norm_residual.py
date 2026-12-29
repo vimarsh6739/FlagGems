@@ -319,7 +319,7 @@ def test_post_layer_norm_residual_backward_residual_only(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("width", [73])
+@pytest.mark.parametrize("width", [73, 4099])
 @pytest.mark.parametrize("active", [(0, 1, 2, 3), (0,), (1,), (2, 3)])
 def test_vtc_post_layer_norm_residual(width, active):
     from flag_gems.fused.post_layer_norm_residual import post_layer_norm_residual_vtc

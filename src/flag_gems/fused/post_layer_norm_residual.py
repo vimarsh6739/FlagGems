@@ -92,7 +92,7 @@ def post_layer_norm_residual_loop_kernel(
     mean_ptr,
     rstd_ptr,
     M,
-    N,
+    N: tl.constexpr,
     eps,
     SAVE_STATS: tl.constexpr,
     TILE_N: tl.constexpr,
@@ -258,7 +258,7 @@ def _post_layer_norm_residual_forward(
                     dict(TILE_M=tile_m, TILE_N=tile_n, SAVE_STATS=save_stats),
                 )
         else:
-            post_layer_norm_residual_loop_kernel[(M, 1, 1)](
+            chosen = post_layer_norm_residual_loop_kernel[(M, 1, 1)](
                 input,
                 residual,
                 output,
@@ -271,6 +271,13 @@ def _post_layer_norm_residual_forward(
                 eps,
                 SAVE_STATS=save_stats,
             )
+            if vtc_ctx is not None:
+                vtc_ctx.launch = (
+                    post_layer_norm_residual_loop_kernel.jit_function,
+                    (M, 1, 1),
+                    (M, N, eps),
+                    dict(chosen[1], SAVE_STATS=save_stats),
+                )
 
     return output, mean, rstd, M, N
 
@@ -478,8 +485,7 @@ def post_layer_norm_residual_vtc(
         or not residual.is_contiguous()
     ):
         raise NotImplementedError("Expected the fused Triton path")
-    if math.prod(shape) > 4096:
-        raise NotImplementedError("Expected a one-pass normalization")
+
     return _PostLayerNormVTC.apply(
         input, residual, shape, weight.contiguous(), bias.contiguous(), eps
     )
