@@ -154,7 +154,7 @@ def instance_norm_loop_kernel(
     out_mean_ptr,  # pointer to the mean
     out_rstd_ptr,  # pointer to the 1/std
     M,  # M = B * C
-    N,
+    N: tl.constexpr,
     C,
     eps,
     TILE_N: tl.constexpr,
@@ -559,7 +559,7 @@ class InstanceNorm(torch.autograd.Function):
                         )
                 else:
                     grid = (M, 1, 1)
-                    instance_norm_loop_kernel[grid](
+                    launch = instance_norm_loop_kernel[grid](
                         x,
                         y,
                         weight,
@@ -572,6 +572,13 @@ class InstanceNorm(torch.autograd.Function):
                         eps,
                         HAS_WEIGHT_BIAS=has_weight_bias,
                     )
+                    if getattr(ctx, "capture_vtc", False):
+                        ctx.launch = (
+                            instance_norm_loop_kernel.jit_function,
+                            grid,
+                            (M, N, C, eps),
+                            dict(launch[1], HAS_WEIGHT_BIAS=has_weight_bias),
+                        )
                 if has_running_stats and use_input_stats:  # update running stats
                     grid = lambda meta: (
                         triton.cdiv(C, meta["BLOCK_CHANNEL_SIZE"]),
@@ -721,7 +728,7 @@ def instance_norm_vtc(
     cudnn_enable=False,
 ):
     """Use the original forward and apply AD only to normalization."""
-    if not use_input_stats or math.prod(input.shape[2:]) > 4096:
+    if not use_input_stats:
         raise NotImplementedError(
             "No generated kernel for the selected instance normalization"
         )
