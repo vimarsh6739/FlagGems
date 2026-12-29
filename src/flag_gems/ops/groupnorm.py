@@ -20,8 +20,9 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry, tl_extra_shim
+from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.vtc_affine import affine_vjp
 
 
 @triton.jit
@@ -541,7 +542,7 @@ def group_backward(grad, x, mean, rstd, weight, n, c, hw, groups, mask):
     return (dx, dw, bias)
 
 
-rsqrt = tl_extra_shim.rsqrt
+rsqrt = tl.rsqrt
 logger = logging.getLogger(__name__)
 
 
@@ -569,10 +570,11 @@ def group_norm_kernel(
     hw_offset = tl.arange(0, BLOCK_HW_SIZE)
 
     wb_offset = group * group_size + group_offset
-    wb_mask = wb_offset < C
+    # A padded channel can still be below C in a non-final group.
+    wb_mask = (group_offset < group_size) & (wb_offset < C)
 
     xy_offset = pid * num_elements + group_offset[:, None] * HW + hw_offset[None, :]
-    xy_mask = wb_offset[:, None] < C and hw_offset[None, :] < HW
+    xy_mask = wb_mask[:, None] & (hw_offset[None, :] < HW)
 
     Mean_ptr = Mean + pid
     Rstd_ptr = Rstd + pid
@@ -751,4 +753,47 @@ def group_norm_backward(
 ):
     return group_backward(
         grad_out, input, mean, rstd, weight, N, C, HxW, group, output_mask
+    )
+
+
+def group_norm_primal_vjp(
+    grad, input, mean, rstd, weight, bias, N, C, HxW, group, output_mask, eps=1e-5
+):
+    """Use the original group statistics with a generated affine pullback."""
+    if group < 1 or C % group or input.numel() != N * C * HxW:
+        raise ValueError("Expected complete groups and matching input shape")
+    if (
+        len(output_mask) != 3
+        or (output_mask[1] and weight is None)
+        or (output_mask[2] and bias is None)
+    ):
+        raise ValueError("Requested gradient for an absent group norm parameter")
+    if (
+        grad.shape != input.shape
+        or mean.shape != (N, group)
+        or rstd.shape != mean.shape
+    ):
+        raise ValueError("Expected matching group norm statistics and cotangent")
+    size = C // group
+    args = (
+        size,
+        C,
+        HxW,
+        group,
+        eps,
+        triton.next_power_of_2(size),
+        triton.next_power_of_2(HxW),
+    )
+    return affine_vjp(
+        group_norm_kernel.jit_function,
+        (N * group,),
+        args,
+        {},
+        grad,
+        input,
+        weight,
+        bias,
+        mean,
+        rstd,
+        output_mask,
     )

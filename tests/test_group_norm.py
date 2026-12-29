@@ -217,3 +217,52 @@ def test_group_norm_backward(N, C, H, W, num_groups, dtype, wb_none):
             res_weight_grad, ref_weight_grad, dtype, reduce_dim=N * HxW
         )
         utils.gems_assert_close(res_bias_grad, ref_bias_grad, dtype, reduce_dim=N * HxW)
+
+
+@pytest.mark.parametrize("native", [False])
+@pytest.mark.parametrize("channels", [6, 8])
+@pytest.mark.parametrize(
+    "mask",
+    [(True, True, True), (True, False, False), (False, True, True), (True, None, None)],
+)
+def test_vtc_group_norm(native, channels, mask):
+    from flag_gems.ops.groupnorm import group_norm, group_norm_primal_vjp
+
+    torch.manual_seed(431)
+    n, hw, groups = 3, 13, 2
+    x = torch.randn(n, channels, hw, device=flag_gems.device)
+    values = (
+        x,
+        *(
+            torch.randn(channels, device=x.device) if m is not None else None
+            for m in mask[1:]
+        ),
+    )
+    ref = tuple(
+        a.cpu().double().requires_grad_() if a is not None else None for a in values
+    )
+    old = tuple(a.clone() if a is not None else None for a in values)
+    sizes = (n, channels, hw, groups)
+    eps = 1e-4
+    gold = torch.native_group_norm(*ref, *sizes, eps)
+    forward = group_norm
+    y, mean, rstd = forward(*values, *sizes, eps)
+    for z, w in zip((y, mean, rstd), gold):
+        torch.testing.assert_close(z.cpu(), w.float(), rtol=1e-5, atol=2e-6)
+    seed = torch.randn_like(y)
+    before = seed.clone()
+    want = torch.autograd.grad(
+        gold[0], [a for a, m in zip(ref, mask) if m], seed.cpu().double()
+    )
+    for g in (seed, torch.zeros_like(seed), seed):
+        gs = group_norm_primal_vjp(
+            g, x, mean, rstd, values[1], values[2], *sizes, mask, eps
+        )
+        actual = tuple(z for z in gs if z is not None)
+        for a, b in zip(actual, want):
+            if g is not seed:
+                assert not torch.count_nonzero(a)
+            else:
+                torch.testing.assert_close(a.cpu(), b.float(), rtol=1e-5, atol=3e-6)
+    assert torch.equal(seed, before)
+    assert all(a is None or torch.equal(a, b) for a, b in zip(values, old))
