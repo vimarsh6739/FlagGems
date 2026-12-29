@@ -158,13 +158,7 @@ def test_accuracy_var_correction(shape, dim, correction, keepdim, dtype):
     _assert_close(res_out, ref_out, dtype)
 
 
-@pytest.mark.parametrize(
-    "dim",
-    [
-        1,
-        (0, 2),
-    ],
-)
+@pytest.mark.parametrize("dim", [1, (0, 2), None])
 def test_vtc_var(dim):
     from flag_gems.ops.var import var, var_primal_vjp
 

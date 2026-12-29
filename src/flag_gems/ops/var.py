@@ -120,6 +120,7 @@ def var_kernel_2(
     correction,
     BLOCK_NUM,
     BLOCK_N: tl.constexpr,
+    SCALAR_MERGE: tl.constexpr = False,
 ):
     offset = tl.arange(0, BLOCK_N)
     mask = offset < BLOCK_NUM
@@ -130,7 +131,17 @@ def var_kernel_2(
     average = tl.load(Average, mask, other=0.0).to(tl.float32)
     count = tl.load(Count, mask, other=0.0).to(tl.float32)
 
-    mean, _, nvar = tl.reduce((average, count, acc), axis=0, combine_fn=welford_func)
+    if SCALAR_MERGE:
+        # The same pooled second moment, expressed as scalar reductions.
+        # Empty lanes contribute neither a deviation nor a weight.
+        weight = count
+        offset_mean = tl.sum(average * (weight / N))
+        delta = tl.where(mask, average - offset_mean, 0.0)
+        nvar = tl.sum(acc + weight * delta * delta)
+    else:
+        mean, _, nvar = tl.reduce(
+            (average, count, acc), axis=0, combine_fn=welford_func
+        )
 
     var = nvar / (N - correction)
     tl.store(Var, var)
@@ -203,7 +214,7 @@ def var_primal_vjp(grad_var, x, dim=None, correction=1.0, keepdim=False):
     if not x.numel():
         return torch.zeros_like(x)
     if len(dims) == x.ndim:
-        raise NotImplementedError("Expected at least one unreduced dimension")
+        return _full_vjp(grad_var, x, c)
     dims = sorted(dims, key=lambda d: x.stride(d), reverse=True)
     order = [d for d in range(x.ndim) if d not in dims] + list(dims)
     point = x.permute(order).contiguous()
@@ -223,3 +234,59 @@ def var_primal_vjp(grad_var, x, dim=None, correction=1.0, keepdim=False):
             n,
         )
     return dx.permute([order.index(d) for d in range(x.ndim)])
+
+
+def _full_vjp(grad_var, x, correction):
+    point = x.contiguous()
+    n = point.numel()
+    groups = triton.cdiv(n, 1024)
+    dx = torch.zeros_like(point)
+    dtype = x.dtype
+    acc = torch.empty((groups,), device=x.device, dtype=dtype)
+    avg = torch.empty_like(acc)
+
+    count = torch.empty((groups,), device=x.device, dtype=x.dtype)
+    slots = (
+        acc,
+        avg,
+    )
+    partials = [vtc.Duplicated(a, torch.zeros_like(a)) for a in slots]
+    first = vtc.autodiff(
+        var_kernel_1.jit_function,
+        fast_math=True,
+        zeroed_grad_args=("X",),
+        saved_output_args=(
+            "Acc",
+            "Average",
+        ),
+    )
+    last = vtc.autodiff(
+        var_kernel_2.jit_function,
+        fast_math=True,
+        zeroed_grad_args=(
+            "Acc",
+            "Average",
+        ),
+    )
+    with torch_device_fn.device(x.device):
+        var_kernel_1[(groups,)](point, *slots, count, n, 1024)
+        fn = var_kernel_2
+        args = (*slots, count, grad_var, n, correction, groups)
+        params = dict(zip(fn.jit_function.arg_names, args))
+        for key, rule in fn.fn.values.items():
+            params[key] = rule(params)
+        last[(1,)](
+            *partials,
+            vtc.Const(count),
+            vtc.DuplicatedNoNeed.from_seed(grad_var.resolve_neg()),
+            n,
+            correction,
+            groups,
+            params["BLOCK_N"],
+            True,
+        )
+        # The partials have no forward lifetime beyond this call.
+        first[(groups,)](
+            vtc.Duplicated(point, dx), *partials, vtc.Const(count), n, 1024
+        )
+    return dx
