@@ -504,3 +504,15 @@ def test_gelu_more_than_65535_tiles(
     record_property("checked_elements", size)
     record_property("actual_core_dim", math.prod(call["grid"]))
     record_property("logical_tiles", math.ceil(size / call["tile"]))
+
+
+@pytest.mark.gelu_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_gelu_exact_small_derivative(dtype):
+    # The two derivative contributions almost cancel around -0.75.
+    x = torch.linspace(-0.9, -0.6, 517, device=flag_gems.device, dtype=dtype)
+    dy = torch.linspace(-2, 3, x.numel(), device=x.device, dtype=dtype)
+    ref = x.cpu().double().requires_grad_()
+    (dx,) = torch.autograd.grad(F.gelu(ref), ref, dy.cpu().double())
+    actual = flag_gems.gelu_backward(dy, x)
+    torch.testing.assert_close(actual.cpu(), dx.to(dtype), rtol=0.005, atol=1e-6)
