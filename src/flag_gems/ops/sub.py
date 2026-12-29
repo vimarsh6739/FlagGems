@@ -183,6 +183,10 @@ class _Sub(torch.autograd.Function):
             if ctx.a_is_tensor and ctx.b_is_tensor:
                 fn = sub_func
                 args = (point(), point())
+
+            elif ctx.b_is_tensor:
+                fn = sub_func_scalar_tensor
+                args = (0.0, point())
             else:
                 fn = None
             if fn is not None:
