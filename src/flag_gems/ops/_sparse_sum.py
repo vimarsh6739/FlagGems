@@ -65,6 +65,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops.sparse_coo_tensor import sparse_coo_tensor
 from flag_gems.runtime import torch_device_fn
@@ -251,6 +252,7 @@ def _ssum_dense_sum(
     DENSE_DIM: tl.constexpr,
     KEEP_MASK: tl.constexpr,
     BLOCK: tl.constexpr,
+    WIDTH: tl.constexpr = 0,
 ):
     # Sum the requested dense dims of one stored value block.  One program per
     # stored entry walks its flat dense block and folds every element into the
@@ -258,7 +260,8 @@ def _ssum_dense_sum(
     entry = ext.program_id(0)
     acc_t = out_ptr.dtype.element_ty
     base = entry.to(tl.int64) * out_num
-    for start in range(0, dense_num, BLOCK):
+    # Expose the exact bound in reverse for scratch sizing.
+    for start in range(0, WIDTH if WIDTH else dense_num, BLOCK):
         offs = start + tl.arange(0, BLOCK)
         mask = offs < dense_num
         val = tl.load(val_ptr + entry * dense_num + offs, mask=mask, other=0)
@@ -393,15 +396,7 @@ def _reduce_entry_axis(values, out_shape):
     return out.view(out_shape).to(out_dtype)
 
 
-def _sum_dense_dims(values, dense_shape, sum_dense, keep_dense):
-    """Sum the requested dense dims, keeping the other dims in place."""
-    out_shape = [dense_shape[d] for d in keep_dense]
-    dense_num = _numel(dense_shape)
-    out_num = _numel(out_shape)
-    value_dtype = values.dtype
-    _, acc_dtype = _acc_mode(value_dtype)
-    nnz = values.shape[0]
-    device = values.device
+def _dense_layout(dense_shape, keep_dense, device):
     in_strides = [0] * len(dense_shape)
     out_strides = [0] * len(dense_shape)
     run = 1
@@ -413,11 +408,23 @@ def _sum_dense_dims(values, dense_shape, sum_dense, keep_dense):
         out_strides[d] = run
         run *= dense_shape[d]
     kept_mask = _mask_bits([d in keep_dense for d in range(len(dense_shape))])
+    return kept_mask, _int_table(out_strides + dense_shape + in_strides, device)
+
+
+def _sum_dense_dims(values, dense_shape, sum_dense, keep_dense):
+    """Sum the requested dense dims, keeping the other dims in place."""
+    out_shape = [dense_shape[d] for d in keep_dense]
+    dense_num = _numel(dense_shape)
+    out_num = _numel(out_shape)
+    value_dtype = values.dtype
+    _, acc_dtype = _acc_mode(value_dtype)
+    nnz = values.shape[0]
+    device = values.device
     with torch_device_fn.device(device):
         out = torch.zeros(nnz * out_num, dtype=acc_dtype, device=device)
         if nnz and out_num and sum_dense:
             ndim = len(dense_shape)
-            table = _int_table(out_strides + dense_shape + in_strides, device)
+            kept_mask, table = _dense_layout(dense_shape, keep_dense, device)
             _ssum_dense_sum[(nnz,)](
                 values,
                 out,
@@ -655,3 +662,38 @@ def _row_vjp(seed, shape, dtype):
         BLOCK_N=64,
         BLOCK_C=256,
     )
+
+
+def _dense_vjp(seed, shape, dtype, keep_dense, layout=None):
+    point = torch.zeros(shape, device=seed.device, dtype=dtype)
+    if not point.numel():
+        return point
+    dense = list(shape[1:])
+    rank = len(dense)
+    mask, table = (
+        layout if layout is not None else _dense_layout(dense, keep_dense, seed.device)
+    )
+    count = _numel(dense)
+    out = _numel([dense[d] for d in keep_dense])
+    _, acc = _acc_mode(dtype)
+    ds = _acc_seed(seed, acc)
+    dx = torch.zeros_like(point)
+    reverse = vtc.autodiff(
+        _ssum_dense_sum.jit_function, fast_math=True, zeroed_grad_args=("val_ptr",)
+    )
+    # The accumulator starts at zero and is updated with atomic adds.
+    # It is not a write-only, disjoint output.
+    reverse[(shape[0],)](
+        vtc.Duplicated(point, dx),
+        vtc.Duplicated(torch.zeros_like(ds), ds.clone()),
+        count,
+        out,
+        vtc.Const(table),
+        vtc.Const(table[rank : 2 * rank]),
+        vtc.Const(table[2 * rank :]),
+        DENSE_DIM=rank,
+        KEEP_MASK=mask,
+        BLOCK=256,
+        WIDTH=count,
+    )
+    return dx

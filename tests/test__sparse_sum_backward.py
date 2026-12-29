@@ -938,7 +938,16 @@ if flag_gems.vendor_name == "enflame":
 
 @pytest.mark.sparse_sum_backward
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.float16])
-@pytest.mark.parametrize("dense,dims", [((13, 7), (0, 1))])
+@pytest.mark.parametrize(
+    "dense,dims",
+    [
+        ((13, 7), (0, 1)),
+        ((13, 7, 5), (3,)),
+        ((5, 9, 7), (2, 4)),
+        ((9, 3, 5), (0, 1, 3)),
+        ((37, 9), (2, 3)),
+    ],
+)
 def test_vtc_sparse_sum_axes(dense, dims, dtype):
     from flag_gems.ops._sparse_sum_backward import _sparse_sum_backward
 
