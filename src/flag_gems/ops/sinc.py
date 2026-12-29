@@ -24,6 +24,7 @@ import triton.language as tl
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.codegen_config_utils import get_codegen_config
+from flag_gems.utils.vtc import pack_operand, pointwise_vjp
 
 # The strided VJP uses 288 KiB at tile 512 on a 192 KiB Ascend 910B UB.
 _BACKWARD_CONFIG = (
@@ -56,46 +57,6 @@ def _div(a, b):
 mul_rn = getattr(tl_extra_shim, "mul_rn", _mul)
 sub_rn = getattr(tl_extra_shim, "sub_rn", _sub)
 div_rn = getattr(tl_extra_shim, "div_rn", _div)
-
-
-def _run(kernel, grad, saved, out=None):
-    if grad.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
-        raise RuntimeError("backward requires a real floating gradient")
-    if saved.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
-        raise RuntimeError("backward requires a real floating saved tensor")
-    if grad.device != saved.device:
-        raise RuntimeError("gradient and saved tensor must be on the same device")
-    if torch_device_fn.current_device() != saved.device.index:
-        with torch_device_fn.device(saved.device):
-            return _run(kernel, grad, saved, out=out)
-    if (
-        grad.shape == saved.shape
-        and grad.is_contiguous()
-        and saved.is_contiguous()
-        and (out is None or out.is_contiguous())
-    ):
-        target = (
-            out
-            if out is not None
-            else torch.empty_like(
-                saved, dtype=torch.promote_types(grad.dtype, saved.dtype)
-            )
-        )
-        n = target.numel()
-        if n:
-            block = 256 if saved.device.type == "npu" else 1024
-            _pointwise_flat[triton.cdiv(n, block),](
-                grad,
-                saved,
-                target,
-                n,
-                block,
-                enable_fp_fusion=False,
-            )
-        return target
-    if out is None:
-        return kernel(grad, saved)
-    return kernel(grad, saved, out0=out)
 
 
 _ASCEND = tl.constexpr(device.vendor_name == "ascend")
@@ -141,14 +102,19 @@ def _sinc_value(grad_output, self, MIXED: tl.constexpr = False):
     return tl.where(denominator == 0, 0, result)
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], config=_BACKWARD_CONFIG)
-@triton.jit
-def _sinc_backward_kernel(grad_output, self):
-    return _sinc_value(grad_output, self)
-
-
 def sinc_backward(grad_output, self):
-    return _run(_sinc_backward_kernel, grad_output, self)
+    for operand in (grad_output, self):
+        if operand.dtype not in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+        ):
+            raise RuntimeError("backward requires real floating operands")
+    if grad_output.device != self.device:
+        raise RuntimeError("gradient and saved tensor must be on the same device")
+    with torch_device_fn.device(self.device):
+        return sinc_primal_vjp(grad_output, self)
 
 
 @triton.jit
@@ -232,22 +198,6 @@ def pointwise_autograd(x, raw):
     return raw(x)
 
 
-@triton.jit
-def _pointwise_flat(
-    G,
-    X,
-    O,
-    N: tl.constexpr,
-    B: tl.constexpr,
-):
-    i = tl.program_id(0) * B + tl.arange(0, B)
-    live = i < N
-    g = tl.load(G + i, live, other=0).to(O.dtype.element_ty)
-    x = tl.load(X + i, live, other=0)
-    value = _sinc_value(g, x)
-    tl.store(O + i, value, live)
-
-
 logger = logging.getLogger(__name__)
 
 
@@ -273,8 +223,30 @@ def sinc_func(x):
         value = tl.where(safe == 0.0, 1.0, numerator / safe)
         return tl.where(finite, tl.where(integral, 0.0, value), float("nan"))
     px = math.pi * x.to(dtype)
-    value = sin(px) if x.dtype == tl.float64 else tl.sin(px)
-    return tl.where(x.to(dtype) == 0.0, 1.0, value / px)
+    # The usual quotient is ill-conditioned in reverse near zero.
+    # Evaluate the even Taylor expansion there and keep the quotient
+    # finite also on unselected lanes. The next term at 1/4 is < 1e-19.
+    small = tl.abs(px) < 0.25
+    phase = tl.where(small, 1.0, px)
+    z = tl.where(small, px, 0.0)
+    z = z * z
+    p = 1.0 / 6227020800.0
+    p = p * z - 1.0 / 39916800.0
+    p = p * z + 1.0 / 362880.0
+    p = p * z - 1.0 / 5040.0
+    p = p * z + 1.0 / 120.0
+    p = p * z - 1.0 / 6.0
+    return tl.where(small, 1.0 + z * p, tl.sin(phase) / phase)
+
+
+def sinc_primal_vjp(seed, x):
+    """First-order pullback of the normalized sinc kernel."""
+    dtype = torch.promote_types(seed.dtype, x.dtype)
+    compute = torch.float64 if dtype == torch.float64 else torch.float32
+    (grad,) = pointwise_vjp(
+        sinc_func, pack_operand(seed, compute), pack_operand(x, compute)
+    )
+    return pack_operand(grad, dtype)
 
 
 def sinc(A):

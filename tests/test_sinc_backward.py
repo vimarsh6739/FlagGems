@@ -302,3 +302,57 @@ def test_mixed_layout_rounding():
     strided = flag_gems.sinc_backward(grad, x[::2])
     assert dense.dtype == strided.dtype == torch.float32
     utils.gems_assert_equal(dense, utils.to_reference(strided))
+
+
+@pytest.mark.sinc_backward
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+def test_sinc_vtc_signed_seeds(dtype):
+    from flag_gems.ops.sinc import sinc, sinc_primal_vjp
+
+    x = torch.linspace(-3.0, 3.0, 517, device=flag_gems.device, dtype=dtype)
+    x[0:4] = torch.tensor([0.0, 1e-4, -1e-4, 0.25], device=x.device, dtype=dtype)
+
+    a = x.detach().cpu().double().requires_grad_()
+    ref = torch.sinc(a)
+    y = sinc(x)
+    torch.testing.assert_close(y.cpu(), ref.to(dtype))
+    before = x.clone()
+    dy = torch.randn_like(y)
+    old = dy.clone()
+    for g in (dy, torch.zeros_like(dy), dy):
+        actual = sinc_primal_vjp(g, x)
+        (gold,) = torch.autograd.grad(ref, a, g.double().cpu(), retain_graph=True)
+        torch.testing.assert_close(actual.cpu(), gold.to(dtype))
+    assert torch.equal(x, before) and torch.equal(dy, old)
+
+
+@pytest.mark.sinc_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_sinc_vtc_near_zero_and_extremes(dtype):
+    x = torch.tensor(
+        [
+            0.0,
+            1e-6,
+            -1e-6,
+            1e-4,
+            -1e-4,
+            0.001,
+            -0.001,
+            0.01,
+            -0.01,
+            1.0,
+            2.0,
+            -100.0,
+            100.0,
+        ],
+        device=flag_gems.device,
+        dtype=dtype,
+        requires_grad=True,
+    )
+    g = torch.linspace(-1.5, 1.75, x.numel(), device=x.device, dtype=dtype)
+    ref = x.detach().cpu().double().requires_grad_()
+    (actual,) = torch.autograd.grad(flag_gems.sinc(x), x, g)
+    (gold,) = torch.autograd.grad(torch.sinc(ref), ref, g.cpu().double())
+    torch.testing.assert_close(actual.cpu(), gold.to(dtype))
