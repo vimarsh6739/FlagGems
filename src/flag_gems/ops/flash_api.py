@@ -272,6 +272,142 @@ def mha_varlan_fwd(
     return_softmax,
     gen,
 ):
+    return _mha_varlen(
+        q,
+        k,
+        v,
+        out,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        seqused_k,
+        leftpad_k,
+        page_table,
+        alibi_slopes,
+        max_seqlen_q,
+        max_seqlen_k,
+        p_dropout,
+        softmax_scale,
+        zero_tensors,
+        is_causal,
+        window_size_left,
+        window_size_right,
+        softcap,
+        return_softmax,
+        gen,
+    )
+
+
+def mha_varlen_vjp(
+    q,
+    k,
+    v,
+    grad,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    max_seqlen_q,
+    max_seqlen_k,
+    *,
+    seqused_k=None,
+    page_table=None,
+    alibi_slopes=None,
+    p_dropout=0.0,
+    philox_args=None,
+    softmax_scale=None,
+    is_causal=False,
+    window_size_left=-1,
+    window_size_right=-1,
+    softcap=0.0,
+    needs=(True, True, True),
+):
+    """Combined reverse of the packed THD (or paged KV) forward.
+
+    Lengths, page indices, dropout state and ALiBi slopes are metadata.
+    The output seed is packed in the same order as Q.
+    """
+    if len(needs) != 3 or grad.shape != q.shape:
+        raise ValueError("Expected three activities and one output cotangent")
+    if not any(needs):
+        return (None,) * 3
+    if p_dropout and philox_args is None:
+        raise ValueError("Dropout replay requires the Philox state from mha_varlan_fwd")
+    if softmax_scale is None:
+        softmax_scale = q.shape[-1] ** (-0.5)
+    q, k, v, grad = _disjoint_points(q, k, v, grad)
+    return _mha_varlen(
+        q,
+        k,
+        v,
+        grad,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        seqused_k,
+        None,
+        page_table,
+        alibi_slopes,
+        max_seqlen_q,
+        max_seqlen_k,
+        p_dropout,
+        softmax_scale,
+        False,
+        is_causal,
+        window_size_left,
+        window_size_right,
+        softcap,
+        False,
+        None,
+        replay=(needs, philox_args),
+    )
+
+
+def _packed_vjp(params, needs):
+    if not params.is_paged:
+        params.page_table_ptr = None
+    active, grads = _bind_flash(params, needs)
+    if not params.seqlen_q or not params.seqlen_k or not params.b:
+        return grads
+    bm = 32 if params.d <= 64 else 16
+    grid = (triton.cdiv(params.seqlen_q, bm), params.b, params.h)
+    vtc.autodiff(
+        flash_varlen_fwd_kernel.jit_function,
+        fast_math=True,
+        strong_zero=True,
+        zeroed_grad_args=active,
+    )[grid](
+        *params.args(),
+        BLOCK_M=bm,
+        BLOCK_N=16,
+        BLOCK_K=triton.next_power_of_2(params.d),
+        num_warps=4,
+        num_stages=1,
+        REPLAY_K=params.seqlen_k,
+    )
+    return grads
+
+
+def _mha_varlen(
+    q,
+    k,
+    v,
+    out,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    seqused_k,
+    leftpad_k,
+    page_table,
+    alibi_slopes,
+    max_seqlen_q,
+    max_seqlen_k,
+    p_dropout,
+    softmax_scale,
+    zero_tensors,
+    is_causal,
+    window_size_left,
+    window_size_right,
+    softcap,
+    return_softmax,
+    gen,
+    replay=None,
+):
     CHECK_DEVICE(q), CHECK_DEVICE(k), CHECK_DEVICE(v)
     q_device = q.device
     q_dtype = q.dtype
@@ -340,7 +476,8 @@ def mha_varlan_fwd(
 
     # Optimize all single-query sequences by swapping the query-group and sequence dimensions
     seqlenq_ngroups_swapped = (
-        max_seqlen_q == 1
+        replay is None
+        and max_seqlen_q == 1
         and alibi_slopes is None
         and num_heads > num_heads_k
         and window_size_left < 0
@@ -441,11 +578,14 @@ def mha_varlan_fwd(
 
         if p_dropout > 0:
             is_dropout = True
-            increment = batch_size * num_heads * 32
-            philox_seed, philox_offset = philox_backend_seed_offset(increment)
-            philox_args = torch.tensor(
-                [philox_seed, philox_offset], dtype=torch.int64, device=q_device
-            )
+            if replay is not None:
+                philox_args = replay[1]
+            else:
+                increment = batch_size * num_heads * 32
+                philox_seed, philox_offset = philox_backend_seed_offset(increment)
+                philox_args = torch.tensor(
+                    [philox_seed, philox_offset], dtype=torch.int64, device=q_device
+                )
         else:
             is_dropout = False
             philox_args = torch.empty((2,), dtype=torch.int64, device=q_device)
@@ -534,6 +674,9 @@ def mha_varlan_fwd(
             block_size,  # block_size,
             k.stride(0) if is_paged else 0,  # k_page_stride,
         )
+
+        if replay is not None:
+            return _packed_vjp(params, replay[0])
 
         if flag_gems.vendor_name == "iluvatar":
             params.k_ptr = k.view(k.shape[0], k.shape[1], -1)

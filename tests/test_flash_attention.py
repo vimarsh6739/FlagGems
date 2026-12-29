@@ -1447,3 +1447,135 @@ def test_vtc_mha(mode, needs):
                 assert torch.count_nonzero(x) == 0
     for x, original in zip((q, k, v, dy), before):
         assert torch.equal(x, original)
+
+
+@pytest.mark.flash_attention_forward
+@pytest.mark.parametrize(
+    "mode", ["packed", "paged", "truncated", "causal", "window", "dropout"]
+)
+def test_vtc_packed_mha(mode):
+    torch.manual_seed(56)
+    qs = (33, 9)
+    ks = (37, 16)
+    paged = mode == "paged"
+    h, hk, d = 2, 1, 32
+    dtype = torch.bfloat16 if mode == "window" else torch.float16
+
+    def point(*shape):
+        return (torch.randn(*shape, device=device) * 0.25).to(dtype)
+
+    q = point(sum(qs), h, d)
+    dims = (5, 16, hk, d) if paged else (sum(ks), hk, d)
+    k, v = point(*dims), point(*dims)
+    dy = point(sum(qs), h, d)
+    cq, ck = [
+        torch.tensor([0, a[0], sum(a)], dtype=torch.int32, device=device)
+        for a in (qs, ks)
+    ]
+    pages = (
+        torch.tensor([[2, 1, 3], [1, 0, 0]], dtype=torch.int32, device=device)
+        if paged
+        else None
+    )
+    lengths = (34, 13) if mode == "truncated" else ks
+    used = (
+        torch.tensor(lengths, device=device, dtype=torch.int32)
+        if paged or mode == "truncated"
+        else None
+    )
+    p = 0.25 if mode == "dropout" else 0.0
+    causal = mode == "causal"
+    left, right = (7, 4) if mode == "window" else (-1, -1)
+    needs = (True, False, True) if mode == "window" else (True, True, True)
+    scale = d**-0.5
+    points = [x for x in (q, k, v, cq, ck, pages, used, dy) if x is not None]
+    before = [x.clone() for x in points]
+    y, _, _, _, lse, state, _, bits = flash_api.mha_varlan_fwd(
+        q,
+        k,
+        v,
+        None,
+        cq,
+        ck,
+        used,
+        None,
+        pages,
+        None,
+        max(qs),
+        max(ks),
+        p,
+        scale,
+        False,
+        causal,
+        left,
+        right,
+        0.0,
+        p > 0,
+        None,
+    )
+    a, b, c = [x.cpu().double().requires_grad_() for x in (q, k, v)]
+    values, logs = [], []
+    for i, x in enumerate(a.split(qs)):
+        m, n = qs[i], lengths[i]
+
+        def select(seq):
+            if paged:
+                return seq[pages[i].cpu().long()].flatten(0, 1)[:n]
+            return seq.split(ks)[i][:n]
+
+        keys, vals = (
+            select(t).repeat_interleave(h // hk, 1).transpose(0, 1) for t in (b, c)
+        )
+        logits = x.transpose(0, 1) @ keys.transpose(1, 2) * scale
+        idx = torch.arange(n)[None, :] - torch.arange(m)[:, None] - (n - m)
+        if left >= 0:
+            logits = logits.masked_fill((idx < -left) | (idx > right), -float("inf"))
+        if causal:
+            logits = logits.masked_fill(idx > 0, -float("inf"))
+        logs.append(logits.logsumexp(-1))
+        prob = logits.softmax(-1)
+        if p:
+            prob = prob.masked_fill(torch.signbit(bits[i, :, :m, :n].cpu()), 0.0) / (
+                1 - p
+            )
+        values.append((prob @ vals).transpose(0, 1))
+    target = torch.cat(values)
+    expected = torch.autograd.grad(target, (a, b, c), dy.cpu().double())
+
+    def compare(got, want):
+        error = (got.cpu().double() - want.detach()).abs()
+        l2, peak = (0.008, 0.016) if dtype == torch.bfloat16 else (0.002, 0.005)
+        assert error.norm() <= l2 * want.norm()
+        assert error.max() <= peak * want.abs().max()
+
+    compare(y, target)
+    compare(lse, torch.cat(logs, dim=1))
+    for seed in (dy, torch.zeros_like(dy), dy):
+        actual = flash_api.mha_varlen_vjp(
+            q,
+            k,
+            v,
+            seed,
+            cq,
+            ck,
+            max(qs),
+            max(ks),
+            softmax_scale=scale,
+            is_causal=causal,
+            window_size_left=left,
+            window_size_right=right,
+            p_dropout=p,
+            philox_args=state,
+            needs=needs,
+            seqused_k=used,
+            page_table=pages,
+        )
+        for active, x, ref in zip(needs, actual, expected):
+            if not active:
+                assert x is None
+            elif seed is dy:
+                compare(x, ref)
+            else:
+                assert torch.count_nonzero(x) == 0
+    for x, original in zip(points, before):
+        assert torch.equal(x, original)

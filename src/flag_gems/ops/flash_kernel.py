@@ -1300,16 +1300,16 @@ def load_from_kvcache(
     k_offset = tl.arange(0, BLOCK_K)[:, None] + cache_offset[None, :]
     v_offset = tl.arange(0, BLOCK_K)[None, :] + cache_offset[:, None]
     if d == BLOCK_K:
-        bK_mask = virtual_index[None, :] < max_virtual_index[None, :]
-        bV_mask = virtual_index[:, None] < max_virtual_index[:, None]
+        bK_mask = virtual_index[None, :] < max_virtual_index
+        bV_mask = virtual_index[:, None] < max_virtual_index
         bK = tl.load(k_ptr_base + k_offset, mask=bK_mask, other=0.0)
         bV = tl.load(v_ptr_base + v_offset, mask=bV_mask, other=0.0)
     else:
         bK_mask = (tl.arange(0, BLOCK_K)[:, None] < d) & (
-            virtual_index[None, :] < max_virtual_index[None, :]
+            virtual_index[None, :] < max_virtual_index
         )
         bV_mask = (tl.arange(0, BLOCK_K)[None, :] < d) & (
-            virtual_index[:, None] < max_virtual_index[:, None]
+            virtual_index[:, None] < max_virtual_index
         )
         bK = tl.load(k_ptr_base + k_offset, mask=bK_mask, other=0.0)
         bV = tl.load(v_ptr_base + v_offset, mask=bV_mask, other=0.0)
@@ -1404,6 +1404,7 @@ def flash_varlen_fwd_kernel(
     BLOCK_K: tl.constexpr,
     num_warps: tl.constexpr,
     num_stages: tl.constexpr,
+    REPLAY_K: tl.constexpr = None,
 ):
     m_block = tl.program_id(0)
     bid = tl.program_id(1)
@@ -1424,7 +1425,7 @@ def flash_varlen_fwd_kernel(
         o_offset = bid * o_batch_stride
         lse_offset = bid * seqlen_q
 
-    if is_cu_seqlens_k:
+    if is_cu_seqlens_k or not is_paged:
         k_eos = tl.load(cu_seqlens_k_ptr + bid + 1).to(tl.int32)
         k_bos = tl.load(cu_seqlens_k_ptr + bid).to(tl.int32)
         k_len_cache = k_eos - k_bos
@@ -1476,15 +1477,14 @@ def flash_varlen_fwd_kernel(
     k_ptr_base = k_ptr + k_row_offset
     v_ptr_base = v_ptr + k_row_offset
 
-    gQ = tl.make_block_ptr(
-        base=q_ptr + q_offset + q_row_offset,
-        shape=(q_len, d),
-        strides=(q_row_stride, 1),
-        offsets=(0, 0),
-        block_shape=(BLOCK_M, BLOCK_K),
-        order=(1, 0),
+    rows = m_block * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = tl.arange(0, BLOCK_K)
+    qmask = (rows[:, None] < q_len) & (cols[None, :] < d)
+    bQ = tl.load(
+        q_ptr + q_offset + q_row_offset + rows[:, None] * q_row_stride + cols[None, :],
+        mask=qmask,
+        other=0.0,
     )
-    bQ = tl.load(gQ.advance([m_block * BLOCK_M, 0]), boundary_check=(0, 1))
 
     acc_ = tl.zeros((BLOCK_M, BLOCK_K), dtype=tl.float32)
     rowmax_ = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
@@ -1504,7 +1504,7 @@ def flash_varlen_fwd_kernel(
     else:
         n_masking_steps = tl.cdiv(BLOCK_M, BLOCK_N) + 1
 
-    n_masking_steps = min(n_block_max - n_block_min, n_masking_steps)
+    n_masking_steps = tl.minimum(n_block_max - n_block_min, n_masking_steps)
 
     row_idx = m_block * BLOCK_M + tl.arange(0, BLOCK_M)
     n_block = n_block_max - 1
@@ -1525,28 +1525,10 @@ def flash_varlen_fwd_kernel(
                 boundary_check=True,
             )
         else:
-            start_n = n_block * BLOCK_N
-            k_ptr_seq = k_ptr_base + k_bos * k_row_stride
-            v_ptr_seq = v_ptr_base + k_bos * k_row_stride
-            gK = tl.make_block_ptr(
-                base=k_ptr_seq,
-                shape=(k_len, d),
-                strides=(k_row_stride, 1),
-                offsets=(start_n, 0),
-                block_shape=(BLOCK_N, BLOCK_K),
-                order=(0, 1),
-            )
-            gV = tl.make_block_ptr(
-                base=v_ptr_seq,
-                shape=(k_len, d),
-                strides=(k_row_stride, 1),
-                offsets=(start_n, 0),
-                block_shape=(BLOCK_N, BLOCK_K),
-                order=(0, 1),
-            )
-            bK = tl.load(gK, boundary_check=(0, 1))
-            bK = tl.trans(bK)
-            bV = tl.load(gV, boundary_check=(0, 1))
+            offsets = (k_bos + col_idx[:, None]) * k_row_stride + cols[None, :]
+            kmask = (col_idx[:, None] < k_len) & (cols[None, :] < d)
+            bK = tl.trans(tl.load(k_ptr_base + offsets, mask=kmask, other=0.0))
+            bV = tl.load(v_ptr_base + offsets, mask=kmask, other=0.0)
         S = tl.dot(bQ, bK, out_dtype=tl.float32)
         S = apply_softcap(S, softcap, is_softcap)
         S = apply_alibi(
@@ -1583,10 +1565,35 @@ def flash_varlen_fwd_kernel(
         P = P.to(v_ptr.type.element_ty)
 
         if is_dropout:
+            if return_softmax:
+                # Use the same row/column convention on border and
+                # interior tiles, independent of the VJP launch shape.
+                signed = apply_dropout(
+                    P,
+                    m_block * BLOCK_M,
+                    n_block * BLOCK_N,
+                    k_len,
+                    bid,
+                    hid,
+                    philox_seed,
+                    philox_offset,
+                    p_dropout_in_uint8_t,
+                    is_dropout,
+                    encode_dropout_in_sign_bit=True,
+                    NUM_HEADS=h,
+                    BLOCK_M=BLOCK_M,
+                    BLOCK_N=BLOCK_N,
+                )
+                p_base = p_ptr + (bid * h + hid) * seqlen_q_rounded * seqlen_k_rounded
+                tl.store(
+                    p_base + row_idx[:, None] * seqlen_k_rounded + col_idx[None, :],
+                    signed,
+                    mask=(row_idx[:, None] < q_len) & (col_idx[None, :] < k_len),
+                )
             P = apply_dropout(
                 P,
-                n_block * BLOCK_N,
                 m_block * BLOCK_M,
+                n_block * BLOCK_N,
                 k_len,
                 bid,
                 hid,
@@ -1603,9 +1610,13 @@ def flash_varlen_fwd_kernel(
         acc_ = tl.dot(P, bV, acc_)
         n_block -= 1
 
-    for n_block in tl.range(
-        n_block_max - n_masking_steps - 1, n_block_min - 1, step=-1
-    ):
+    # Express the same reverse traversal with a bounded trip count.
+    # Only the differentiated launch needs a static key length limit.
+    count = n_block_max - n_masking_steps - n_block_min
+    if REPLAY_K is not None:
+        count = tl.minimum(count, tl.cdiv(REPLAY_K, BLOCK_N))
+    for step in tl.range(0, count):
+        n_block = n_block_max - n_masking_steps - 1 - step
         col_idx = n_block * BLOCK_N + tl.arange(0, BLOCK_N)
         if is_paged:
             bK, bV = load_from_kvcache(
@@ -1621,28 +1632,10 @@ def flash_varlen_fwd_kernel(
                 k_page_stride=k_page_stride,
             )
         else:
-            start_n = n_block * BLOCK_N
-            k_ptr_seq = k_ptr_base + k_bos * k_row_stride
-            v_ptr_seq = v_ptr_base + k_bos * k_row_stride
-            gK = tl.make_block_ptr(
-                base=k_ptr_seq,
-                shape=(k_len, d),
-                strides=(k_row_stride, 1),
-                offsets=(start_n, 0),
-                block_shape=(BLOCK_N, BLOCK_K),
-                order=(0, 1),
-            )
-            gV = tl.make_block_ptr(
-                base=v_ptr_seq,
-                shape=(k_len, d),
-                strides=(k_row_stride, 1),
-                offsets=(start_n, 0),
-                block_shape=(BLOCK_N, BLOCK_K),
-                order=(0, 1),
-            )
-            bK = tl.load(gK)
-            bK = tl.trans(bK)
-            bV = tl.load(gV)
+            offsets = (k_bos + col_idx[:, None]) * k_row_stride + cols[None, :]
+            kmask = (col_idx[:, None] < k_len) & (cols[None, :] < d)
+            bK = tl.trans(tl.load(k_ptr_base + offsets, mask=kmask, other=0.0))
+            bV = tl.load(v_ptr_base + offsets, mask=kmask, other=0.0)
         S = tl.dot(bQ, bK, out_dtype=tl.float32)
         S = apply_softcap(S, softcap, is_softcap)
         S = apply_alibi(
@@ -1679,6 +1672,31 @@ def flash_varlen_fwd_kernel(
         P = P.to(v_ptr.type.element_ty)
 
         if is_dropout:
+            if return_softmax:
+                # Use the same row/column convention on border and
+                # interior tiles, independent of the VJP launch shape.
+                signed = apply_dropout(
+                    P,
+                    m_block * BLOCK_M,
+                    n_block * BLOCK_N,
+                    k_len,
+                    bid,
+                    hid,
+                    philox_seed,
+                    philox_offset,
+                    p_dropout_in_uint8_t,
+                    is_dropout,
+                    encode_dropout_in_sign_bit=True,
+                    NUM_HEADS=h,
+                    BLOCK_M=BLOCK_M,
+                    BLOCK_N=BLOCK_N,
+                )
+                p_base = p_ptr + (bid * h + hid) * seqlen_q_rounded * seqlen_k_rounded
+                tl.store(
+                    p_base + row_idx[:, None] * seqlen_k_rounded + col_idx[None, :],
+                    signed,
+                    mask=(row_idx[:, None] < q_len) & (col_idx[None, :] < k_len),
+                )
             P = apply_dropout(
                 P,
                 m_block * BLOCK_M,
@@ -1705,22 +1723,21 @@ def flash_varlen_fwd_kernel(
     )
     inv_sum = tl.where(rowsum_ == 0 | (rowsum_ != rowsum_), 1.0, 1.0 / rowsum_)
 
-    acc_ *= inv_sum[:, None]
+    if is_dropout:
+        acc_ *= inv_sum[:, None] * rp_dropout
+    else:
+        acc_ *= inv_sum[:, None]
 
     out = acc_.to(o_ptr.type.element_ty)  # noqa
 
     # Write back output
     o_row_offset = hid * o_head_stride
 
-    gO = tl.make_block_ptr(
-        base=o_ptr + o_offset + o_row_offset,
-        shape=(q_len, d),
-        strides=(o_row_stride, 1),
-        offsets=(0, 0),
-        block_shape=(BLOCK_M, BLOCK_K),
-        order=(1, 0),
+    tl.store(
+        o_ptr + o_offset + o_row_offset + rows[:, None] * o_row_stride + cols[None, :],
+        out,
+        mask=qmask,
     )
-    tl.store(gO.advance([m_block * BLOCK_M, 0]), out, boundary_check=(0, 1))
 
     # Write back lse
     # lse shape: [h, total_q]
