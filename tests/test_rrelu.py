@@ -49,7 +49,7 @@ def test_rrelu_(shape, dtype):
 
 
 @pytest.mark.rrelu
-@pytest.mark.parametrize("training", [False])
+@pytest.mark.parametrize("training", [False, True])
 def test_vtc_rrelu(training):
     x = torch.linspace(-1.0, 1.0, 257, device=flag_gems.device, requires_grad=True)
     original = x.detach().clone()

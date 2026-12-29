@@ -39,7 +39,7 @@ def rrelu_forward(x, slope):
 def rrelu_with_noise_forward(x, noise):
     xf = x.to(tl.float32)
     nf = noise.to(tl.float32)
-    return tl.where(xf >= 0, xf, xf * nf).to(x.dtype)
+    return tl.where(xf > 0, xf, xf * nf).to(x.dtype)
 
 
 class _Rrelu(torch.autograd.Function):
@@ -53,6 +53,25 @@ class _Rrelu(torch.autograd.Function):
     def backward(ctx, grad):
         (x,) = ctx.saved_tensors
         return pointwise_vjp(rrelu_forward, grad.resolve_neg(), x, ctx.slope)[0], None
+
+
+class _SampledRrelu(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, noise):
+        # Retain the original operator inputs, with no effective
+        # slope tensor or mask in addition to the samples.
+        ctx.save_for_backward(x, noise)
+        return rrelu_with_noise_forward(x, noise)
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, noise = ctx.saved_tensors
+        return (
+            pointwise_vjp(
+                rrelu_with_noise_forward, grad.resolve_neg(), x, noise, active=(0,)
+            )[0],
+            None,
+        )
 
 
 def _check_args(lower, upper, generator):
@@ -70,6 +89,8 @@ def rrelu(self, lower=0.125, upper=0.33333333333333331, training=False, generato
         # noise is auxiliary random sampling in [lower, upper]; the rrelu
         # transform itself is computed by the Triton kernel below.
         noise = torch.rand_like(self) * (upper - lower) + lower
+        if self.requires_grad and torch.is_grad_enabled():
+            return _SampledRrelu.apply(self, noise)
         return rrelu_with_noise_forward(self, noise)
     else:
         slope = (lower + upper) * 0.5
