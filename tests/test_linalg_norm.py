@@ -270,3 +270,27 @@ def test_fro_on_1d_rejected():
     A = torch.randn(5, device=flag_gems.device)
     with pytest.raises(RuntimeError):
         flag_gems.linalg_norm(A, "fro")
+
+
+@pytest.mark.linalg_norm
+@pytest.mark.parametrize("dim", [1, -1])
+def test_linalg_norm_vtc(dim):
+    from flag_gems.ops.linalg_norm import linalg_norm_one_vjp
+
+    x = torch.randn(7, 13, 41, device=flag_gems.device)
+    x[0] = 0
+    a = x.cpu().double().requires_grad_()
+    ref = torch.linalg.norm(a, 1, dim)
+    y = flag_gems.linalg_norm(x, 1, dim)
+    g = torch.randn_like(y)
+    saved = g.clone(), y.clone()
+    torch.testing.assert_close(y.cpu(), ref.float())
+    for dy in (g, torch.zeros_like(g), g):
+        (want,) = torch.autograd.grad(ref, a, dy.cpu().double(), retain_graph=True)
+        dx = linalg_norm_one_vjp(dy, x, y, dim)
+        torch.testing.assert_close(dx.cpu(), want.float())
+    assert (
+        torch.equal(saved[0], g)
+        and torch.equal(saved[1], y)
+        and torch.equal(x.cpu().double(), a)
+    )

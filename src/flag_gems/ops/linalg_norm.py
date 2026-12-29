@@ -3,6 +3,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.ops.linalg_matrix_norm import linalg_matrix_norm
@@ -30,7 +31,16 @@ def _parse_ord(ord):
 @libentry()
 @triton.autotune(configs=runtime.get_tuned_config("vector_norm"), key=["M", "N"])
 @triton.jit(do_not_specialize=["ord"])
-def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+def v_norm_kernel(
+    X,
+    Out,
+    M,
+    N,
+    ord,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    UNIT: tl.constexpr = False,
+):
     """Fixed copy of vector_norm.v_norm_kernel (see tests/check_v_norm_kernel.py).
 
     Fixes over the original:
@@ -63,9 +73,15 @@ def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexp
         mask = row_mask & col_mask
 
         a = tl.load(X + cols, mask, other=0.0).to(acc_dtype)
-        _sum += tl.where(col_mask, pow(tl.abs(a), ord), 0.0)
+        if UNIT:
+            _sum += tl.where(a == 0, 0.0, tl.abs(a))
+        else:
+            _sum += tl.where(col_mask, pow(tl.abs(a), ord), 0.0)
     sum = tl.sum(_sum, axis=1)
-    out = pow(sum, (1 / ord).to(acc_dtype))[:, None]
+    if UNIT:
+        out = sum[:, None]
+    else:
+        out = pow(sum, (1 / ord).to(acc_dtype))[:, None]
     tl.store(Out, out, row_mask)
 
 
@@ -97,7 +113,7 @@ def _v_norm(x, ord, dim, keepdim, dtype):
         M = x.numel() // N
         out = torch.empty(shape, dtype=dtype, device=x.device)
         grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]),)
-        v_norm_kernel[grid](x, out, M, N, ord)
+        v_norm_kernel[grid](x, out, M, N, ord, UNIT=ord == 1)
     if not keepdim:
         out = out.squeeze(dim=dim)
     return out
@@ -160,3 +176,33 @@ def linalg_norm(A, ord=None, dim=None, keepdim=False, *, dtype=None):
     ):
         return _v_norm(A, ord, dim, keepdim, dtype)
     return vector_norm(A, ord, dim, keepdim, dtype=dtype)
+
+
+def linalg_norm_one_vjp(grad, x, y, dim=-1):
+    """Differentiate this module's per-axis unit-order specialization."""
+    if x.ndim < 2 or not -x.ndim <= dim < x.ndim:
+        raise ValueError("Expected a single vector dimension on a higher-rank input")
+    axis = dim % x.ndim
+    point = x.movedim(axis, -1).contiguous()
+    n = point.shape[-1]
+    dx = torch.zeros_like(point)
+    if tuple(grad.shape) != point.shape[:-1] or grad.shape != y.shape:
+        raise ValueError("Expected matching squeezed result and seed")
+    if point.numel():
+        m = point.numel() // n
+        fn = v_norm_kernel.jit_function
+        reverse = vtc.autodiff(
+            fn, fast_math=True, zeroed_grad_args=("X",), saved_output_args=("Out",)
+        )
+        with torch_device_fn.device(point.device):
+            reverse[(m,)](
+                vtc.Duplicated(point, dx),
+                vtc.Duplicated(y.contiguous(), grad.resolve_neg().contiguous()),
+                m,
+                n,
+                1,
+                BLOCK_M=1,
+                BLOCK_N=min(triton.next_power_of_2(n), 1024),
+                UNIT=True,
+            )
+    return dx.movedim(-1, axis)
