@@ -36,8 +36,8 @@ logger = logging.getLogger(__name__)
 def upsample_bicubic2d_aa_kernel(
     ptr_o,
     ptr_i,
-    N,
-    C,
+    N: tl.constexpr,
+    C: tl.constexpr,
     OH,
     OW,
     IH,
@@ -49,8 +49,13 @@ def upsample_bicubic2d_aa_kernel(
 ):
     pid_x = ext.program_id(axis=0)
     pid_y = ext.program_id(axis=1)
-    ow = (pid_x * BLOCK_X + tl.arange(0, BLOCK_X)) % OW
-    oh = (pid_y * BLOCK_Y + tl.arange(0, BLOCK_Y)) % OH
+    col_idx = pid_x * BLOCK_X + tl.arange(0, BLOCK_X)
+    row_idx = pid_y * BLOCK_Y + tl.arange(0, BLOCK_Y)
+    # Original modulo addresses keep the loads in range. Each pixel
+    # must have one writer so its cotangent is consumed exactly once.
+    output_mask = (row_idx[:, None] < OH) & (col_idx[None, :] < OW)
+    ow = col_idx % OW
+    oh = row_idx % OH
 
     support_w = 2.0
     support_h = 2.0
@@ -378,7 +383,7 @@ def upsample_bicubic2d_aa_kernel(
             )
 
             offset_o = ((n * C + c) * OH + oh[:, None]) * OW + ow[None, :]
-            tl.store(ptr_o + offset_o, result)
+            tl.store(ptr_o + offset_o, result, mask=output_mask)
 
 
 # upsample and downsample
@@ -505,6 +510,7 @@ def _upsample_bicubic2d_aa(
     OH, OW = output_size
     N, C, IH, IW = input.shape
 
+    input = input.contiguous()
     reciprocal_scale_h = bicubic_reciprocal_scale(IH, OH, align_corners, scales_h)
     reciprocal_scale_w = bicubic_reciprocal_scale(IW, OW, align_corners, scales_w)
 
