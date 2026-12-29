@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 import flag_gems
+from flag_gems.utils.vtc_experimental import overwrite_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -112,3 +113,8 @@ def i0_(*args, **kwargs):
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     i0_kernel_[grid](x, n_elements, BLOCK_SIZE=1024)
     return x
+
+
+def inplace_vjp(grad, x):
+    """Replay the overwritten vector from its pre-mutation point."""
+    return overwrite_vjp(i0_kernel_, grad, x)

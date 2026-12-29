@@ -165,6 +165,12 @@ def test_vtc_digamma_inplace(dtype):
     _check("digamma", dtype, *())
 
 
+@pytest.mark.i0
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_i0_inplace(dtype):
+    _check("i0", dtype, *())
+
+
 @pytest.mark.log
 def test_vtc_log_inplace_capped_grid(monkeypatch):
     from types import SimpleNamespace
