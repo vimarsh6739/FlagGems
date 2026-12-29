@@ -67,8 +67,35 @@ def _load_input(
             + i_offs[None, :]
         )
         keep = tl.rand(dropout_seed, random_offsets) > dropout_p
-        value = tl.where(keep & mask, value / (1.0 - dropout_p), 0.0)
+        value = tl.where(
+            keep & mask, value / tl.where(dropout_p < 1.0, 1.0 - dropout_p, 1.0), 0.0
+        )
     return value
+
+
+@triton.jit
+def _recurrent_tiles(
+    hidden,
+    weights,
+    offsets,
+    size: tl.constexpr,
+    stride0,
+    stride1,
+    B: tl.constexpr,
+    H: tl.constexpr,
+):
+    # Strips of K bound the size of the transposed weight tile in reverse.
+    result = tl.zeros((B, H), tl.float32)
+    for start in range(0, size, 16):
+        k = start + tl.arange(0, 16)
+        part = tl.gather(hidden, k[None, :] + tl.zeros((B, 16), tl.int32), axis=1)
+        w = tl.load(
+            weights + offsets[:, None] * stride0 + k[None, :] * stride1,
+            (offsets[:, None] < size) & (k[None, :] < size),
+            other=0.0,
+        )
+        result = tl.dot(part.to(w.dtype), tl.trans(w), result, input_precision="ieee")
+    return result
 
 
 @libentry()
@@ -82,10 +109,10 @@ def rnn_tanh_forward_dot_kernel(
     bias_hh_ptr,
     output_ptr,
     hidden_ptr,
-    seq_len,
+    seq_len: tl.constexpr,
     batch_size,
-    input_size,
-    hidden_size,
+    input_size: tl.constexpr,
+    hidden_size: tl.constexpr,
     input_stride_t,
     input_stride_b,
     input_stride_i,
@@ -109,6 +136,7 @@ def rnn_tanh_forward_dot_kernel(
     BLOCK_B: tl.constexpr,
     BLOCK_I: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    TILE_K: tl.constexpr = False,
 ):
     """Persistent tensor-core friendly RNN kernel for moderate feature sizes."""
     batch_start = tl.program_id(0) * BLOCK_B
@@ -129,22 +157,24 @@ def rnn_tanh_forward_dot_kernel(
         other=0.0,
     ).to(tl.float32)
 
-    w_ih_offsets = (
-        h_offs[:, None] * weight_ih_stride_h + i_offs[None, :] * weight_ih_stride_i
-    )
-    weight_ih = tl.load(
-        weight_ih_ptr + w_ih_offsets,
-        mask=(h_offs[:, None] < hidden_size) & (i_offs[None, :] < input_size),
-        other=0.0,
-    )
-    w_hh_offsets = (
-        h_offs[:, None] * weight_hh_stride_h0 + h_offs[None, :] * weight_hh_stride_h1
-    )
-    weight_hh = tl.load(
-        weight_hh_ptr + w_hh_offsets,
-        mask=h_mask[:, None] & h_mask[None, :],
-        other=0.0,
-    )
+    if not TILE_K:
+        w_ih_offsets = (
+            h_offs[:, None] * weight_ih_stride_h + i_offs[None, :] * weight_ih_stride_i
+        )
+        weight_ih = tl.load(
+            weight_ih_ptr + w_ih_offsets,
+            mask=(h_offs[:, None] < hidden_size) & (i_offs[None, :] < input_size),
+            other=0.0,
+        )
+        w_hh_offsets = (
+            h_offs[:, None] * weight_hh_stride_h0
+            + h_offs[None, :] * weight_hh_stride_h1
+        )
+        weight_hh = tl.load(
+            weight_hh_ptr + w_hh_offsets,
+            mask=h_mask[:, None] & h_mask[None, :],
+            other=0.0,
+        )
 
     if HAS_BIAS:
         bias = tl.load(
@@ -162,33 +192,75 @@ def rnn_tanh_forward_dot_kernel(
 
     for step in range(seq_len):
         t = step if direction == 0 else seq_len - 1 - step
-        x = _load_input(
-            input_ptr,
-            t,
-            b_offs,
-            i_offs,
-            batch_size,
-            input_size,
-            input_stride_t,
-            input_stride_b,
-            input_stride_i,
-            dropout_p,
-            dropout_seed,
-            dropout_base,
-            APPLY_DROPOUT,
-        )
-        # tl.dot accumulates into fp32 for fp16/bf16 inputs and uses the native
-        # NVIDIA matrix path.  Masked padding makes arbitrary feature sizes safe.
-        # Keep reduced-precision inputs in their storage dtype so NVIDIA tensor
-        # cores are used for both fp16 and bf16.  Accumulation remains fp32.
-        input_linear = tl.dot(
-            x.to(weight_ih.dtype), tl.trans(weight_ih), input_precision=_DOT_PRECISION
-        ).to(tl.float32)
-        hidden_linear = tl.dot(
-            hidden.to(weight_hh.dtype),
-            tl.trans(weight_hh),
-            input_precision=_DOT_PRECISION,
-        ).to(tl.float32)
+        if TILE_K:
+            input_linear = tl.zeros((BLOCK_B, BLOCK_H), tl.float32)
+            for start in range(0, input_size, BLOCK_I):
+                k = start + i_offs
+                x = _load_input(
+                    input_ptr,
+                    t,
+                    b_offs,
+                    k,
+                    batch_size,
+                    input_size,
+                    input_stride_t,
+                    input_stride_b,
+                    input_stride_i,
+                    dropout_p,
+                    dropout_seed,
+                    dropout_base,
+                    APPLY_DROPOUT,
+                )
+                w = tl.load(
+                    weight_ih_ptr
+                    + h_offs[:, None] * weight_ih_stride_h
+                    + k[None, :] * weight_ih_stride_i,
+                    h_mask[:, None] & (k[None, :] < input_size),
+                    other=0.0,
+                )
+                input_linear = tl.dot(
+                    x.to(w.dtype), tl.trans(w), input_linear, input_precision="ieee"
+                )
+            hidden_linear = _recurrent_tiles(
+                hidden,
+                weight_hh_ptr,
+                h_offs,
+                hidden_size,
+                weight_hh_stride_h0,
+                weight_hh_stride_h1,
+                BLOCK_B,
+                BLOCK_H,
+            )
+        else:
+            x = _load_input(
+                input_ptr,
+                t,
+                b_offs,
+                i_offs,
+                batch_size,
+                input_size,
+                input_stride_t,
+                input_stride_b,
+                input_stride_i,
+                dropout_p,
+                dropout_seed,
+                dropout_base,
+                APPLY_DROPOUT,
+            )
+            # tl.dot accumulates into fp32 for fp16/bf16 inputs and uses the native
+            # NVIDIA matrix path.  Masked padding makes arbitrary feature sizes safe.
+            # Keep reduced-precision inputs in their storage dtype so NVIDIA tensor
+            # cores are used for both fp16 and bf16.  Accumulation remains fp32.
+            input_linear = tl.dot(
+                x.to(weight_ih.dtype),
+                tl.trans(weight_ih),
+                input_precision=_DOT_PRECISION,
+            ).to(tl.float32)
+            hidden_linear = tl.dot(
+                hidden.to(weight_hh.dtype),
+                tl.trans(weight_hh),
+                input_precision=_DOT_PRECISION,
+            ).to(tl.float32)
         hidden = tl_extra_shim.tanh(input_linear + hidden_linear + bias[None, :])
         hidden = tl.where(b_mask[:, None] & h_mask[None, :], hidden, 0.0)
 
@@ -2428,6 +2500,9 @@ def _launch_forward(
                 block_i = max(16, triton.next_power_of_2(current_input_size))
                 block_h = max(16, triton.next_power_of_2(hidden_size))
                 grid = (triton.cdiv(batch_size, block_b),)
+                narrow = vendor == "nvidia" and (
+                    input.dtype == torch.float32 or block_h > 128 or block_i > 128
+                )
                 rnn_tanh_forward_dot_kernel[grid](
                     current_input,
                     hx,
@@ -2456,7 +2531,8 @@ def _launch_forward(
                     HAS_BIAS=has_biases,
                     APPLY_DROPOUT=apply_dropout,
                     BLOCK_B=block_b,
-                    BLOCK_I=block_i,
+                    BLOCK_I=16 if narrow else block_i,
+                    TILE_K=narrow,
                     BLOCK_H=block_h,
                     num_warps=8 if block_h >= 128 else 4,
                     num_stages=2,
@@ -3324,6 +3400,7 @@ def _dense_vjp(ctx, go, gh, input, hx, params, layers):
             if direction or layer + 1 < ctx.num_layers:
                 accumulated.append("hx_ptr")
             strides = (p.stride(0), q.stride(0)) if ctx.has_biases else (0, 0)
+            selected = ctx.schedules[layer]
             inputs = ((x, dx), (hx, dhx), (u, du), (w, dw), (p, dp), (q, dq))
             scalars = (
                 t,
@@ -3340,21 +3417,42 @@ def _dense_vjp(ctx, go, gh, input, hx, params, layers):
                 direction,
                 *rng,
             )
-
-            # Carry the hidden cotangent in private storage. A single
-            # warp orders reuse of hidden and scratch within each step.
-            final = vtc.Duplicated(torch.zeros_like(gh), gh.clone())
-            tmp = gh.new_zeros((b, h))
-            scratch = vtc.Duplicated(tmp, torch.zeros_like(tmp))
-            _dense_launch(
-                rnn_tanh_forward_vector_kernel,
-                (b,),
-                inputs,
-                (vtc.DuplicatedNoNeed.from_seed(g), final, scratch),
-                scalars,
-                dict(meta, BLOCK_H=64, num_warps=1, num_stages=1),
-                accumulated=accumulated,
-            )
+            if selected == "dot":
+                final = vtc.DuplicatedNoNeed.from_seed(gh)
+                block = max(16, triton.next_power_of_2(h))
+                opts = dict(
+                    meta,
+                    BLOCK_B=16,
+                    BLOCK_I=16,
+                    BLOCK_H=block,
+                    TILE_K=True,
+                    num_warps=8 if block >= 128 else 4,
+                    num_stages=1,
+                )
+                _dense_launch(
+                    rnn_tanh_forward_dot_kernel,
+                    (triton.cdiv(b, 16),),
+                    inputs,
+                    (vtc.DuplicatedNoNeed.from_seed(g), final),
+                    scalars,
+                    opts,
+                    accumulated=accumulated,
+                )
+            else:
+                # Carry the hidden cotangent in private storage. A single
+                # warp orders reuse of hidden and scratch within each step.
+                final = vtc.Duplicated(torch.zeros_like(gh), gh.clone())
+                tmp = gh.new_zeros((b, h))
+                scratch = vtc.Duplicated(tmp, torch.zeros_like(tmp))
+                _dense_launch(
+                    rnn_tanh_forward_vector_kernel,
+                    (b,),
+                    inputs,
+                    (vtc.DuplicatedNoNeed.from_seed(g), final, scratch),
+                    scalars,
+                    dict(meta, BLOCK_H=64, num_warps=1, num_stages=1),
+                    accumulated=accumulated,
+                )
         g = dx
     return (g.transpose(0, 1) if ctx.batch_first and g is not None else g), dhx, dparams
 
@@ -3419,7 +3517,7 @@ class RnnTanhFunction(torch.autograd.Function):
         input, hx = saved[:2]
         params = saved[2 : 2 + ctx.param_count]
         layer_outputs = saved[2 + ctx.param_count :]
-        if all(k in ("vector",) for k in ctx.schedules):
+        if all(k in ("vector", "dot") for k in ctx.schedules):
             with runtime.torch_device_fn.device(input.device):
                 grad_input, grad_hx, grad_params = _dense_vjp(
                     ctx, grad_output, grad_hidden, input, hx, params, layer_outputs
