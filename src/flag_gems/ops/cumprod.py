@@ -19,6 +19,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 from torch._prims_common import is_boolean_dtype, is_integer_dtype
 
 from flag_gems.runtime import device as runtime_device
@@ -817,3 +818,44 @@ def cumprod_backward(grad, input, dim, output):
             )
 
     return grad_input
+
+
+def _product_scan_vjp(fn, grid, x, y, grad, *sizes, **meta):
+    if grad.shape != x.shape or y.shape != x.shape:
+        raise ValueError("Expected matching input, product and cotangent")
+    point = x.contiguous()
+    dx = torch.zeros_like(point)
+    if not point.numel():
+        return dx
+    reverse = vtc.autodiff(
+        fn,
+        fast_math=True,
+        zeroed_grad_args=(fn.arg_names[0],),
+        saved_output_args=(fn.arg_names[1],),
+    )
+    with torch_device_fn.device(x.device):
+        reverse[grid](
+            vtc.Duplicated(point, dx),
+            vtc.Duplicated(y.contiguous(), grad.resolve_neg().contiguous()),
+            *sizes,
+            **meta,
+        )
+    return dx
+
+
+def cumprod_rows_vjp(grad, x, y):
+    """Single persistent scan over the innermost axis."""
+    n = x.shape[-1]
+    if n > 16384:
+        raise NotImplementedError("Split product scan requires block carries")
+    block = triton.next_power_of_2(max(1, n))
+    return _product_scan_vjp(
+        reduce_then_scan_root_scan_kernel_row,
+        (math.prod(x.shape[:-1]), 1, 1),
+        x,
+        y,
+        grad,
+        n,
+        block,
+        num_warps=8 if block > 2048 else 4,
+    )
