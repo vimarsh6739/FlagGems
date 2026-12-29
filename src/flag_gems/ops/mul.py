@@ -19,6 +19,7 @@ from numbers import Number
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
@@ -1270,6 +1271,95 @@ def mul_complex_broadcast_func(a, b, out=None, *, parts=_complex_parts, kernels=
         dtype,
         kernels=kernels,
     )
+
+
+def mul_primal_vjp(
+    grad_output, input, other, grad_input_mask=(True, True), *, runtime_meta=None
+):
+    """Differentiate the out-of-place multiplication for both requested operands.
+
+    Use the forward layout, including zero strides for implicit broadcasts.
+    The forward tuners are independent of the fixed-size backward launch.
+    """
+    if not (input.device == other.device == grad_output.device):
+        raise RuntimeError("mul_backward tensors must share one device")
+    if len(grad_input_mask) != 2:
+        raise ValueError("grad_input_mask must contain two booleans")
+    if not any(grad_input_mask):
+        return None, None
+    shape = _broadcast_shape(input, other)
+    if tuple(grad_output.shape) != shape:
+        raise RuntimeError(
+            f"grad_output shape {tuple(grad_output.shape)} does not match {shape}"
+        )
+    if not grad_output.numel():
+        return tuple(
+            torch.zeros_like(x) if needed else None
+            for x, needed in zip((input, other), grad_input_mask)
+        )
+    dtype = _result_dtype(input, other)
+    reduction = grad_output.numel() // min(input.numel(), other.numel())
+    low_precision = dtype in (torch.float16, torch.bfloat16)
+    if not low_precision and reduction >= 1024:
+        dtype = torch.complex128 if dtype.is_complex else torch.float64
+
+    def point(t):
+        t = t.resolve_neg().resolve_conj().to(dtype)
+        # Materialize overlapping slices. A transpose stays transposed.
+        return t if t.is_contiguous() else t.clone()
+
+    x, y = point(input), point(other)
+    seed = grad_output.resolve_neg().resolve_conj().to(dtype).contiguous()
+    dense = _can_use_contiguous_tensor_tensor(x, y, seed)
+    if low_precision and reduction > 1:
+        # PyTorch rounds each product before reducing the broadcast axes.
+        # Make the expansion explicit so VTC writes one rounded contribution
+        # per element. The adjoint of expand restores the original shapes.
+        x, y = (v.expand(shape).contiguous() for v in (x, y))
+    grad = tuple(
+        torch.zeros_like(t) if need else None
+        for t, need in zip((x, y), grad_input_mask)
+    )
+    grid = (triton.cdiv(seed.numel(), 256),)
+    with torch_device_fn.device(seed.device):
+        _launch_mul_vjp(grid, x, y, grad, seed, shape or (1,), runtime_meta, dense)
+
+    def restore(g, t):
+        if g is None:
+            return None
+        if not t.is_complex() and g.is_complex():
+            g = g.real
+        return g.sum_to_size(t.shape).to(t.dtype)
+
+    return tuple(restore(g, t) for g, t in zip(grad, (input, other)))
+
+
+def _launch_mul_vjp(grid, x, y, grad, seed, shape, runtime_meta, dense):
+    n = seed.numel()
+    params = dict(dtype=_dtype_name(seed.dtype), BLOCK_SIZE=256)
+    sizes = (n,)
+    if seed.is_complex():
+        raise NotImplementedError("This complex layout has no mul_primal_vjp yet")
+    else:
+        points = (x, y)
+        shadows = grad
+        seeds = (seed,)
+        params["IS_BOOL"] = False
+        if dense:
+            fn = mul_kernel
+
+        else:
+            raise NotImplementedError("This real layout has no mul_primal_vjp yet")
+
+    kernel = fn.jit_function
+    names = tuple(name for name, g in zip(kernel.arg_names, shadows) if g is not None)
+    args = [
+        vtc.Duplicated(t, g) if g is not None else vtc.Const(t)
+        for t, g in zip(points, shadows)
+    ]
+    args.append(vtc.DuplicatedNoNeed.from_seed(seeds[0]))
+    reverse = vtc.autodiff(kernel, fast_math=True, zeroed_grad_args=names)
+    reverse[grid](*args, *sizes, **params)
 
 
 def _mul_backward_view(tensor):

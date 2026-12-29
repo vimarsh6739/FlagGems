@@ -1357,3 +1357,37 @@ def test_train_heads(hopper_device):
                 torch.autograd.grad(ref, refs, utils.to_reference(g)),
             ):
                 utils.gems_assert_close(v, r, torch.float32, reduce_dim=16)
+
+
+@pytest.mark.mul_backward
+@pytest.mark.parametrize("shapes", [((67, 73), (67, 73), False, False)])
+@pytest.mark.parametrize("mask", [(True, True), (True, False), (False, True)])
+def test_mul_vtc(monkeypatch, shapes, mask):
+    module = importlib.import_module("flag_gems.ops.mul")
+    sx, sy, complex_input, runtime = shapes
+    monkeypatch.setattr(
+        module, "_needs_runtime_meta_for_constexpr_tuple", lambda: runtime
+    )
+    dtype = torch.complex64 if complex_input else torch.float32
+    wide = torch.complex128 if complex_input else torch.float64
+    x, y = (
+        torch.randn(shape, device=flag_gems.device, dtype=dtype) for shape in (sx, sy)
+    )
+    a, b = (t.cpu().to(wide).requires_grad_() for t in (x, y))
+    gold = a * b
+    result = module.mul(x, y)
+    torch.testing.assert_close(result.cpu(), gold.to(dtype))
+    g = torch.randn_like(result)
+    before = g.clone()
+    for dy in (g, torch.zeros_like(g), g):
+        ref = torch.autograd.grad(gold, (a, b), dy.cpu().to(wide), retain_graph=True)
+        grads = module.mul_primal_vjp(dy, x, y, mask)
+        for got, want, active in zip(grads, ref, mask):
+            if active:
+                torch.testing.assert_close(
+                    got.cpu(), want.to(dtype), rtol=1e-5, atol=1e-5
+                )
+            else:
+                assert got is None
+    assert torch.equal(g, before)
+    assert torch.equal(x.cpu().to(wide), a) and torch.equal(y.cpu().to(wide), b)
