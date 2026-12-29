@@ -18,6 +18,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 import flag_gems
 
@@ -26,17 +27,8 @@ logger = logging.getLogger(__name__)
 
 @triton.jit
 def _round_bf16_f32(v):
-    """Round a float32 value to bfloat16 precision (RNE) in float32 registers.
-
-    Triton keeps bfloat16 arithmetic in fp32 on some backends and treats a
-    ``.to(tl.bfloat16)`` cast as a no-op until the store, so explicit bf16
-    rounding has to be done with integer bit operations.
-    """
-    v = v.to(tl.float32)
-    bits = v.to(tl.int32, bitcast=True)
-    bits = bits + 0x7FFF + ((bits >> 16) & 1)
-    bits = bits & -65536
-    return bits.to(tl.float32, bitcast=True)
+    # Round explicitly while keeping floating-point values visible to AD.
+    return v.to(tl.bfloat16).to(tl.float32)
 
 
 @triton.jit
@@ -86,76 +78,16 @@ def _margin_ranking_loss_kernel(
         m = _round_bf16_f32(tl.full([BLOCK_SIZE], margin, tl.float32))
         val = _round_bf16_f32(-(y * diff))
         val = _round_bf16_f32(val + m)
-        loss = tl.maximum(val, tl.zeros([BLOCK_SIZE], dtype=tl.float32))
+        loss = tl.where(val >= 0.0, val, 0.0)
     else:
         diff = (x1 - x2).to(dt)
         m = tl.full([BLOCK_SIZE], margin, tl.float32).to(dt)
         val = (-(y * diff)).to(dt)
         val = (val + m).to(dt)
-        loss = tl.maximum(val, tl.zeros([BLOCK_SIZE], dtype=dt))
+        loss = tl.where(val >= 0.0, val, 0.0)
 
     # Store the result (cast back to input dtype)
     tl.store(out_ptr + offsets, loss.to(dt), mask=mask)
-
-
-@triton.jit
-def _margin_ranking_loss_backward_kernel(
-    grad_output_ptr,
-    x1_ptr,
-    x2_ptr,
-    y_ptr,
-    grad_x1_ptr,
-    grad_x2_ptr,
-    margin,
-    n_elements,
-    BLOCK_SIZE: tl.constexpr,
-):
-    """
-    Triton kernel for computing margin ranking loss backward pass.
-
-    Computes gradients:
-        grad_x1 = -y * grad_output  (where loss > 0)
-        grad_x2 = y * grad_output   (where loss > 0)
-
-    Args:
-        grad_output_ptr: Pointer to gradient from upstream
-        x1_ptr: Pointer to first input tensor
-        x2_ptr: Pointer to second input tensor
-        y_ptr: Pointer to target tensor
-        grad_x1_ptr: Pointer to gradient output for x1
-        grad_x2_ptr: Pointer to gradient output for x2
-        margin: Margin value used in forward pass
-        n_elements: Total number of elements to process
-        BLOCK_SIZE: Number of elements processed per thread block
-    """
-
-    # print("\n.......test for mutibackend specific margin_ranking_loss backward........\n")
-    # Get the program ID for this block
-    pid = tl.program_id(axis=0)
-    block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-
-    # Load tensors with boundary checking
-    grad_output = tl.load(grad_output_ptr + offsets, mask=mask, other=0.0)
-    x1 = tl.load(x1_ptr + offsets, mask=mask, other=0.0)
-    x2 = tl.load(x2_ptr + offsets, mask=mask, other=0.0)
-    y = tl.load(y_ptr + offsets, mask=mask, other=0.0)
-
-    # Recompute forward pass to determine active elements (where loss > 0)
-    diff = x1 - x2
-    m = tl.full([BLOCK_SIZE], margin, tl.float32)
-    val = -y * diff + m
-    active_mask = val > 0
-
-    # Compute gradients only for active elements
-    # d(loss)/d(x1) = -y when loss > 0, else 0
-    # d(loss)/d(x2) = y when loss > 0, else 0
-    grad_x1 = tl.where(active_mask, -y * grad_output, 0.0)
-    grad_x2 = tl.where(active_mask, y * grad_output, 0.0)
-
-    tl.store(grad_x1_ptr + offsets, grad_x1.to(x1.dtype), mask=mask)
-    tl.store(grad_x2_ptr + offsets, grad_x2.to(x1.dtype), mask=mask)
 
 
 class MarginRankingLossOp(torch.autograd.Function):
@@ -168,47 +100,9 @@ class MarginRankingLossOp(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, x1, x2, target, margin=0.0, reduction="mean"):
-        """
-        Forward pass for margin ranking loss.
-
-        Args:
-            ctx: Context object for saving tensors for backward pass
-            x1: First input tensor
-            x2: Second input tensor
-            target: Target tensor with values typically +1 or -1
-            margin: Margin value (default: 0.0)
-            reduction: Reduction mode - 'none', 'mean', or 'sum' (default: 'mean')
-
-        Returns:
-            Loss tensor with shape depending on reduction mode
-        """
-        logger.debug("GEMS MARGIN_RANKING_LOSS")
-
-        if not (
-            x1.is_floating_point()
-            and x2.is_floating_point()
-            and target.is_floating_point()
-        ):
+    def forward(ctx, x1, x2, target, margin):
+        if not all(v.is_floating_point() for v in (x1, x2, target)):
             raise ValueError("All inputs must be floating point tensors")
-
-        # Normalize reduction parameter (handle both string and int formats)
-        if isinstance(reduction, int):
-            reduction = {0: "none", 1: "mean", 2: "sum"}.get(reduction, "mean")
-        if reduction not in ("none", "mean", "sum"):
-            raise ValueError("reduction must be one of 'none', 'mean', or 'sum'")
-
-        # Check device compatibility and fallback to PyTorch if needed
-        device = x1.device
-        if not (isinstance(device, torch.device) and device.type == flag_gems.device):
-            # Fallback to PyTorch implementation for non-CUDA tensors
-            return torch.ops.aten.margin_ranking_loss(
-                x1,
-                x2,
-                target,
-                float(margin),
-                {"none": 0, "mean": 1, "sum": 2}[reduction],
-            )
 
         # Broadcast tensors to ensure compatible shapes
         x1_b, x2_b, tgt_b = torch.broadcast_tensors(x1, x2, target)
@@ -228,14 +122,10 @@ class MarginRankingLossOp(torch.autograd.Function):
         out = torch.empty_like(x1_c)
 
         n_elements = out.numel()
+        ctx.save_for_backward(x1_c, x2_c, tgt_c)
+        ctx.margin = margin
         if n_elements == 0:
-            # Handle empty tensors gracefully
-            if reduction == "none":
-                return out.view(x1_b.shape)
-            elif reduction == "sum":
-                return out.sum()
-            else:
-                return out.mean()
+            return out.view(x1_b.shape)
 
         # Launch Triton kernel for forward computation
         BLOCK_SIZE = 1024
@@ -251,85 +141,38 @@ class MarginRankingLossOp(torch.autograd.Function):
             BLOCK_SIZE=BLOCK_SIZE,
         )
 
-        # Save tensors needed for backward pass
-        ctx.save_for_backward(x1_c, x2_c, tgt_c)
-        ctx.reduction = reduction
-        ctx.margin = margin
-        ctx.n_elements = n_elements
-        ctx.original_shape = x1_b.shape
-
-        # Apply reduction operation
-        if reduction == "none":
-            return out.view(x1_b.shape)
-        elif reduction == "sum":
-            return out.sum()
-        else:
-            return out.mean()
+        return out.view(x1_b.shape)
 
     @staticmethod
     def backward(ctx, grad_output):
-        """
-        Backward pass for margin ranking loss.
-
-        Args:
-            ctx: Context object with saved tensors from forward pass
-            grad_output: Gradient from upstream layers
-
-        Returns:
-            Tuple of gradients (grad_x1, grad_x2, None, None, None)
-            where None corresponds to target, margin, and reduction (no gradients needed)
-        """
-        logger.debug("GEMS MARGIN_RANKING_LOSS_BACKWARD")
-
-        x1, x2, y = ctx.saved_tensors
-        margin = ctx.margin
-        reduction = ctx.reduction
-        n_elements = ctx.n_elements
-
-        # Handle empty tensor case
-        if n_elements == 0:
-            grad_x1 = torch.zeros_like(x1)
-            grad_x2 = torch.zeros_like(x2)
-            grad_target = torch.zeros_like(y)
-            return grad_x1, grad_x2, grad_target, None, None
-
-        # Scale gradient based on reduction mode and expand to match flat tensor shape
-        if reduction == "mean":
-            grad_output = grad_output.expand(n_elements) / n_elements
-        elif reduction == "sum":
-            grad_output = grad_output.expand(n_elements)
-        else:
-            grad_output = grad_output.contiguous().view(-1)
-
-        grad_output = grad_output.contiguous()
-
-        # Allocate gradient buffers
-        grad_x1 = torch.empty_like(x1)
-        grad_x2 = torch.empty_like(x2)
-
-        # Launch Triton kernel for backward computation
-        BLOCK_SIZE = 1024
-        grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
-        _margin_ranking_loss_backward_kernel[grid](
-            grad_output,
-            x1,
-            x2,
-            y,
-            grad_x1,
-            grad_x2,
-            float(margin),
-            n_elements,
-            BLOCK_SIZE=BLOCK_SIZE,
+        values = ctx.saved_tensors
+        needs = ctx.needs_input_grad[:3]
+        grads = tuple(
+            torch.zeros_like(v) if need else None for v, need in zip(values, needs)
         )
-
-        # Reshape gradients back to original input shape
-        original_shape = ctx.original_shape
-        grad_x1 = grad_x1.view(original_shape)
-        grad_x2 = grad_x2.view(original_shape)
-
-        # Return gradients (zero grad for target to support autograd.grad with allow_unused=False)
-        grad_target = torch.zeros_like(y).view(original_shape)
-        return grad_x1, grad_x2, grad_target, None, None
+        n = grad_output.numel()
+        if n:
+            seed = grad_output.resolve_neg().contiguous().view(-1)
+            args = [
+                vtc.Duplicated(v, g) if g is not None else vtc.Const(v)
+                for v, g in zip(values, grads)
+            ]
+            fn = _margin_ranking_loss_kernel
+            active = tuple(name for name, need in zip(fn.arg_names, needs) if need)
+            block = 1024
+            reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=active)
+            reverse[(triton.cdiv(n, block),)](
+                *args,
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                n,
+                float(ctx.margin),
+                IS_BF16=values[0].dtype == torch.bfloat16,
+                BLOCK_SIZE=block,
+            )
+        return (
+            *(g.view(grad_output.shape) if g is not None else None for g in grads),
+            None,
+        )
 
 
 def margin_ranking_loss(x1, x2, target, margin=0.0, reduction="mean"):
@@ -362,4 +205,23 @@ def margin_ranking_loss(x1, x2, target, margin=0.0, reduction="mean"):
         >>> loss = margin_ranking_loss(x1, x2, target, margin=1.0)
     """
     logger.debug("GEMS MARGIN_RANKING_LOSS")
-    return MarginRankingLossOp.apply(x1, x2, target, margin, reduction)
+    if isinstance(reduction, int):
+        reduction = {0: "none", 1: "mean", 2: "sum"}.get(reduction, "mean")
+    if reduction not in ("none", "mean", "sum"):
+        raise ValueError("Expected none, mean or sum reduction")
+    if x1.device.type != flag_gems.device:
+        return torch.ops.aten.margin_ranking_loss(
+            x1, x2, target, float(margin), {"none": 0, "mean": 1, "sum": 2}[reduction]
+        )
+    values = MarginRankingLossOp.apply(x1, x2, target, margin)
+    # Keep reductions outside the single-kernel node. Both operations
+    # have their own generated pullbacks, including the mean scale.
+    if reduction == "sum":
+        from flag_gems.ops.sum import sum as reduce_sum
+
+        return reduce_sum(values)
+    if reduction == "mean":
+        from flag_gems.ops.mean import mean
+
+        return mean(values)
+    return values

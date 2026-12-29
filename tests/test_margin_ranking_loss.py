@@ -153,3 +153,38 @@ def test_margin_ranking_loss_backward(shape, dtype, margin, reduction):
 
     utils.gems_assert_close(res_in_grad1, ref_in_grad1, dtype)
     utils.gems_assert_close(res_in_grad2, ref_in_grad2, dtype)
+
+
+@pytest.mark.margin_ranking_loss_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
+def test_margin_ranking_vtc_boundary(reduction, dtype):
+    def tensor(data):
+        return torch.tensor(
+            data, device=flag_gems.device, dtype=dtype, requires_grad=True
+        )
+
+    x, y, t = (
+        tensor([[1.0, -1.0, 1.5]]),
+        tensor([[0.0], [0.5]]),
+        tensor([[1.0, 1.0, -1.0]]),
+    )
+    inputs = (x, y, t)
+    refs = [v.detach().cpu().double().requires_grad_() for v in inputs]
+    expected = torch.nn.functional.margin_ranking_loss(
+        *refs, margin=1.0, reduction=reduction
+    )
+    got = flag_gems.margin_ranking_loss(*inputs, margin=1.0, reduction=reduction)
+    torch.testing.assert_close(got.cpu(), expected.to(dtype))
+    g = torch.linspace(-1.0, 2.0, got.numel(), dtype=dtype, device=x.device).reshape_as(
+        got
+    )
+    before = g.clone()
+    for seed in (g, torch.zeros_like(g), g):
+        grads = torch.autograd.grad(got, inputs, seed, retain_graph=True)
+        gold = torch.autograd.grad(
+            expected, refs, seed.cpu().double(), retain_graph=True
+        )
+        for actual, want in zip(grads, gold):
+            torch.testing.assert_close(actual.cpu(), want.to(dtype))
+    assert torch.equal(before, g)
