@@ -20,6 +20,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.vtc_linear import linear_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -119,3 +120,24 @@ def diag(x, diagonal=0):
         return diag_2d_to_1d(x, diagonal)
     else:
         raise ValueError("Input must be a 1D or 2D tensor.")
+
+
+def diag_vector_vjp(grad_output, diagonal=0):
+    """Reverse vector embedding with no saved input."""
+    m = grad_output.shape[0]
+    n = m - abs(diagonal)
+    point = grad_output.new_zeros(n)
+    if n == 0:
+        return point
+    block = 128
+    return linear_vjp(
+        diag_1d_to_2d_kernel,
+        (triton.cdiv(n, block),),
+        grad_output,
+        point,
+        n,
+        m,
+        1,
+        diagonal,
+        block,
+    )

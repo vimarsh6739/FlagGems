@@ -50,3 +50,24 @@ def test_diag(shape, diagonal, dtype):
     res_out = flag_gems.diag(inp, diagonal)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.parametrize("shape,offset", [((77,), -2), ((144,), 5)])
+def test_vtc_diag(shape, offset):
+    from flag_gems.ops.diag import diag, diag_vector_vjp
+
+    torch.manual_seed(910)
+    x = torch.randn(*shape, device=flag_gems.device)
+    before = x.clone()
+    a = x.cpu().double().requires_grad_()
+    y = diag(x, offset)
+    ref = torch.diag(a, offset)
+    torch.testing.assert_close(y.cpu(), ref.float(), rtol=0, atol=0)
+    seed = torch.randn_like(y)
+    original = seed.clone()
+    (want,) = torch.autograd.grad(ref, a, seed.cpu().double())
+    for g in (seed, torch.zeros_like(seed), seed):
+        dx = diag_vector_vjp(g, offset)
+        expected = want.float() if g is seed else torch.zeros_like(want, dtype=x.dtype)
+        torch.testing.assert_close(dx.cpu(), expected, rtol=0, atol=0)
+    assert torch.equal(x, before) and torch.equal(seed, original)
