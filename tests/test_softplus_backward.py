@@ -735,3 +735,22 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.softplus_backward
+@pytest.mark.parametrize("params", [(0.5, 3.0), (2.0, 10.0), (-1.0, 2.0)])
+def test_softplus_primal_vjp(params):
+    from flag_gems.ops.softplus import softplus_primal_vjp
+
+    x = torch.tensor(
+        [-120.0, -3.0, -1.0, 0.0, 2.0, 5.0, 6.0, 120.0], device=flag_gems.device
+    )
+    xref = x.cpu().double().requires_grad_()
+    ref = torch.nn.functional.softplus(xref, *params)
+    dy = torch.randn_like(x)
+    for g in (dy, torch.zeros_like(x), dy):
+        dx = softplus_primal_vjp(g, x, *params)
+        gold = torch.autograd.grad(ref, xref, g.cpu().double(), retain_graph=True)[0]
+        torch.testing.assert_close(dx.cpu(), gold.float(), rtol=3e-6, atol=2e-7)
+    with pytest.raises(ValueError, match="beta"):
+        softplus_primal_vjp(dy, x, 0.0)

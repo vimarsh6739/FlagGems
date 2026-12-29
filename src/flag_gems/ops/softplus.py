@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.vtc import pointwise_vjp
 
 exp = tl_extra_shim.exp
 
@@ -267,7 +268,10 @@ logger = logging.getLogger(__name__)
 def softplus_forward(x, beta, threshold):
     x_fp = x.to(tl.float32)
     z = x_fp * beta
-    soft_z = tl.where(z > threshold, z, tl.log(1 + tl.exp(z)))
+    # The unselected branch may overflow before the select. Keep its
+    # exponential finite so its zero cotangent remains well defined.
+    safe_z = tl.where(z > threshold, 0.0, z)
+    soft_z = tl.where(z > threshold, z, tl.log(1 + tl.exp(safe_z)))
     out = (soft_z / beta).to(x.dtype)
     return out
 
@@ -288,3 +292,17 @@ def _softplus_forward_impl(self, beta=1.0, threshold=20.0):
 
 
 __all__ = ["softplus", "softplus_backward", "softplus_backward_out"]
+
+
+def softplus_primal_vjp(grad_output, self, beta=1.0, threshold=20.0):
+    """Pull back the smooth primal where its scale is defined.
+
+    The separate ATen callback accepts beta=0, which gives an infinite
+    primal and a prescribed finite gradient. It remains independent.
+    """
+    if beta == 0:
+        raise ValueError("The softplus primal divides by beta")
+    (dx,) = pointwise_vjp(
+        softplus_forward, grad_output.float(), self.float(), beta, threshold
+    )
+    return dx.to(torch.promote_types(self.dtype, grad_output.dtype))
