@@ -91,7 +91,14 @@ def test_underscore_weight_norm(shape, dtype, dim):
 @pytest.mark.underscore_weight_norm
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
-    "shape, dim", [((7, 11, 13), 0), ((9, 1041), 0), ((7, 11, 13), 1)]
+    "shape, dim",
+    [
+        ((7, 11, 13), 0),
+        ((9, 1041), 0),
+        ((7, 11, 13), 1),
+        ((7, 11, 13), 2),
+        ((4099, 5), 1),
+    ],
 )
 def test_underscore_weight_norm_vjp(shape, dim, dtype):
     v = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)

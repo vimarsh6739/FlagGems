@@ -115,7 +115,7 @@ def _wn_fwd_last_kernel(
     g_ptr,
     out_ptr,
     norm_ptr,
-    M,
+    M: tl.constexpr,
     K: tl.constexpr,
     sP: tl.constexpr,
     sN: tl.constexpr,
@@ -669,6 +669,27 @@ def _backward(v, g, norm, grad, dim):
             SINGLE=single,
         )
 
+    if d == rank - 1 and not (numel // shape[d] >= 1024 and shape[d] >= 64):
+        K = shape[d]
+        M = numel // K
+        sP, sN, _ = _layout_last(v0)
+        bm, bk, single = _last_cfg(M, K)
+        return _norm_vjp(
+            _wn_fwd_last_kernel,
+            (triton.cdiv(K, bk),),
+            inputs,
+            M,
+            K,
+            sP,
+            sN,
+            gs0,
+            BLOCK_M=bm,
+            BLOCK_K=bk,
+            SINGLE=single,
+            num_warps=1 if (single and M <= 2048) else 4,
+        )
+
+    # Separate three-kernel split reduction.
     vg = torch.empty(shape, dtype=v.dtype, device=v.device)
     gg = torch.empty(g.shape, dtype=g.dtype, device=g.device)
     gs = g.stride(d) if g.numel() > 1 else 0
