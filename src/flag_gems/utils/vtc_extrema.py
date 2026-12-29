@@ -137,7 +137,7 @@ def partial_storage(inp, groups, num_outputs):
     return partials, counts
 
 
-def full_vjp(first, last, inp, outputs, seeds, *flags):
+def full_vjp(first, last, inp, outputs, seeds, *flags, storage=partial_storage):
     x = inp.resolve_neg().contiguous()
     n = x.numel()
     dx = torch.zeros_like(x)
@@ -147,7 +147,7 @@ def full_vjp(first, last, inp, outputs, seeds, *flags):
     groups = triton.cdiv(n, block)
     width = triton.next_power_of_2(groups)
     num = len(outputs)
-    mid, counts = partial_storage(x, groups, num)
+    mid, counts = storage(x, groups, num)
     dmid = [torch.zeros_like(v) for v in mid]
     with torch_device_fn.device(x.device):
         # Recompute primal partials. No intermediate crosses the
@@ -171,7 +171,7 @@ def full_vjp(first, last, inp, outputs, seeds, *flags):
             fast_math=True,
             zeroed_grad_args=("inp",),
             saved_output_args=tuple(tile.arg_names[1 : 1 + num])
-            + tuple(tile.arg_names[-num:]),
+            + tuple(tile.arg_names[-len(counts) :]),
         )
         rev_tile[(groups, 1)](
             vtc.Duplicated(x, dx), *middle, n, block, *flags, *passive
@@ -229,3 +229,14 @@ def flat_vjp(fn, inp, result, seed):
                 None,
             )
     return dx
+
+
+def global_storage(inp, groups, num_outputs):
+    # Keep passive peak values for comparisons and active unnormalized
+    # totals. A tile mean can round differently for different tie counts.
+    (peak,), (count,) = partial_storage(inp, groups, num_outputs)
+    if inp.is_floating_point() and inp.element_size() >= 2:
+        partial = inp.new_empty((groups,), dtype=torch.float64)
+    else:
+        partial = inp.new_empty((groups,))
+    return (partial,), (count, peak)

@@ -27,7 +27,12 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.limits import get_dtype_min
-from flag_gems.utils.vtc_extrema import flat_extremum, flat_vjp
+from flag_gems.utils.vtc_extrema import (
+    flat_extremum,
+    flat_vjp,
+    full_vjp,
+    global_storage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -81,13 +86,22 @@ def max_kernel_1(
 
 @libentry()
 @triton.jit
-def max_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
+def max_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr, multiplicity, peaks):
     offset = tl.arange(0, BLOCK_MID)
     mid_ptrs = mid + offset
     mask = offset < mid_size
     min_value = get_dtype_min(mid.type.element_ty)
     mid_val = tl.load(mid_ptrs, mask=mask, other=min_value)
-    max_val = _reduce_max_with_nan(mid_val)
+    if (
+        mid.type.element_ty.is_floating()
+        and mid.type.element_ty.primitive_bitwidth >= 16
+    ):
+        peak = tl.load(peaks + offset, mask, other=min_value)
+        max_val, _, _, _ = flat_extremum(
+            peak, mask, mid_val, multiplicity, offset, True
+        )
+    else:
+        max_val = _reduce_max_with_nan(mid_val)
     tl.store(out, max_val)
 
 
@@ -157,12 +171,12 @@ def max(inp):
     block_mid = triton.next_power_of_2(mid_size)
 
     dtype = inp.dtype
-    mid = torch.empty((mid_size,), dtype=dtype, device=inp.device)
+    (mid,), (counts, peaks) = global_storage(inp, mid_size, 1)
     out = torch.empty([], dtype=dtype, device=inp.device)
 
     with torch_device_fn.device(inp.device):
-        max_kernel_1[(mid_size, 1, 1)](inp, mid, M, block_size, None, None)
-        max_kernel_2[(1, 1, 1)](mid, out, mid_size, block_mid)
+        max_kernel_1[(mid_size, 1, 1)](inp, mid, M, block_size, counts, peaks)
+        max_kernel_2[(1, 1, 1)](mid, out, mid_size, block_mid, counts, peaks)
     return out
 
 
@@ -794,6 +808,14 @@ def evenly_distribute_backward(grad_output, self, result, *, _maximum=False):
     if _maximum:
         if runtime.device.vendor_name == "nvidia" and self.numel() <= 4096:
             return flat_vjp(max_kernel_1, self, result, grad_output)
+        return full_vjp(
+            max_kernel_1,
+            max_kernel_2,
+            self,
+            (result,),
+            (grad_output,),
+            storage=global_storage,
+        )
     logger.debug("GEMS EVENLY_DISTRIBUTE_BACKWARD")
     inp = self.contiguous()
     n_elements = inp.numel()
