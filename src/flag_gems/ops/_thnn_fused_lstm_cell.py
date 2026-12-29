@@ -18,8 +18,10 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
-from flag_gems.utils import tl_extra_shim
+from flag_gems.ops._thnn_fused_gru_cell import _cell_tanh
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.libentry import libentry
 
 logger = logging.getLogger(__name__)
@@ -42,11 +44,8 @@ def _thnn_fused_lstm_cell_kernel(
     has_hidden_bias: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    # Grid: (batch_size,)
+    # One program per (batch row, hidden tile).
     batch_idx = tl.program_id(0)
-
-    # Each program (thread block) processes one batch element
-    # We use BLOCK_SIZE threads to process the hidden dimension
 
     # Pointers for this batch
     ig_ptr = input_gates_ptr + batch_idx * 4 * hidden_size
@@ -57,40 +56,39 @@ def _thnn_fused_lstm_cell_kernel(
     ws_ptr = workspace_ptr + batch_idx * 4 * hidden_size
 
     # Offsets for this block
-    offsets = tl.arange(0, BLOCK_SIZE)
+    offsets = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < hidden_size
 
+    acc_type: tl.constexpr = (
+        tl.float64 if cx_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
     # Load cell state cx
-    cx_vals = tl.load(cx_ptr_batch + offsets, mask=mask, other=0.0).to(tl.float32)
+    cx_vals = tl.load(cx_ptr_batch + offsets, mask=mask, other=0.0).to(acc_type)
 
     # Initialize all gate values outside the loop
-    i_gate = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
-    f_gate = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
-    g_gate = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
-    o_gate = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    i_gate = tl.zeros([BLOCK_SIZE], dtype=acc_type)
+    f_gate = tl.zeros([BLOCK_SIZE], dtype=acc_type)
+    g_gate = tl.zeros([BLOCK_SIZE], dtype=acc_type)
+    o_gate = tl.zeros([BLOCK_SIZE], dtype=acc_type)
 
     # Process each of the 4 gates
     for gate_idx in tl.static_range(4):
         gate_offset = gate_idx * hidden_size
 
         # Load input and hidden gates for this gate
-        ig = tl.load(ig_ptr + gate_offset + offsets, mask=mask, other=0.0).to(
-            tl.float32
-        )
-        hg = tl.load(hg_ptr + gate_offset + offsets, mask=mask, other=0.0).to(
-            tl.float32
-        )
+        ig = tl.load(ig_ptr + gate_offset + offsets, mask=mask, other=0.0).to(acc_type)
+        hg = tl.load(hg_ptr + gate_offset + offsets, mask=mask, other=0.0).to(acc_type)
 
         # Add biases if present
         if has_input_bias:
             ib = tl.load(
                 input_bias_ptr + gate_offset + offsets, mask=mask, other=0.0
-            ).to(tl.float32)
+            ).to(acc_type)
             ig = ig + ib
         if has_hidden_bias:
             hb = tl.load(
                 hidden_bias_ptr + gate_offset + offsets, mask=mask, other=0.0
-            ).to(tl.float32)
+            ).to(acc_type)
             hg = hg + hb
 
         # Sum gates
@@ -108,7 +106,7 @@ def _thnn_fused_lstm_cell_kernel(
             activated_gate = f_gate
         elif gate_idx == 2:
             # Cell gate - tanh
-            g_gate = tl_extra_shim.tanh(g)
+            g_gate = _cell_tanh(g)
             activated_gate = g_gate
         else:  # gate_idx == 3
             # Output gate - sigmoid
@@ -126,7 +124,7 @@ def _thnn_fused_lstm_cell_kernel(
     # Compute cy = f * cx + i * g
     cy_acc = f_gate * cx_vals + i_gate * g_gate
     # Compute hy = o * tanh(cy)
-    hy_acc = o_gate * tl_extra_shim.tanh(cy_acc)
+    hy_acc = o_gate * _cell_tanh(cy_acc)
 
     # Store results
     tl.store(cy_ptr_batch + offsets, cy_acc.to(cy_ptr.dtype.element_ty), mask=mask)
@@ -154,6 +152,15 @@ def _thnn_fused_lstm_cell(
         cy: New cell state of shape (batch, hidden_size)
         workspace: Workspace tensor for backward of shape (batch, 4 * hidden_size)
     """
+    inputs = (input_gates, hidden_gates, cx, input_bias, hidden_bias)
+    if torch.is_grad_enabled() and any(
+        x is not None and x.requires_grad for x in inputs
+    ):
+        return _Cell.apply(*inputs)
+    return _forward(*inputs)
+
+
+def _forward(input_gates, hidden_gates, cx, input_bias, hidden_bias):
     logger.debug("GEMS _THNN_FUSED_LSTM_CELL")
 
     batch_size, gates_dim = input_gates.shape
@@ -198,13 +205,15 @@ def _thnn_fused_lstm_cell(
     BLOCK_SIZE = max(32, min(BLOCK_SIZE, 128))
 
     # Launch kernel
-    grid = (batch_size,)
+    if batch_size * hidden_size == 0:
+        return hy, cy, workspace
+    grid = (batch_size, triton.cdiv(hidden_size, BLOCK_SIZE))
     _thnn_fused_lstm_cell_kernel[grid](
-        input_gates,
-        hidden_gates,
-        cx,
-        input_bias if input_bias is not None else input_gates.new_empty(0),
-        hidden_bias if hidden_bias is not None else input_gates.new_empty(0),
+        input_gates.contiguous(),
+        hidden_gates.contiguous(),
+        cx.contiguous(),
+        input_bias.contiguous() if has_input_bias else input_gates.new_empty(0),
+        hidden_bias.contiguous() if has_hidden_bias else hidden_gates.new_empty(0),
         hy,
         cy,
         workspace,
@@ -217,3 +226,79 @@ def _thnn_fused_lstm_cell(
     )
 
     return hy, cy, workspace
+
+
+class _Cell(torch.autograd.Function):
+    """Use the primal operands and the existing workspace in reverse."""
+
+    @staticmethod
+    def forward(ctx, *inputs):
+        outputs = _forward(*inputs)
+        ctx.save_for_backward(*inputs, *outputs[1:])
+        ctx.mark_non_differentiable(outputs[-1])
+        return outputs
+
+    @staticmethod
+    def backward(ctx, dhy, dcy, _workspace_grad):
+        saved = ctx.saved_tensors
+        return _cell_vjp(
+            saved[:5],
+            saved[5:],
+            (
+                dhy,
+                dcy,
+            ),
+            ctx.needs_input_grad,
+        )
+
+
+def _cell_vjp(inputs, outputs, seeds, needs):
+    kernel = _thnn_fused_lstm_cell_kernel.jit_function
+    batch, hidden = inputs[2].shape
+    # Bias gradients reduce across rows. Use opmath accumulation, and
+    # combined reverse when promotion changes the forward pointer types.
+    reuse = inputs[0].dtype in (torch.float32, torch.float64)
+
+    def prepare(x):
+        return (x if reuse else x.float()).contiguous()
+
+    points = [prepare(v) if v is not None else None for v in inputs]
+    grads = [torch.zeros_like(v) if need else None for v, need in zip(points, needs)]
+    if batch * hidden:
+        args = [
+            (
+                vtc.Duplicated(v, dv)
+                if dv is not None
+                else vtc.Const(v if v is not None else points[0])
+            )
+            for v, dv in zip(points, grads)
+        ]
+        active = tuple(key for key, need in zip(kernel.arg_names, needs) if need)
+        saved = ("cy_ptr", "workspace_ptr") if reuse else ()
+        reverse = vtc.autodiff(
+            kernel, fast_math=True, zeroed_grad_args=active, saved_output_args=saved
+        )
+        hy = vtc.DuplicatedNoNeed.from_seed(prepare(seeds[0]))
+        workspace = outputs[-1] if reuse else points[0].new_empty(outputs[-1].shape)
+        with torch_device_fn.device(inputs[0].device):
+            cy = (
+                vtc.Duplicated(outputs[0], seeds[1].contiguous())
+                if reuse
+                else vtc.DuplicatedNoNeed.from_seed(prepare(seeds[1]))
+            )
+            block = max(32, min(128, triton.next_power_of_2(hidden)))
+            reverse[(batch, triton.cdiv(hidden, block))](
+                *args,
+                hy,
+                cy,
+                vtc.Const(workspace),
+                batch,
+                hidden,
+                points[3] is not None,
+                points[4] is not None,
+                block,
+                num_warps=4,
+            )
+    return tuple(
+        dv.to(v.dtype) if dv is not None else None for v, dv in zip(inputs, grads)
+    )
