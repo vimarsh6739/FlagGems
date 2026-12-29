@@ -703,3 +703,23 @@ def test_vtc_dense_recurrence(i, h, layers, directions, batch_first, drop, dtype
                 assert torch.equal(a, e)
             for a, e in zip(args, points):
                 assert torch.equal(a.cpu().double(), e)
+
+
+@pytest.mark.rnn_tanh
+def test_vtc_input_projection():
+    from flag_gems.ops.rnn_tanh import _projection
+
+    torch.manual_seed(42)
+    args = [
+        torch.randn(*shape, device=flag_gems.device) * 0.03
+        for shape in ((3, 4, 67), (19, 67), (19,), (19,))
+    ]
+    x, u, p, q = [a.cpu().double().requires_grad_() for a in args]
+    ref = x @ u.t() + p + q
+    out = _projection(*args, (0.0, 0, 0), False)
+    seed = torch.randn_like(out)
+    dx = [torch.zeros_like(a) for a in args]
+    _projection(*args, (0.0, 0, 0), False, (seed, *dx, ()))
+    grads = torch.autograd.grad(ref, (x, u, p, q), seed.cpu().double())
+    for a, e in zip([out, *dx], [ref, *grads]):
+        assert (a.cpu().double() - e).norm() <= 3.0e-6 * e.norm()

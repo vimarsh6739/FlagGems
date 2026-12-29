@@ -295,8 +295,8 @@ def rnn_tanh_input_linear_kernel(
     linear_ptr,
     rows,
     batch_size,
-    input_size,
-    hidden_size,
+    input_size: tl.constexpr,
+    hidden_size: tl.constexpr,
     input_stride_t,
     input_stride_b,
     input_stride_i,
@@ -312,6 +312,7 @@ def rnn_tanh_input_linear_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    TILE_K: tl.constexpr = False,
 ):
     """Precompute all input-to-hidden products with backend-friendly tiles."""
     row_offs = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -341,7 +342,7 @@ def rnn_tanh_input_linear_kernel(
             keep = tl.rand(dropout_seed, random_offsets) > dropout_p
             x = tl.where(
                 keep & row_mask[:, None] & k_mask[None, :],
-                x / (1.0 - dropout_p),
+                x / (tl.where(dropout_p < 1.0, 1.0 - dropout_p, 1.0)),
                 0.0,
             )
         weight = tl.load(
@@ -351,7 +352,11 @@ def rnn_tanh_input_linear_kernel(
             mask=k_mask[:, None] & n_mask[None, :],
             other=0.0,
         )
-        acc += tl.dot(x.to(weight.dtype), weight, input_precision=_DOT_PRECISION)
+        acc += tl.dot(
+            x.to(weight.dtype),
+            weight,
+            input_precision="ieee" if TILE_K else _DOT_PRECISION,
+        )
 
     if HAS_BIAS:
         bias = tl.load(
@@ -3321,6 +3326,39 @@ def _launch_packed_backward(
                 grad_params[base + 3] = grad_bias_hh
         current_grad = grad_layer_input
     return current_grad, grad_hidden_work, grad_params
+
+
+def _projection(x, u, p, q, rng, apply_dropout, grads=None):
+    t, b, i = x.shape
+    h = u.shape[0]
+    block_n = min(64, max(16, triton.next_power_of_2(h)))
+    block_k = min(64, max(16, triton.next_power_of_2(i)))
+    grid = (triton.cdiv(t * b, 16), triton.cdiv(h, block_n))
+    bias = (p.stride(0), q.stride(0)) if p is not None else (0, 0)
+    scalars = (t * b, b, i, h, *x.stride(), *u.stride(), *bias, *rng)
+    meta = dict(
+        HAS_BIAS=p is not None,
+        APPLY_DROPOUT=apply_dropout,
+        BLOCK_M=16,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=4,
+        num_stages=2,
+    )
+    if grads is None:
+        y = _empty((t, b, h), x)
+        rnn_tanh_input_linear_kernel[grid](x, u, p, q, y, *scalars, **meta)
+        return y
+    dy, dx, du, dp, dq, accumulated = grads
+    _dense_launch(
+        rnn_tanh_input_linear_kernel,
+        grid,
+        ((x, dx), (u, du), (p, dp), (q, dq)),
+        (vtc.DuplicatedNoNeed.from_seed(dy),),
+        scalars,
+        dict(meta, TILE_K=True, num_stages=1),
+        accumulated=accumulated,
+    )
 
 
 def _dense_launch(kernel, grid, inputs, outputs, scalars, options, *, accumulated=()):
