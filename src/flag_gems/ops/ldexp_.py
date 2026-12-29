@@ -395,3 +395,22 @@ def integral_complex_vjp(grad, exponent):
     if exponent.is_floating_point() or exponent.is_complex():
         raise TypeError("Unexpected exponent type for this specialization")
     return complex_input_vjp(ldexp_inplace_complex_integral_func, grad, exponent)
+
+
+def integral_complex_double_vjp(grad, exponent):
+    """VJP for both components of the complex mantissa at fixed exponent.
+
+    This map is linear in the mantissa. No original or saved value
+    of the overwritten input is required.
+    """
+    from flag_gems.utils.vtc import complex_input_vjp
+
+    if (
+        grad.dtype != torch.complex128
+        or exponent.device != grad.device
+        or torch.broadcast_shapes(grad.shape, exponent.shape) != grad.shape
+    ):
+        raise ValueError("Expected a complex seed and matching exponent")
+    if exponent.is_floating_point() or exponent.is_complex():
+        raise TypeError("Unexpected exponent type for this specialization")
+    return complex_input_vjp(ldexp_inplace_complex_integral_fp64_func, grad, exponent)
