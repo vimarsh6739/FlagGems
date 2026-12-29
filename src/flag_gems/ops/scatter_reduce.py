@@ -3236,6 +3236,8 @@ def _scatter_linear_reverse(x, index, src, grad, dim, reduce, nx, ns):
             return (copy_tensor(seed, dtype=x.dtype) if nx else None), ds
         if x.ndim == 2 and reduce == "sum":
             entry = scatter_reduce_sum_2d_kernel.jit_function
+        elif x.ndim != 2 and reduce == "sum":
+            entry = scatter_reduce_sum_kernel.jit_function
         else:
             raise NotImplementedError(reduce)
         if x.ndim == 2:
@@ -3247,6 +3249,21 @@ def _scatter_linear_reverse(x, index, src, grad, dim, reduce, nx, ns):
                 dim,
                 False,
                 False,
+            )
+        else:
+            sizes = (
+                index.numel(),
+                seed.stride(dim),
+                src.stride(dim),
+                src.shape[dim],
+                seed.shape[dim],
+                dim + 5 - x.ndim,
+                False,
+                False,
+                *_pad5(list(src.stride()), 0),
+                *_pad5(list(index.shape), 1),
+                *_pad5(list(index.stride()), 0),
+                *_pad5(list(seed.stride()), 0),
             )
         params = {"N": index.numel()}
         block, loop = heur_block(params), heur_loop(params)
@@ -3409,12 +3426,7 @@ def scatter_reduce_vtc(inp, dim, index, src, reduce, *, include_self=True):
         route = _select_rowwise_strategy(
             inp, dim, index, src, reduce, include_self, None
         )
-        if (
-            route is None
-            and include_self
-            and 1 <= inp.ndim <= 5
-            and ((inp.ndim == 2 and reduce == "sum"))
-        ):
+        if route is None and include_self and 1 <= inp.ndim <= 5 and (reduce == "sum"):
             route = "linear"
         if not (
             route == "linear"
