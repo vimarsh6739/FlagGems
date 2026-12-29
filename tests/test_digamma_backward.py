@@ -168,3 +168,25 @@ def test_digamma_backward_use_gems_entry():
     # freshly computed forward) would trip the device check.
     utils.gems_assert_close(fwd.cpu(), expected_fwd.cpu(), torch.float32)
     utils.gems_assert_close(res_grad.cpu(), ref_grad_in.cpu(), torch.float32)
+
+
+@pytest.mark.digamma_backward
+@pytest.mark.parametrize("strided", [False, True])
+def test_vtc_digamma(strided):
+    x = torch.linspace(0.125, 6.0, 133, device=flag_gems.device).reshape(19, 7)
+    if strided:
+        x = x.t()
+    x.requires_grad_()
+    original = x.detach().clone()
+    r = x.detach().cpu().double().requires_grad_()
+    y = flag_gems.digamma(x)
+    z = torch.digamma(r)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=3e-6, atol=1e-6)
+    g = torch.sin(x.detach()) - 0.25
+    for seed in (g, torch.zeros_like(g), -g, g):
+        before = seed.clone()
+        (got,) = torch.autograd.grad(y, x, seed, retain_graph=True)
+        (want,) = torch.autograd.grad(z, r, seed.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(got.cpu(), want.float(), rtol=3e-6, atol=2e-6)
+        assert torch.equal(seed, before)
+        assert torch.equal(x, original)

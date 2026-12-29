@@ -128,7 +128,7 @@ def digamma_kernel(
     mask = offsets < n_elements
 
     x = tl.load(x_ptr + offsets, mask=mask)
-    x_f32 = x.to(tl.float32)
+    x_f32 = x if x.dtype == tl.float64 else x.to(tl.float32)
 
     pi = 3.1415926535897932384626433832795028841971
 
@@ -161,13 +161,19 @@ def digamma_kernel(
     psi_y = tl.log(y) + s + series
 
     # Apply reflection if needed
-    cot_term = tl.cos(pi * x_f32) / tl.sin(pi * x_f32)
+    # Use the leading Laurent term at the origin. It has the
+    # original signed infinite value without 0 * infinity in AD.
+    phase = tl.where(x_f32 == 0.0, 0.5, x_f32)
+    cot_term = tl.cos(pi * phase) / tl.sin(pi * phase)
     result = tl.where(reflect_mask, psi_y - pi * cot_term, psi_y)
+    result = tl.where(x_f32 == 0.0, -1.0 / x_f32, result)
 
     # digamma has poles at non-positive integers: torch yields nan there
     # (0 keeps the -inf from the recurrence, matching ATen).
     int_mask = (x_f32 == tl.floor(x_f32)) & (x_f32 <= -1.0)
-    result = tl.where(int_mask, float("nan"), result)
+    # Keep the reflection term active at a pole. Selecting a
+    # constant NaN would give zero even for a singular slope.
+    result = result + tl.where(int_mask, float("nan"), 0.0)
 
     result = result.to(x.dtype)
     tl.store(output_ptr + offsets, result, mask=mask)
@@ -187,7 +193,9 @@ def _digamma_impl(A: torch.Tensor) -> torch.Tensor:
         output_dtype = torch.float32
     A = A.to(output_dtype)
 
-    output = torch.empty_like(A)
+    # Offsets in the kernel refer to the packed input. A transposed
+    # output allocated with preserve_format would permute the values.
+    output = torch.empty_like(A, memory_format=torch.contiguous_format)
     n_elements = A.numel()
     if n_elements == 0:
         return output
