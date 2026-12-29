@@ -97,7 +97,7 @@ def test_nll_loss2d_backward(shape, dtype, reduction, weight):
 
 
 @pytest.mark.nll_loss2d
-@pytest.mark.parametrize("mode", [0])
+@pytest.mark.parametrize("mode", [0, 1, 2])
 @pytest.mark.parametrize("weighted", [True, False])
 def test_spatial_nll_vtc(mode, weighted):
     x = torch.randn((5, 11, 13, 19), device=flag_gems.device, requires_grad=True)

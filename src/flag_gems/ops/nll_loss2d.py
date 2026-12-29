@@ -21,8 +21,6 @@ import triton
 import triton.language as tl
 import vtc
 
-from flag_gems.ops.nllloss import nll_loss2d_backward
-
 logger = logging.getLogger(__name__)
 
 
@@ -265,7 +263,40 @@ def _nll2d_vjp(seed, inp, target, weight, reduction, ignore):
             *variables, vtc.DuplicatedNoNeed.from_seed(seed.float()), *args, **opts
         )
         return dx
-    raise NotImplementedError("Expected direct stores")
+
+    # Replay only the mean stage, which needs the true weight partials.
+    # The sum is affine and the final pullback can run at zero.
+    loss = seed.new_zeros(grid[0], dtype=torch.float32)
+    weights = torch.empty_like(loss)
+    dloss = torch.zeros_like(loss)
+    opts["REDUCTION"] = reduction
+    if reduction == 1:
+        _nll_loss2d_reduce_kernel[grid](x, t, w, loss, weights, *args, **opts)
+    final = vtc.autodiff(
+        _nll_loss2d_finalize_kernel,
+        fast_math=True,
+        zeroed_grad_args=("partial_loss_ptr",),
+    )
+    final[(1,)](
+        vtc.Duplicated(loss, dloss),
+        vtc.Const(weights),
+        vtc.DuplicatedNoNeed.from_seed(seed),
+        grid[0],
+        reduction,
+        _TORCH_TO_TL[x.dtype],
+        triton.next_power_of_2(grid[0]),
+    )
+    reverse = vtc.autodiff(
+        _nll_loss2d_reduce_kernel, fast_math=True, zeroed_grad_args=("self_input_ptr",)
+    )
+    reverse[grid](
+        *variables,
+        vtc.DuplicatedNoNeed.from_seed(dloss),
+        vtc.Const(weights),
+        *args,
+        **opts,
+    )
+    return dx
 
 
 class _NLLLoss2dFunction(torch.autograd.Function):
@@ -273,31 +304,15 @@ class _NLLLoss2dFunction(torch.autograd.Function):
     def forward(ctx, self, target, weight, reduction, ignore_index):
         ctx.reduction = reduction
         ctx.ignore_index = ignore_index
-        output, total_weight = _nll_loss2d_forward(
-            self, target, weight, reduction, ignore_index
-        )
-        ctx.save_for_backward(self, target, weight, total_weight)
+        output, _ = _nll_loss2d_forward(self, target, weight, reduction, ignore_index)
+        ctx.save_for_backward(self, target, weight)
         return output
 
     @staticmethod
     def backward(ctx, grad_output):
-        self, target, weight, total_weight = ctx.saved_tensors
-        if ctx.reduction == 0:
-            return (
-                _nll2d_vjp(grad_output, self, target, weight, 0, ctx.ignore_index),
-                None,
-                None,
-                None,
-                None,
-            )
-        grad_input = nll_loss2d_backward(
-            grad_output,
-            self,
-            target,
-            weight,
-            ctx.reduction,
-            ctx.ignore_index,
-            total_weight,
+        self, target, weight = ctx.saved_tensors
+        grad_input = _nll2d_vjp(
+            grad_output, self, target, weight, ctx.reduction, ctx.ignore_index
         )
         return grad_input, None, None, None, None
 
