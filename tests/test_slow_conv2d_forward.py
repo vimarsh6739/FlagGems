@@ -124,3 +124,50 @@ def test_slow_conv2d_forward(shape, kernel_size, stride, padding, has_bias, dtyp
     utils.gems_assert_close(
         res_out, ref_out, dtype, reduce_dim=kernel_size[0] * kernel_size[1], atol=atol
     )
+
+
+@pytest.mark.parametrize(
+    "dtype,kernel,stride,padding", [(torch.float32, (1, 1), (1, 1), (0, 0))]
+)
+@pytest.mark.parametrize("active", [(0,), (1,), (2,), (0, 1), (1, 2), (0, 1, 2)])
+def test_vtc_slow_conv2d_forward(dtype, kernel, stride, padding, active):
+    device = flag_gems.device
+    x = torch.randn(2, 5, 9, 11, dtype=dtype, device=device).transpose(2, 3)
+    weight = torch.randn(7, 5, *kernel, dtype=dtype, device=device)
+    bias = torch.randn(7, dtype=dtype, device=device) if active != (0, 1) else None
+    inputs = (x, weight, bias)
+    leaves = [inputs[i].requires_grad_() for i in active]
+    points = [
+        v.detach().cpu().double().requires_grad_() if v is not None else None
+        for v in inputs
+    ]
+    ref = torch.nn.functional.conv2d(*points, stride=stride, padding=padding)
+    y = flag_gems._slow_conv2d_forward(x, weight, kernel, bias, stride, padding)
+    allowed = 2e-11 if dtype == torch.float64 else 1.5e-5
+    torch.testing.assert_close(y.cpu().double(), ref, rtol=allowed, atol=allowed)
+    g = torch.randn_like(y)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        before = seed.clone()
+        observed = torch.autograd.grad(y, leaves, seed, retain_graph=True)
+        expected = torch.autograd.grad(
+            ref, [points[i] for i in active], seed.cpu().double(), retain_graph=True
+        )
+        for dx, correct in zip(observed, expected):
+            torch.testing.assert_close(
+                dx.cpu().double(), correct, rtol=allowed, atol=allowed
+            )
+        assert torch.equal(seed, before)
+        for value, point in zip(inputs, points):
+            if point is not None:
+                assert torch.equal(value.cpu().double(), point)
+
+
+def test_vtc_conv2d_shared_storage():
+    value = torch.randn((5, 5, 1, 1), device=flag_gems.device, requires_grad=True)
+    y = flag_gems._slow_conv2d_forward(value, value, (1, 1))
+    a = value.detach().cpu().double().requires_grad_()
+    want = torch.nn.functional.conv2d(a, a)
+    g = torch.randn_like(y)
+    (actual,) = torch.autograd.grad(y, value, g)
+    (ref,) = torch.autograd.grad(want, a, g.cpu().double())
+    torch.testing.assert_close(actual.cpu().double(), ref, rtol=5e-6, atol=1e-6)

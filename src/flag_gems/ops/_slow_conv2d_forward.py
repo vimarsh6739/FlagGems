@@ -34,6 +34,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.utils.vtc_conv import conv_launch, conv_operand, conv_results
 
 logger = logging.getLogger(__name__)
 
@@ -632,7 +633,7 @@ def _fwd_tile(m, c_out, is_fp32):
     return block_m, 4, 2
 
 
-def _launch_forward(x, weight, bias, out, dims):
+def _launch_forward(x, weight, bias, out, dims, needs=None):
     k_h, k_w, s_h, s_w, p_h, p_w, h_out, w_out = dims
     n, c_in, h, w = x.shape
     c_out = weight.shape[0]
@@ -707,7 +708,10 @@ def _launch_forward(x, weight, bias, out, dims):
     # before the 1x1 dispatch too: a 1x1 weight is already K-contiguous, and
     # skipping the copy there leaves the specialised kernel reading co at
     # stride C_in (0.543 vs 0.148 ms on fp32 1x1 128x128).
-    wp = wp.contiguous()
+    # The primal already accepts weight strides. A view of the dense
+    # argument lets reverse write directly into a weight-layout shadow.
+    if needs is None:
+        wp = wp.contiguous()
     w_skh, w_skw, w_sk, w_sn = wp.stride()
     if one_by_one:
         # Pure GEMM: no tap loop and no padding masks. Measured best with
@@ -715,7 +719,10 @@ def _launch_forward(x, weight, bias, out, dims):
         # the 1x1 kernel has no tap loop to amortise a small tile.
         block_m = 128 if is_fp32 else 64
         grid = (triton.cdiv(m, block_m), triton.cdiv(c_out, block_n))
-        _conv2d_fwd_1x1_kernel[grid](
+        return conv_launch(
+            _conv2d_fwd_1x1_kernel,
+            grid,
+            needs,
             x,
             wp,
             b_arg,
@@ -745,7 +752,7 @@ def _launch_forward(x, weight, bias, out, dims):
             num_warps=4,
             num_stages=2,
         )
-        return out
+
     block_m, warps, stages = _fwd_tile(m, c_out, is_fp32)
     grid = (triton.cdiv(m, block_m), triton.cdiv(c_out, block_n))
     _conv2d_fwd_dot_kernel[grid](
@@ -942,6 +949,21 @@ def _backward(x, weight, bias, grad_out, dims, needs):
     return grad_x, grad_w, grad_b
 
 
+def _reverse(x, weight, bias, g, dims, needs):
+    dtype = x.dtype
+    dx, dw, db = _launch_forward(
+        conv_operand(x, dtype),
+        conv_operand(weight, dtype),
+        conv_operand(bias, dtype),
+        conv_operand(g, dtype),
+        dims,
+        needs,
+    )
+    if dw is not None:
+        dw = dw.permute(3, 2, 0, 1)
+    return conv_results((dx, dw, db), dtype)
+
+
 class _SlowConv2dForward(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, bias, dims):
@@ -961,6 +983,12 @@ class _SlowConv2dForward(torch.autograd.Function):
         x, weight, bias = ctx.saved_tensors
         if grad_out is None:
             return None, None, None, None
+        if (
+            x.dtype != torch.float64
+            and runtime.device.vendor_name != "ascend"
+            and ctx.dims[:6] == (1, 1, 1, 1, 0, 0)
+        ):
+            return (*_reverse(x, weight, bias, grad_out, ctx.dims, ctx.needs), None)
         gx, gw, gb = _backward(x, weight, bias, grad_out, ctx.dims, ctx.needs)
         return gx, gw, gb, None
 
