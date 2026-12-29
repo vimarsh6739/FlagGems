@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops.fill import _FillScalar as _GenericFillScalar
 from flag_gems.ops.fill import _FillScalarInplace as _GenericFillScalarInplace
@@ -24,6 +25,7 @@ from flag_gems.ops.fill import _FillTensor as _GenericFillTensor
 from flag_gems.ops.fill import _FillTensorInplace as _GenericFillTensorInplace
 from flag_gems.ops.fill import fill_scalar_func, fill_tensor_func
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.reduction_helpers import contiguous_cast
 
 logger = logging.getLogger(__name__)
 
@@ -221,3 +223,31 @@ def fill_tensor_(self, value):
     _fill_tensor_(self, value)
     torch.autograd.graph.increment_version(self)
     return self
+
+
+def fill_tensor_value_vjp(grad):
+    """First-order VJP for a same-device, same-dtype tensor fill.
+
+    The floating scalar is the only active argument. Its Jacobian is
+    independent of its value. Widen the seed for the atomic sum
+    and accumulate into a single scalar at the matching precision.
+    """
+    dtype = (
+        torch.float64 if grad.dtype in (torch.float32, torch.float64) else torch.float32
+    )
+    dv = grad.new_zeros((), dtype=dtype)
+    if grad.numel():
+        with torch_device_fn.device(grad.device):
+            seed = contiguous_cast(grad.resolve_neg(), dtype).reshape(-1)
+            point = torch.zeros_like(dv)
+
+            vtc.autodiff(
+                fill_tensor_kernel, fast_math=True, zeroed_grad_args=("value_ptr",)
+            )[(triton.cdiv(seed.numel(), 1024),)](
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                vtc.Duplicated(point, dv),
+                seed.numel(),
+                BLOCK_SIZE=1024,
+            )
+
+    return contiguous_cast(dv, grad.dtype)

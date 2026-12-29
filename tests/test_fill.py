@@ -422,8 +422,17 @@ def test_evas_fill_word_offset_limit():
 @pytest.mark.fill_backward
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("n", [0, 3017, 16384])
-def test_vtc_fill_tensor_value(dtype, n):
-    from flag_gems.ops.fill import fill_tensor, fill_tensor_value_vjp
+@pytest.mark.parametrize("hopper", [False, True])
+def test_vtc_fill_tensor_value(dtype, n, hopper):
+    if hopper:
+        if flag_gems.vendor_name != "nvidia":
+            pytest.skip("CUDA specialization")
+        from flag_gems.runtime.backend._nvidia.hopper.ops.fill import (
+            fill_tensor,
+            fill_tensor_value_vjp,
+        )
+    else:
+        from flag_gems.ops.fill import fill_tensor, fill_tensor_value_vjp
 
     torch.manual_seed(211)
     x = torch.randn(n, device=flag_gems.device, dtype=dtype)
