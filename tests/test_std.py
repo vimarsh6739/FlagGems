@@ -343,3 +343,30 @@ def test_std_backward_real_degenerate_dof(dim, count, extra_correction):
             expected, reference, torch.full_like(expected, value), retain_graph=True
         )
         utils.gems_assert_equal(grad.cpu(), want, equal_nan=True)
+
+
+@pytest.mark.parametrize("dim", [2])
+@pytest.mark.parametrize("constant", [False, True])
+def test_vtc_std(dim, constant):
+    from flag_gems.ops.std import std, std_primal_vjp
+
+    torch.manual_seed(432)
+    x = torch.randn(5, 37, 43, device=flag_gems.device)
+    if constant:
+        x.fill_(1.25)
+    before = x.clone()
+    a = x.cpu().double().requires_grad_()
+    y = std(x, dim, correction=0.5)
+    ref = a.std(dim, correction=0.5)
+    torch.testing.assert_close(y.cpu(), ref.float(), rtol=4e-6, atol=1e-6)
+    seed = torch.randn_like(y)
+    old = seed.clone()
+    (expected,) = torch.autograd.grad(ref, a, seed.double().cpu())
+    for g, want in (
+        (seed, expected),
+        (torch.zeros_like(seed), torch.zeros_like(expected)),
+        (seed, expected),
+    ):
+        got = std_primal_vjp(g, x, y, dim, 0.5)
+        torch.testing.assert_close(got.cpu(), want.float(), rtol=8e-6, atol=1e-6)
+        assert torch.equal(x, before) and torch.equal(old, seed)

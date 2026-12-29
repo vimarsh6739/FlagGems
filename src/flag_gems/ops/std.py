@@ -18,6 +18,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.ops.std_mean import std_mean_correction
@@ -194,7 +195,7 @@ def _std_dim_kernel_inner(
     Out,
     X,
     M,
-    N,
+    N: tl.constexpr,
     correction,
     TILE_N: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
@@ -574,3 +575,53 @@ def _std_impl(x, dim=None, *, correction=None, keepdim=False):
             grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
             _std_fused_dim_kernel[grid](x, out, N, 1, M, N, effective_correction)
     return out
+
+
+def std_primal_vjp(grad, x, std, dim=None, correction=None, keepdim=False):
+    """Differentiate the raw standard deviation from its input and output."""
+    dims = normalize_dims(x, dim)
+    n = math.prod(x.shape[d] for d in dims)
+    c = 1.0 if correction is None else float(correction)
+    if n <= c or x.is_complex():
+        raise NotImplementedError(
+            "Expected a real reduction with positive degrees of freedom"
+        )
+    expected = tuple(
+        1 if d in dims else v for d, v in enumerate(x.shape) if keepdim or d not in dims
+    )
+    if grad.shape != expected or std.shape != expected:
+        raise ValueError("Expected a matching standard deviation and cotangent")
+    if not x.numel():
+        return torch.zeros_like(x)
+    point = x.contiguous()
+    saved = vtc.Duplicated(std.contiguous(), grad.resolve_neg().contiguous())
+    if len(dims) == x.ndim:
+        raise NotImplementedError("Full reduction uses two stages")
+    if len(dims) != 1:
+        raise NotImplementedError("Expected a single axis")
+    d = dims[0]
+    m, k = math.prod(x.shape[:d]), math.prod(x.shape[d + 1 :])
+    if k == 1:
+        primal = _std_dim_kernel_inner
+        sizes = (m, n, c)
+    else:
+        raise NotImplementedError("Expected an innermost reduction")
+    fn = primal.jit_function
+    dx = torch.zeros_like(point)
+    params = dict(zip(fn.arg_names, (std, point, *sizes)))
+    meta = {}
+    with torch_device_fn.device(x.device):
+        for key, rule in primal.fn.values.items():
+            params[key] = meta[key] = rule(params)
+        grid = (m, triton.cdiv(k, meta.get("TILE_K", 1)))
+        reverse = vtc.autodiff(
+            fn,
+            fast_math=True,
+            strong_zero=True,
+            zeroed_grad_args=("X",),
+            saved_output_args=("Out",),
+        )
+        # The scalar merge in the original Ascend specialization avoids
+        # the unsupported three-input Welford reduction on wide rows.
+        reverse[grid](saved, vtc.Duplicated(point, dx), *sizes, **meta, ASCEND=True)
+    return dx
