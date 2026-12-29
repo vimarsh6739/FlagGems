@@ -100,3 +100,26 @@ def test_flip_with_non_dense_input(shape, dtype, dims):
     res_out = flag_gems.flip(inp, dims)
     ref_out = torch.flip(ref_inp, dims)
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.flip_backward
+@pytest.mark.parametrize("kind", ["dense", "transpose", "expanded"])
+def test_flip_vtc(kind):
+    x = torch.randn(5, 7, 13, device=flag_gems.device)
+    if kind == "transpose":
+        x = x.transpose(1, 2)
+    if kind == "expanded":
+        x = x[:1].expand_as(x)
+    x.requires_grad_()
+    a = x.detach().cpu().double().requires_grad_()
+    dims = (0, -1)
+    y = flag_gems.flip(x, dims)
+    ref = torch.flip(a, dims)
+    assert torch.equal(y.cpu(), ref.float())
+    g = torch.randn_like(x)
+    old = g.clone()
+    for seed in (g, torch.zeros_like(g), g):
+        (got,) = torch.autograd.grad(y, x, seed, retain_graph=True)
+        (want,) = torch.autograd.grad(ref, a, seed.cpu().double(), retain_graph=True)
+        assert torch.equal(got.cpu(), want.float())
+    assert torch.equal(g, old) and torch.equal(x.cpu().double(), a)
