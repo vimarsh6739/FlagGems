@@ -72,6 +72,7 @@ def fractional_max_pool3d_forward_kernel(
     # Tiling meta-parameters
     BLOCK_H: tl.constexpr,
     BLOCK_W: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     """Forward kernel for fractional max pool 3d.
 
@@ -101,73 +102,73 @@ def fractional_max_pool3d_forward_kernel(
 
     input_base_ptr = input_ptr + n_idx * in_stride_n + c_idx * in_stride_c
 
-    # Load random samples for this (n, c) plane
-    # random_samples layout: [N*C, 3] contiguous
-    sample_d = tl.load(random_samples_ptr + pid_nc * 3).to(tl.float32)
-    sample_h = tl.load(random_samples_ptr + pid_nc * 3 + 1).to(tl.float32)
-    sample_w = tl.load(random_samples_ptr + pid_nc * 3 + 2).to(tl.float32)
-
     h_mask = h_out_offsets < out_h
     w_mask = w_out_offsets < out_w
+    if not REUSE_INDEX:
+        # Load random samples for this (n, c) plane
+        # random_samples layout: [N*C, 3] contiguous
+        sample_d = tl.load(random_samples_ptr + pid_nc * 3).to(tl.float32)
+        sample_h = tl.load(random_samples_ptr + pid_nc * 3 + 1).to(tl.float32)
+        sample_w = tl.load(random_samples_ptr + pid_nc * 3 + 2).to(tl.float32)
 
-    # Compute start positions inline for H and W dimensions
-    sample_alpha_h = (sample_h * alpha_h).to(tl.int32)
-    sample_alpha_w = (sample_w * alpha_w).to(tl.int32)
+        # Compute start positions inline for H and W dimensions
+        sample_alpha_h = (sample_h * alpha_h).to(tl.int32)
+        sample_alpha_w = (sample_w * alpha_w).to(tl.int32)
 
-    h_starts = ((h_out_offsets.to(tl.float32) + sample_h) * alpha_h).to(
-        tl.int32
-    ) - sample_alpha_h
-    w_starts = ((w_out_offsets.to(tl.float32) + sample_w) * alpha_w).to(
-        tl.int32
-    ) - sample_alpha_w
+        h_starts = ((h_out_offsets.to(tl.float32) + sample_h) * alpha_h).to(
+            tl.int32
+        ) - sample_alpha_h
+        w_starts = ((w_out_offsets.to(tl.float32) + sample_w) * alpha_w).to(
+            tl.int32
+        ) - sample_alpha_w
 
-    # Override last position: start[output_size - 1] = input_size - pool_size
-    h_starts = tl.where(h_out_offsets == out_h - 1, in_h - kernel_h, h_starts)
-    w_starts = tl.where(w_out_offsets == out_w - 1, in_w - kernel_w, w_starts)
+        # Override last position: start[output_size - 1] = input_size - pool_size
+        h_starts = tl.where(h_out_offsets == out_h - 1, in_h - kernel_h, h_starts)
+        w_starts = tl.where(w_out_offsets == out_w - 1, in_w - kernel_w, w_starts)
 
-    # Compute D start position for this d_idx
-    sample_alpha_d = (sample_d * alpha_d).to(tl.int32)
-    d_start = ((d_idx.to(tl.float32) + sample_d) * alpha_d).to(
-        tl.int32
-    ) - sample_alpha_d
-    # Override last D position
-    d_start = tl.where(d_idx == out_d - 1, in_d - kernel_d, d_start)
+        # Compute D start position for this d_idx
+        sample_alpha_d = (sample_d * alpha_d).to(tl.int32)
+        d_start = ((d_idx.to(tl.float32) + sample_d) * alpha_d).to(
+            tl.int32
+        ) - sample_alpha_d
+        # Override last D position
+        d_start = tl.where(d_idx == out_d - 1, in_d - kernel_d, d_start)
 
-    max_val_acc = tl.full((BLOCK_H, BLOCK_W), min_val, dtype=dtype)
-    max_idx_acc = tl.full((BLOCK_H, BLOCK_W), -1, dtype=tl.int64)
+        max_val_acc = tl.full((BLOCK_H, BLOCK_W), min_val, dtype=dtype)
+        max_idx_acc = tl.full((BLOCK_H, BLOCK_W), -1, dtype=tl.int64)
 
-    h_base = h_starts[:, None]
-    w_base = w_starts[None, :]
+        h_base = h_starts[:, None]
+        w_base = w_starts[None, :]
 
-    for kd in range(kernel_d):
-        d_in = d_start + kd
-        for kh in range(kernel_h):
-            for kw in range(kernel_w):
-                h_in = h_base + kh
-                w_in = w_base + kw
+        for kd in range(kernel_d):
+            d_in = d_start + kd
+            for kh in range(kernel_h):
+                for kw in range(kernel_w):
+                    h_in = h_base + kh
+                    w_in = w_base + kw
 
-                in_mask = (
-                    h_mask[:, None]
-                    & w_mask[None, :]
-                    & (d_in >= 0)
-                    & (d_in < in_d)
-                    & (h_in >= 0)
-                    & (h_in < in_h)
-                    & (w_in >= 0)
-                    & (w_in < in_w)
-                )
+                    in_mask = (
+                        h_mask[:, None]
+                        & w_mask[None, :]
+                        & (d_in >= 0)
+                        & (d_in < in_d)
+                        & (h_in >= 0)
+                        & (h_in < in_h)
+                        & (w_in >= 0)
+                        & (w_in < in_w)
+                    )
 
-                input_offset = (
-                    d_in * in_stride_d + h_in * in_stride_h + w_in * in_stride_w
-                )
-                current_val = tl.load(
-                    input_base_ptr + input_offset, mask=in_mask, other=min_val
-                )
-                current_idx = d_in * in_h * in_w + h_in * in_w + w_in
+                    input_offset = (
+                        d_in * in_stride_d + h_in * in_stride_h + w_in * in_stride_w
+                    )
+                    current_val = tl.load(
+                        input_base_ptr + input_offset, mask=in_mask, other=min_val
+                    )
+                    current_idx = d_in * in_h * in_w + h_in * in_w + w_in
 
-                update_mask = current_val > max_val_acc
-                max_val_acc = tl.where(update_mask, current_val, max_val_acc)
-                max_idx_acc = tl.where(update_mask, current_idx, max_idx_acc)
+                    update_mask = current_val > max_val_acc
+                    max_val_acc = tl.where(update_mask, current_val, max_val_acc)
+                    max_idx_acc = tl.where(update_mask, current_idx, max_idx_acc)
 
     # Write output and indices
     out_nc_offset = pid_nc * out_d * out_h * out_w
@@ -178,8 +179,15 @@ def fractional_max_pool3d_forward_kernel(
         + w_out_offsets[None, :]
     )
     out_mask = h_mask[:, None] & w_mask[None, :]
-    tl.store(output_ptr + out_offsets, max_val_acc, mask=out_mask)
-    tl.store(indices_ptr + out_offsets, max_idx_acc, mask=out_mask)
+    if REUSE_INDEX:
+        # The selected spatial positions determine the output values.
+        # No random draws or interval generation are needed on this path.
+        max_idx_acc = tl.load(indices_ptr + out_offsets, out_mask, other=-1)
+    else:
+        tl.store(indices_ptr + out_offsets, max_idx_acc, mask=out_mask)
+    valid = out_mask & (max_idx_acc >= 0) & (max_idx_acc < in_d * in_h * in_w)
+    selected = tl.load(input_base_ptr + max_idx_acc, valid, other=min_val)
+    tl.store(output_ptr + out_offsets, selected, mask=out_mask)
 
 
 def fractional_max_pool3d(

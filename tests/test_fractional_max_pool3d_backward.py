@@ -120,3 +120,33 @@ def test_accuracy_fractional_max_pool3d_backward(
     )
 
     utils.gems_assert_close(res_grad_input, ref_grad_input, dtype, atol=atol)
+
+
+@pytest.mark.fractional_max_pool3d_backward
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_fractional_3d(dtype):
+    torch.manual_seed(74)
+    x = torch.randn((2, 3, 9, 9, 15), device=flag_gems.device, dtype=dtype)
+    x[..., 2:4, 2:4] = 8.0
+    point = x.cpu().double().requires_grad_()
+    size = (5, 5, 9)
+    # Ratios are 3/2, and all interval samples are exact in each dtype.
+    samples = ((torch.arange(6 * 3, device=x.device) % 8).reshape(2, 3, 3) / 8).to(
+        dtype
+    )
+    y, idx = flag_gems.fractional_max_pool3d(
+        x, 3, size, return_indices=True, _random_samples=samples
+    )
+    # The 2D FlagGems API uses H,W. Native 2D PyTorch takes W,H.
+    native = samples.cpu().double()
+    ref, expected = torch.nn.functional.fractional_max_pool3d(
+        point, 3, size, return_indices=True, _random_samples=native.contiguous()
+    )
+    assert torch.equal(idx.cpu(), expected)
+    assert torch.equal(y.cpu(), ref.to(dtype))
+    seed = torch.randn_like(y)
+    for g in (seed, torch.zeros_like(seed), -seed):
+        dx = flag_gems.fractional_max_pool3d_backward(g, x, 3, size, idx)
+        (want,) = torch.autograd.grad(ref, point, g.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(dx.cpu(), want.to(dtype))
+        assert torch.equal(idx.cpu(), expected)
