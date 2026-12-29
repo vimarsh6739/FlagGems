@@ -49,7 +49,9 @@ def _absolute_complex_kernel(ri_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constex
     base = offsets * 2
     re = tl.load(ri_ptr + base, mask=mask)
     im = tl.load(ri_ptr + base + 1, mask=mask)
-    y = tl.sqrt(re * re + im * im)
+    squared = re * re + im * im
+    # Isolate zero radii from the singular square root.
+    y = tl.where(squared == 0, 0.0, tl.sqrt(tl.where(squared == 0, 1.0, squared)))
     tl.store(out_ptr + offsets, y, mask=mask)
 
 
@@ -93,3 +95,39 @@ def primal_vjp(grad, x):
     from flag_gems.utils.vtc_experimental import unary_vjp
 
     return unary_vjp(_absolute_kernel, grad, x)
+
+
+def complex_vjp(grad, x, y):
+    """Magnitude VJP in the original interleaved real representation."""
+    import vtc
+
+    if (
+        not x.is_complex()
+        or x.shape != grad.shape
+        or grad.shape != y.shape
+        or grad.dtype != x.real.dtype
+        or y.dtype != grad.dtype
+        or grad.device != x.device
+        or y.device != x.device
+    ):
+        raise ValueError(
+            "Expected matching complex point, real magnitude and real seed"
+        )
+    p = torch.view_as_real(x.resolve_conj().resolve_neg().contiguous())
+    dx = torch.zeros_like(p)
+    if x.numel():
+        reverse = vtc.autodiff(
+            _absolute_complex_kernel,
+            fast_math=True,
+            strong_zero=True,
+            zeroed_grad_args=("ri_ptr",),
+            saved_output_args=("out_ptr",),
+        )
+        with torch_device_fn.device(x.device):
+            reverse[(triton.cdiv(x.numel(), 1024),)](
+                vtc.Duplicated(p, dx),
+                vtc.Duplicated(y.contiguous(), grad.resolve_neg().contiguous()),
+                x.numel(),
+                BLOCK_SIZE=1024,
+            )
+    return torch.view_as_complex(dx)

@@ -71,3 +71,18 @@ def test_vtc_absolute():
     x = sample(23, 53)
     y = m.absolute(x)
     check((x,), y, torch.abs, lambda g: m.primal_vjp(g, x))
+
+
+@pytest.mark.absolute
+def test_vtc_absolute_complex():
+    m = import_module("flag_gems.ops.absolute")
+    x = sample(13, 97, 2)
+    x[1, 3] = 0.0
+    z = torch.view_as_complex(x)
+    y = m.absolute(z)
+    check(
+        (x,),
+        y,
+        lambda a: torch.view_as_complex(a).abs(),
+        lambda g: torch.view_as_real(m.complex_vjp(g, z, y)),
+    )
