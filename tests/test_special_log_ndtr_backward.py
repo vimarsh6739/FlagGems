@@ -42,8 +42,12 @@ def _enable_special_log_ndtr():
         lib._destroy()
 
 
-def _check_backward(x, grad, *, dispatch=False):
+def _check_backward(x, grad, *, dispatch=False, tail_reference=False):
     ref = utils.to_reference(x.detach())
+    if tail_reference:
+        # Native FP32 backward exponentiates a rounded log CDF. At
+        # -80 that returns 80.00481 instead of 80.01249609679823.
+        ref = ref.double()
     ref.requires_grad_(True)
     expected = torch.autograd.grad(torch.special.log_ndtr(ref), ref, grad.to(ref))[0]
 
@@ -55,7 +59,7 @@ def _check_backward(x, grad, *, dispatch=False):
         out = flag_gems.special_log_ndtr(x)
     assert type(out.grad_fn).__name__ == "_SpecialLogNdtrFunctionBackward"
     actual = torch.autograd.grad(out, x, grad)[0]
-    utils.gems_assert_close(actual, expected, x.dtype, equal_nan=True)
+    utils.gems_assert_close(actual, expected.to(x.dtype), x.dtype, equal_nan=True)
 
 
 @pytest.mark.special_log_ndtr_backward
@@ -117,7 +121,7 @@ def test_special_log_ndtr_backward_edges():
         dtype=torch.float32,
         device=flag_gems.device,
     )
-    _check_backward(x, torch.ones_like(x), dispatch=True)
+    _check_backward(x, torch.ones_like(x), dispatch=True, tail_reference=True)
 
 
 @pytest.mark.special_log_ndtr_backward
@@ -181,3 +185,23 @@ def test_special_log_ndtr_forward_only_override(monkeypatch):
         cpu = torch.tensor([0.5], requires_grad=True, device="cpu")
         assert torch.special.log_ndtr(cpu).grad_fn is not None
     utils.gems_assert_close(actual, expected, x.dtype)
+
+
+@pytest.mark.special_log_ndtr_backward
+def test_vtc_special_log_ndtr():
+    x = torch.linspace(-5.0, 5.0, 257, device=flag_gems.device, requires_grad=True)
+    r = x.detach().cpu().double().requires_grad_()
+    y = flag_gems.special_log_ndtr(x)
+    ref = torch.special.log_ndtr(r)
+    torch.testing.assert_close(y.cpu(), ref.float(), rtol=3e-6, atol=2e-6)
+    seed = torch.cos(x.detach() * 3.7) + 0.3
+    original = x.detach().clone()
+    saved = y.detach().clone()
+    for g in (seed, torch.zeros_like(seed), -seed, seed):
+        before = g.clone()
+        (dx,) = torch.autograd.grad(y, x, g, retain_graph=True)
+        (want,) = torch.autograd.grad(ref, r, g.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(dx.cpu(), want.float(), rtol=3e-6, atol=3e-6)
+        assert torch.equal(before, g)
+        assert torch.equal(x, original)
+        assert torch.equal(y, saved)
