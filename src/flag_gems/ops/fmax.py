@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems.ops.sum import sum_dim
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc_outer import product_launch
 
 logger = logging.getLogger(__name__)
 
@@ -46,10 +47,8 @@ def fmax_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
         else:
             x = x.to(tl.float32)
             y = y.to(tl.float32)
-        x_nan = x != x
-        y_nan = y != y
-        # When x is NaN, use y; when y is NaN, use x; otherwise use maximum
-        out = tl.where(x_nan, y, tl.where(y_nan, x, tl.maximum(x, y)))
+        # Preserve the first value on ties and the non-NaN operand.
+        out = tl.where((x >= y) | (y != y), x, y)
         tl.store(out_ptr + offsets, out.to(x_ptr.dtype.element_ty), mask=mask)
     else:
         # Integer operands must compare in an exact integer type: fp32 rounds
@@ -95,22 +94,6 @@ def _prepare_inputs(a, b, out=None):
     return a_c, b_c, out_dtype, compute_dtype
 
 
-@triton.jit
-def fmax_backward_kernel(
-    x_ptr, y_ptr, grad_ptr, dx_ptr, dy_ptr, n_elements, BLOCK_SIZE: tl.constexpr
-):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-    x = tl.load(x_ptr + offsets, mask=mask, other=0)
-    y = tl.load(y_ptr + offsets, mask=mask, other=0)
-    grad = tl.load(grad_ptr + offsets, mask=mask, other=0)
-    # ATen assigns ties (including two NaNs) to self and ignores a single NaN.
-    choose_self = (x >= y) | (y != y)
-    choose_self = choose_self & (x == x) | ((x != x) & (y != y))
-    tl.store(dx_ptr + offsets, tl.where(choose_self, grad, 0), mask=mask)
-    tl.store(dy_ptr + offsets, tl.where(choose_self, 0, grad), mask=mask)
-
-
 def _sum_to_shape(grad, shape):
     if grad.shape == shape:
         return grad
@@ -141,16 +124,22 @@ class FmaxFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         x, y = ctx.saved_tensors
-        grad = grad_output.contiguous()
-        dx = torch.empty_like(x)
-        dy = torch.empty_like(y)
-        n_elements = x.numel()
-        if n_elements:
-            with torch_device_fn.device(x.device):
-                fmax_backward_kernel[(triton.cdiv(n_elements, 1024),)](
-                    x, y, grad, dx, dy, n_elements, BLOCK_SIZE=1024
-                )
-        return _sum_to_shape(dx, ctx.a_shape), _sum_to_shape(dy, ctx.b_shape)
+        n = x.numel()
+        with torch_device_fn.device(x.device):
+            dx, dy = product_launch(
+                fmax_kernel,
+                (triton.cdiv(n, 1024),),
+                ctx.needs_input_grad,
+                x,
+                y,
+                grad_output.to(x.dtype).contiguous(),
+                n,
+                BLOCK_SIZE=1024,
+            )
+        return (
+            _sum_to_shape(dx, ctx.a_shape) if dx is not None else None,
+            _sum_to_shape(dy, ctx.b_shape) if dy is not None else None,
+        )
 
 
 def _fmax_forward(a, b):
