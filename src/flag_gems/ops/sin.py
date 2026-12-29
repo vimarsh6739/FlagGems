@@ -15,30 +15,23 @@
 
 import logging
 import weakref
-from functools import lru_cache
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.contiguous import contiguous
+from flag_gems.ops.copy import copy_
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
-from flag_gems.utils.kernel_utils import PreparedLaunch as Launch
 from flag_gems.utils.kernel_utils import strided_offset
+from flag_gems.utils.vtc import pointwise_vjp
 
 
-@lru_cache(maxsize=128)
-def _cached_pointwise_launch(kernel, device, dtype, n):
-    return Launch(
-        kernel, triton.cdiv(n, 1024), (n, 1024), (("enable_fp_fusion", False),)
-    )
-
-
-def prepare_pointwise(x, kernel):
+def prepare_pointwise(x):
     if not x.is_contiguous() or x.data_ptr() & 15:
         return None
-    shape, dtype, device, n = (tuple(x.shape), x.dtype, x.device, x.numel())
-    launch = _cached_pointwise_launch(kernel, device, dtype, n)
+    shape, dtype, device = (tuple(x.shape), x.dtype, x.device)
     original = weakref.ref(x)
 
     def backward(saved, grad):
@@ -58,76 +51,32 @@ def prepare_pointwise(x, kernel):
             or grad.data_ptr() & 15
         ):
             return None
-        out = torch.empty(shape, dtype=dtype, device=device)
-        if n:
-            if torch_device_fn.current_device() == device.index:
-                launch(grad, saved, out)
-            else:
-                with torch_device_fn.device(device):
-                    launch(grad, saved, out)
-        return out
+        return sin_backward(grad, saved)
 
     return backward
 
 
-cos = tl_extra_shim.cos
-
-
-def _run(kernel, grad, saved, out=None):
+def sin_backward(grad_output, self):
+    grad, saved = grad_output, self
     if grad.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
         raise RuntimeError("backward requires a real floating gradient")
     if saved.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
         raise RuntimeError("backward requires a real floating saved tensor")
     if grad.device != saved.device:
         raise RuntimeError("gradient and saved tensor must be on the same device")
-    if torch_device_fn.current_device() != saved.device.index:
-        with torch_device_fn.device(saved.device):
-            return _run(kernel, grad, saved, out=out)
-    if (
-        grad.shape == saved.shape
-        and grad.is_contiguous()
-        and saved.is_contiguous()
-        and (out is None or out.is_contiguous())
-    ):
-        target = (
-            out
-            if out is not None
-            else torch.empty_like(
-                saved, dtype=torch.promote_types(grad.dtype, saved.dtype)
-            )
-        )
-        n = target.numel()
-        if n:
-            _pointwise_flat[triton.cdiv(n, 1024),](
-                grad,
-                saved,
-                target,
-                n,
-                1024,
-                enable_fp_fusion=False,
-            )
-        return target
-    if out is None:
-        return kernel(grad, saved)
-    return kernel(grad, saved, out0=out)
-
-
-@triton.jit
-def _sin_value(grad_output, self):
-    x = self if self.dtype == tl.float64 else self.to(tl.float32)
-    # Match native grad * cos(x): round cos to the input dtype first.
-    derivative = cos(x).to(self.dtype)
-    return grad_output * derivative
-
-
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def _sin_backward_kernel(grad_output, self):
-    return _sin_value(grad_output, self)
-
-
-def sin_backward(grad_output, self):
-    return _run(_sin_backward_kernel, grad_output, self)
+    dtype = torch.promote_types(grad.dtype, saved.dtype)
+    shape = torch.broadcast_shapes(grad.shape, saved.shape)
+    with torch_device_fn.device(saved.device):
+        point = contiguous(saved.expand(shape).to(dtype))
+        seed = contiguous(grad.expand(shape).to(dtype))
+        # A contiguous offset view is not necessarily aligned. VTC borrows
+        # only aligned, disjoint seeds. Use the library copy in that case.
+        if (
+            seed.data_ptr() % 16
+            or seed.untyped_storage().data_ptr() == point.untyped_storage().data_ptr()
+        ):
+            seed = copy_(torch.empty_like(seed), seed)
+        return pointwise_vjp(sin_func, seed, point)[0]
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
@@ -212,7 +161,7 @@ class PointwiseBackwardFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, raw):
         ctx.save_for_backward(x)
-        ctx.prepared = prepare_pointwise(x, _pointwise_flat)
+        ctx.prepared = prepare_pointwise(x)
         return raw(x)
 
     @staticmethod
@@ -234,22 +183,6 @@ def pointwise_autograd(x, raw):
     return raw(x)
 
 
-@triton.jit
-def _pointwise_flat(
-    G,
-    X,
-    O,
-    N: tl.constexpr,
-    B: tl.constexpr,
-):
-    i = tl.program_id(0) * B + tl.arange(0, B)
-    live = i < N
-    g = tl.load(G + i, live, other=0).to(O.dtype.element_ty)
-    x = tl.load(X + i, live, other=0)
-    value = _sin_value(g, x)
-    tl.store(O + i, value, live)
-
-
 logger = logging.getLogger(__name__)
 
 
@@ -257,9 +190,7 @@ logger = logging.getLogger(__name__)
 @triton.jit
 def sin_func(x):
     if x.dtype == tl.float64:
-        return (tl_extra_shim.sin(x)).to(
-            tl.float64 if x.dtype == tl.float64 else tl.float32
-        )
+        return (tl.sin(x)).to(tl.float64 if x.dtype == tl.float64 else tl.float32)
     return (tl.sin(x.to(tl.float32))).to(
         tl.float64 if x.dtype == tl.float64 else tl.float32
     )

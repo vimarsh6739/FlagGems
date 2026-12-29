@@ -346,7 +346,7 @@ def test_prepared_rejects_incompatible_gradient_metadata(mismatch, monkeypatch):
 
     module = importlib.import_module("flag_gems.ops.sin")
     x = torch.randn((3, 5), device=flag_gems.device, dtype=torch.float32)
-    prepared = module.prepare_pointwise(x, module._pointwise_flat)
+    prepared = module.prepare_pointwise(x)
     assert prepared is not None
     grad = torch.randn(
         (15,) if mismatch == "shape" else (3, 5),
@@ -357,7 +357,7 @@ def test_prepared_rejects_incompatible_gradient_metadata(mismatch, monkeypatch):
     def forbidden_launch(*args, **kwargs):
         raise AssertionError("incompatible gradient must not launch a prepared kernel")
 
-    monkeypatch.setattr(module.Launch, "__call__", forbidden_launch)
+    monkeypatch.setattr(module, "sin_backward", forbidden_launch)
     assert prepared(x, grad) is None
 
 
@@ -423,3 +423,18 @@ def test_mixed_layout_rounding():
     strided = flag_gems.sin_backward(grad, x[::2])
     assert dense.dtype == strided.dtype == torch.float32
     utils.gems_assert_equal(dense, utils.to_reference(strided))
+
+
+@pytest.mark.sin_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_sin_single_rounding_fp64(dtype):
+    # Use exactly the parameters in the native intermediate-rounding check.
+    torch.manual_seed(17)
+    x = (torch.randn(257, device=flag_gems.device, dtype=dtype) * 2).requires_grad_()
+    dy = torch.randn_like(x)
+    point = x.detach().cpu().double().requires_grad_()
+    y = point.sin()
+    for seed in (dy, torch.zeros_like(dy), dy):
+        gold = torch.autograd.grad(y, point, seed.cpu().double(), retain_graph=True)[0]
+        dx = flag_gems.sin_backward(seed, x)
+        torch.testing.assert_close(dx.cpu(), gold.to(dtype))
