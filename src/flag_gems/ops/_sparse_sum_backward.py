@@ -368,6 +368,18 @@ def _validate_dims(dims, rank):
 # --------------------------------------------------------------------------- #
 # entry point
 # --------------------------------------------------------------------------- #
+
+
+def _coalesced_vjp(grad, nnz, shape, k, ks, kd, dtype):
+    from flag_gems.ops._sparse_sum import _row_vjp
+
+    kept = tuple(shape[d] for d in kd)
+    seed = grad._values().expand((nnz,) + kept) if ks else grad.expand(kept)
+    if not ks:
+        seed = _row_vjp(seed, (nnz,) + kept, dtype)
+    return seed
+
+
 def _sparse_sum_backward(grad, self, dim, out=None):
 
     logger.debug("GEMS SPARSE_SUM_BACKWARD")
@@ -473,9 +485,20 @@ def _sparse_sum_backward(grad, self, dim, out=None):
             dense_mode = _DM_GENERAL
             d_keep_run = 1
 
-    out_vals = torch.empty((nnz,) + tuple(dense_sizes), dtype=self.dtype, device=device)
     n_elem = nnz * R_out
-    if n_elem:
+    # Differentiate real reductions. ATen also exposes this function
+    # for copies, discrete values and independent regather requests.
+    real = self.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    if n_elem and real and not ks and kd and len(kd) == len(dense_sizes):
+        out_vals = _coalesced_vjp(grad, nnz, shape, k, ks, kd, self.dtype)
+    elif not n_elem:
+        out_vals = torch.empty(
+            (nnz,) + tuple(dense_sizes), dtype=self.dtype, device=device
+        )
+    else:
+        out_vals = torch.empty(
+            (nnz,) + tuple(dense_sizes), dtype=self.dtype, device=device
+        )
         grid = (triton.cdiv(n_elem, _BLOCK),)
 
         if not ks:

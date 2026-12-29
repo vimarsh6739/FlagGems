@@ -70,6 +70,7 @@ from flag_gems.ops.sparse_coo_tensor import sparse_coo_tensor
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.vtc_linear import linear_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -623,3 +624,34 @@ def _sparse_sum_dim_out(self, dim, *, out):
             )
         out.resize_(result.shape)
     return out.copy_(result)
+
+
+def _acc_seed(seed, dtype):
+    # The public forward casts the accumulator back to the value dtype.
+    # Present a packed seed of the accumulator type at the kernel boundary.
+    if seed.dtype == dtype and seed.is_contiguous() and not seed.data_ptr() % 16:
+        return seed.resolve_neg()
+    from flag_gems.ops.copy import copy_
+
+    return copy_(
+        torch.empty(seed.shape, dtype=dtype, device=seed.device), seed.resolve_neg()
+    )
+
+
+def _row_vjp(seed, shape, dtype):
+    nnz = shape[0]
+    point = torch.zeros(shape, device=seed.device, dtype=dtype)
+    if not point.numel():
+        return point
+    width = _numel(shape[1:])
+    _, acc = _acc_mode(dtype)
+    return linear_vjp(
+        _ssum_reduce_rows.jit_function,
+        (triton.cdiv(width, 256),),
+        _acc_seed(seed, acc),
+        point,
+        nnz,
+        width,
+        BLOCK_N=64,
+        BLOCK_C=256,
+    )

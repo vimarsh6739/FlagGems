@@ -934,3 +934,40 @@ def test_sparse_sum_backward_dispatch():
 if flag_gems.vendor_name == "enflame":
     # tools/run_tests.py resolves the leading-underscore operator id to this marker name.
     pytestmark = [pytest.mark.underscore_sparse_sum_backward]
+
+
+@pytest.mark.sparse_sum_backward
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.float16])
+@pytest.mark.parametrize("dense,dims", [((13, 7), (0, 1))])
+def test_vtc_sparse_sum_axes(dense, dims, dtype):
+    from flag_gems.ops._sparse_sum_backward import _sparse_sum_backward
+
+    ids = (
+        torch.cartesian_prod(torch.arange(13), torch.arange(7))
+        .T.contiguous()
+        .to(flag_gems.device)
+    )
+    shape = (13, 7) + dense
+    values = torch.randn(91, *dense, device=ids.device, dtype=dtype)
+    x = torch.sparse_coo_tensor(ids, values, shape, is_coalesced=True)
+    before = values.clone()
+    r = values.cpu().double().requires_grad_()
+    ref = r.reshape(shape).sum(dims)
+    g = torch.randn(ref.shape, device=ids.device, dtype=dtype)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        if 0 in dims:
+            dy = seed
+        else:
+            dy = torch.sparse_coo_tensor(
+                ids,
+                seed.reshape((91,) + tuple(seed.shape[2:])),
+                seed.shape,
+                is_coalesced=True,
+            )
+        got = _sparse_sum_backward(dy, x, dims)
+        (want,) = torch.autograd.grad(ref, r, seed.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(got.values().cpu().double(), want, atol=0, rtol=0)
+        assert torch.equal(got.indices(), ids)
+        assert torch.equal(seed, old)
+        assert torch.equal(values, before)
