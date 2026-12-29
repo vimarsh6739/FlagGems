@@ -219,7 +219,7 @@ def test_group_norm_backward(N, C, H, W, num_groups, dtype, wb_none):
         utils.gems_assert_close(res_bias_grad, ref_bias_grad, dtype, reduce_dim=N * HxW)
 
 
-@pytest.mark.parametrize("native", [False])
+@pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("channels", [6, 8])
 @pytest.mark.parametrize(
     "mask",
@@ -245,7 +245,15 @@ def test_vtc_group_norm(native, channels, mask):
     sizes = (n, channels, hw, groups)
     eps = 1e-4
     gold = torch.native_group_norm(*ref, *sizes, eps)
-    forward = group_norm
+    if native:
+        from flag_gems.ops.native_group_norm import native_group_norm_vtc
+
+        forward = native_group_norm_vtc
+        for a, m in zip(values, mask):
+            if m:
+                a.requires_grad_()
+    else:
+        forward = group_norm
     y, mean, rstd = forward(*values, *sizes, eps)
     for z, w in zip((y, mean, rstd), gold):
         torch.testing.assert_close(z.cpu(), w.float(), rtol=1e-5, atol=2e-6)
@@ -255,10 +263,15 @@ def test_vtc_group_norm(native, channels, mask):
         gold[0], [a for a, m in zip(ref, mask) if m], seed.cpu().double()
     )
     for g in (seed, torch.zeros_like(seed), seed):
-        gs = group_norm_primal_vjp(
-            g, x, mean, rstd, values[1], values[2], *sizes, mask, eps
-        )
-        actual = tuple(z for z in gs if z is not None)
+        if native:
+            actual = torch.autograd.grad(
+                y, [a for a, m in zip(values, mask) if m], g, retain_graph=True
+            )
+        else:
+            gs = group_norm_primal_vjp(
+                g, x, mean, rstd, values[1], values[2], *sizes, mask, eps
+            )
+            actual = tuple(z for z in gs if z is not None)
         for a, b in zip(actual, want):
             if g is not seed:
                 assert not torch.count_nonzero(a)

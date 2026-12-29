@@ -36,6 +36,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_affine import affine_vjp
+
 logger = logging.getLogger("flag_gems.ops.native_group_norm")
 
 _MAX_BLOCK = 8192
@@ -49,11 +51,11 @@ def _native_group_norm_kernel(
     B,
     Mean,
     Rstd,
-    group_size,
-    HW,
+    group_size: tl.constexpr,
+    HW: tl.constexpr,
     num_groups,
     eps,
-    M,
+    M: tl.constexpr,
     HAS_W: tl.constexpr,
     HAS_B: tl.constexpr,
     BLOCK_S: tl.constexpr,
@@ -106,6 +108,10 @@ def _native_group_norm_kernel(
 
 
 def native_group_norm(input, weight, bias, N, C, HxW, group, eps=1e-5):
+    return _native_forward(input, weight, bias, N, C, HxW, group, eps)
+
+
+def _native_forward(input, weight, bias, N, C, HxW, group, eps, ctx=None):
     logger.debug("GEMS NATIVE_GROUP_NORM")
 
     N = int(N)
@@ -146,6 +152,18 @@ def native_group_norm(input, weight, bias, N, C, HxW, group, eps=1e-5):
                 BLOCK_HW=block_hw,
                 num_warps=1,
             )
+            if ctx is not None:
+                ctx.sizes = (
+                    group_size,
+                    HxW,
+                    group,
+                    eps,
+                    M,
+                    has_w,
+                    has_b,
+                    block_s,
+                    block_hw,
+                )
             break
         except Exception:
             # backend may run out of local memory for large blocks: halve and retry
@@ -154,3 +172,39 @@ def native_group_norm(input, weight, bias, N, C, HxW, group, eps=1e-5):
             block_s = max(256, block_s // 2)
             block_hw = max(256, block_hw // 2)
     return out, mean, rstd
+
+
+class _NativeGroupVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w, b, n, c, hw, groups, eps):
+        x = x.contiguous()
+        w = None if w is None else w.contiguous()
+        b = None if b is None else b.contiguous()
+        y, mean, rstd = _native_forward(x, w, b, n, c, hw, groups, eps, ctx)
+        ctx.mark_non_differentiable(mean, rstd)
+        ctx.save_for_backward(x, w, b, mean, rstd)
+        return y, mean, rstd
+
+    @staticmethod
+    def backward(ctx, grad, _mean, _rstd):
+        x, w, b, mean, rstd = ctx.saved_tensors
+        grads = affine_vjp(
+            _native_group_norm_kernel,
+            (mean.numel(),),
+            ctx.sizes,
+            {"num_warps": 1},
+            grad,
+            x,
+            w,
+            b,
+            mean,
+            rstd,
+            ctx.needs_input_grad[:3],
+            placeholders=True,
+        )
+        return *grads, None, None, None, None, None
+
+
+def native_group_norm_vtc(input, weight, bias, N, C, HxW, group, eps=1e-5):
+    """Preserve the successfully launched tile sizes for the native group VJP."""
+    return _NativeGroupVTC.apply(input, weight, bias, N, C, HxW, group, eps)
