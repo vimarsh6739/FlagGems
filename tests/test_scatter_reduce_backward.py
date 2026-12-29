@@ -882,3 +882,39 @@ def test_vtc_scatter_reduce_rows(include, nx, ns, reduce, n, k):
         for d, w in zip(got, want):
             torch.testing.assert_close(d.cpu(), w.float(), rtol=3e-6, atol=1e-7)
         assert torch.equal(v, saved)
+
+
+@pytest.mark.scatter_reduce_backward
+@pytest.mark.parametrize("nx,ns", [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("reduce,rank", [("sum", 2)])
+def test_vtc_scatter_reduce_generic(nx, ns, reduce, rank):
+    from flag_gems.ops.scatter_reduce import scatter_reduce_vtc
+
+    shape = (29, 13) if rank == 2 else (5, 29, 13)
+    dim = rank - 2
+    a = torch.randn(shape, device=flag_gems.device, requires_grad=nx)
+    b = (
+        torch.randn((*shape[:-2], 13, 37), device=a.device)
+        .transpose(-1, -2)
+        .requires_grad_(ns)
+    )
+    index = torch.arange(37, device=a.device).remainder(17).unsqueeze(-1).expand_as(b)
+    y = scatter_reduce_vtc(a, dim, index, b, reduce, include_self=True)
+    x, s = (t.detach().cpu().double().requires_grad_(t.requires_grad) for t in (a, b))
+    ref = x.scatter_reduce(dim, index.cpu(), s, reduce, include_self=True)
+    torch.testing.assert_close(y.cpu(), ref.float(), rtol=3e-6, atol=1e-6)
+    g = torch.randn_like(y)
+    for v in (g, torch.zeros_like(g), -g, g):
+        saved = v.clone()
+        got = torch.autograd.grad(
+            y, [t for t in (a, b) if t.requires_grad], v, retain_graph=True
+        )
+        want = torch.autograd.grad(
+            ref,
+            [t for t in (x, s) if t.requires_grad],
+            v.cpu().double(),
+            retain_graph=True,
+        )
+        for d, w in zip(got, want):
+            torch.testing.assert_close(d.cpu(), w.float(), rtol=3e-6, atol=1e-7)
+        assert torch.equal(v, saved)

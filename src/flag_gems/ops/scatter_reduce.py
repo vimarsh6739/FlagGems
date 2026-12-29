@@ -3221,6 +3221,59 @@ def _scatter_reduce_forward_impl(
     return out.to(inp.dtype)
 
 
+def _scatter_linear_reverse(x, index, src, grad, dim, reduce, nx, ns):
+    from flag_gems.utils.kernel_utils import copy_tensor
+
+    with torch_device_fn.device(grad.device):
+        src = pack_operand(src)
+        index = pack_operand(index)
+        dim = dim % x.ndim
+        # The original additive kernels update an FP32 accumulator.
+        # Its private shadow is also the gradient of the initial value.
+        seed = copy_tensor(grad, dtype=torch.float32)
+        ds = torch.zeros_like(src) if ns else None
+        if not index.numel():
+            return (copy_tensor(seed, dtype=x.dtype) if nx else None), ds
+        if x.ndim == 2 and reduce == "sum":
+            entry = scatter_reduce_sum_2d_kernel.jit_function
+        else:
+            raise NotImplementedError(reduce)
+        if x.ndim == 2:
+            sizes = (
+                index.numel(),
+                index.shape[1],
+                src.shape[1],
+                seed.shape[1],
+                dim,
+                False,
+                False,
+            )
+        params = {"N": index.numel()}
+        block, loop = heur_block(params), heur_loop(params)
+        grid = (triton.cdiv(index.numel(), block * loop),)
+        unused = grad.new_empty(1, dtype=torch.int32)
+        aux = ()
+        active = vtc.Duplicated(src, ds) if ns else vtc.Const(src)
+        total = vtc.Duplicated(torch.zeros_like(seed), seed)
+        reverse = vtc.autodiff(
+            entry, fast_math=True, zeroed_grad_args=("src_ptr",) if ns else ()
+        )
+        reverse[grid](
+            vtc.Const(index),
+            active,
+            total,
+            *aux,
+            vtc.Const(unused),
+            vtc.Const(unused),
+            *sizes,
+            block,
+            loop,
+        )
+        if nx and seed.dtype != x.dtype:
+            seed = copy_tensor(seed, dtype=x.dtype)
+        return seed if nx else None, ds
+
+
 class _ScatterReduceVTC(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, index, src, dim, reduce, include, route):
@@ -3238,6 +3291,10 @@ class _ScatterReduceVTC(torch.autograd.Function):
             return restore_scalar_layout(y, x)
         if route in ("gather", "atomic"):
             return _scatter_reduce_rowwise(x, index, src, reduce, include, route)
+        if route == "linear":
+            return _scatter_reduce_forward_impl(
+                x, dim, index, src, reduce, include_self=include
+            )
         raise NotImplementedError(route)
 
     @staticmethod
@@ -3251,6 +3308,9 @@ class _ScatterReduceVTC(torch.autograd.Function):
             )
         if ns and route != "scalar" and index.shape != src.shape:
             raise RuntimeError("scatter backward requires src.shape == index.shape")
+        if route == "linear":
+            dx, ds = _scatter_linear_reverse(x, index, src, grad, dim, reduce, nx, ns)
+            return dx, None, ds, None, None, None, None
         x = pack_operand(x)
         src = pack_operand(src)
         g = pack_operand(grad)
@@ -3349,8 +3409,16 @@ def scatter_reduce_vtc(inp, dim, index, src, reduce, *, include_self=True):
         route = _select_rowwise_strategy(
             inp, dim, index, src, reduce, include_self, None
         )
+        if (
+            route is None
+            and include_self
+            and 1 <= inp.ndim <= 5
+            and ((inp.ndim == 2 and reduce == "sum"))
+        ):
+            route = "linear"
         if not (
-            (route == "gather" and reduce == "prod")
+            route == "linear"
+            or (route == "gather" and reduce == "prod")
             or (route == "atomic" and reduce in ("sum", "mean"))
         ):
             raise NotImplementedError(
