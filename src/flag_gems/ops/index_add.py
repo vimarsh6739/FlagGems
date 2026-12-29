@@ -736,9 +736,34 @@ def index_add_inplace_vjp(grad, dim, index, src, alpha=1, needs=(True, True)):
     active = ("Src",) if ns else ()
     with torch_device_fn.device(grad.device):
         if n >= 65536 and k <= d <= 65536:
-            raise NotImplementedError(
-                "The unique-index dispatch requires a separate primal"
+            # Recreate the integer dispatch map without retaining it.
+            flags = grad.new_zeros((d + 1,), dtype=torch.int32)
+            status = flags[-1]
+            _index_add_inplace_unique_indices[(triton.cdiv(k, 256),)](
+                index, flags, status, k, d, 256, num_warps=4
             )
+            if status.item() == 0:
+                fn = vtc.autodiff(
+                    _index_add_inplace_unique_update,
+                    fast_math=True,
+                    zeroed_grad_args=active,
+                )
+                dest = vtc.Duplicated(torch.zeros_like(shadow), shadow)
+                fn[(triton.cdiv(count, 1024),)](
+                    dest,
+                    source,
+                    vtc.Const(flags),
+                    count,
+                    alpha,
+                    inner,
+                    k,
+                    d,
+                    count >= 2**31,
+                    1024,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
+                return shadow if nx else None, ds
 
         if shadow.dtype not in (torch.float16, torch.float32):
             raise NotImplementedError("Expected float or half atomic addition")

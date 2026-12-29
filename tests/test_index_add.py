@@ -824,7 +824,13 @@ def test_index_add_backward(shape, dim, dtype):
 
 
 @pytest.mark.parametrize(
-    "mode,dtype", [("dense", torch.float32), ("dense", torch.float16)]
+    "mode,dtype",
+    [
+        ("dense", torch.float32),
+        ("dense", torch.float16),
+        ("unique", torch.float32),
+        ("unique", torch.bfloat16),
+    ],
 )
 @pytest.mark.parametrize("needs", [(False, True), (True, False), (True, True)])
 def test_vtc_index_add(mode, dtype, needs):
