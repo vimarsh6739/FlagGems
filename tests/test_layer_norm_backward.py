@@ -793,3 +793,51 @@ def test_gcu300_backward_operand_layout(dtype, layout):
         assert actual is x
     utils.gems_assert_equal(_cpu_physical_view(actual), expected)
     utils.gems_assert_equal(device.cpu(), host)
+
+
+@pytest.mark.parametrize("shape", [(13, 73)])
+@pytest.mark.parametrize(
+    "mask",
+    [(True, True, True), (True, False, False), (False, True, True), (True, None, None)],
+)
+def test_vtc_layer_norm(shape, mask):
+    from flag_gems.ops.layernorm import layer_norm_vtc
+
+    torch.manual_seed(830)
+    x = torch.randn(shape, device=flag_gems.device)
+    x[0] = 1.0
+    params = tuple(
+        torch.randn(shape[-1:], device=x.device) if m is not None else None
+        for m in mask[1:]
+    )
+    values = (x, *params)
+    before = tuple(a.clone() if a is not None else None for a in values)
+    ref = tuple(
+        a.cpu().double().requires_grad_() if a is not None else None for a in values
+    )
+    gold = torch.native_layer_norm(ref[0], shape[-1:], ref[1], ref[2], 1e-4)
+    for active, a in zip(mask, values):
+        if active:
+            a.requires_grad_()
+    y, mean, rstd = layer_norm_vtc(x, shape[-1:], *params, eps=1e-4)
+    for a, b in zip((y, mean, rstd), gold):
+        torch.testing.assert_close(
+            a.flatten().cpu(), b.flatten().float(), rtol=2e-5, atol=3e-6
+        )
+    g = torch.randn_like(y)
+    old = g.clone()
+    inputs = [a for a, m in zip(values, mask) if m]
+    want = torch.autograd.grad(
+        gold[0], [a for a, m in zip(ref, mask) if m], g.cpu().double()
+    )
+    for seed in (g, torch.zeros_like(g), g):
+        got = torch.autograd.grad(y, inputs, seed, retain_graph=True)
+        for a, b in zip(got, want):
+            if seed is not g:
+                assert not torch.count_nonzero(a)
+            else:
+                delta = a.cpu().double() - b
+                assert delta.norm() <= 3e-6 * b.norm()
+                assert delta.abs().max() <= 1e-5 * b.abs().max()
+    assert torch.equal(g, old)
+    assert all(a is None or torch.equal(a, b) for a, b in zip(values, before))

@@ -30,6 +30,7 @@ from flag_gems.utils.layer_norm_backward import (
 )
 from flag_gems.utils.normalization_helpers import dense_norm_operand
 from flag_gems.utils.reduction_helpers import fill_scalar_
+from flag_gems.utils.vtc_affine import affine_vjp
 
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
@@ -687,6 +688,10 @@ def layer_norm_loop_kernel(
 
 
 def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
+    return _layer_norm_forward(input, normalized_shape, weight, bias, eps)
+
+
+def _layer_norm_forward(input, normalized_shape, weight, bias, eps, ctx=None):
     logger.debug("GEMS LAYERNORM_FORWARD")
 
     normalized_shape = tuple(normalized_shape)
@@ -742,7 +747,7 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
             TILE_N = triton.next_power_of_2(N)
             TILE_M = triton.cdiv(1024, TILE_N)
             grid = (triton.cdiv(M, TILE_M), 1, 1)
-            layer_norm_persistent_kernel_multiline[grid](
+            launch = layer_norm_persistent_kernel_multiline[grid](
                 input,
                 y,
                 weight,
@@ -755,6 +760,13 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
                 TILE_M,
                 TILE_N,
             )
+            if ctx is not None:
+                ctx.launch = (
+                    layer_norm_persistent_kernel_multiline.jit_function,
+                    grid,
+                    (M, N, eps, TILE_M, TILE_N),
+                    launch[1],
+                )
         elif N <= 4096:
             TILE_N = triton.next_power_of_2(N)
             grid = (M, 1, 1)
@@ -823,3 +835,35 @@ def layer_norm_backward(
         return _native_layer_norm_native_layer_norm_layer_norm_backward(
             grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
         )
+
+
+class _LayerNormVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, shape, weight, bias, eps):
+        ctx.launch = None
+        y, mean, rstd = _layer_norm_forward(x, shape, weight, bias, eps, ctx)
+        ctx.save_for_backward(x, weight, bias, mean, rstd)
+        ctx.mark_non_differentiable(mean, rstd)
+        return y, mean, rstd
+
+    @staticmethod
+    def backward(ctx, grad, _mean, _rstd):
+        x, w, b, mean, rstd = ctx.saved_tensors
+        needs = tuple(ctx.needs_input_grad[d] for d in (0, 2, 3))
+        if not x.numel():
+            dx, dw, db = (
+                torch.zeros_like(a) if need else None
+                for need, a in zip(needs, (x, w, b))
+            )
+        else:
+            if ctx.launch is None:
+                raise NotImplementedError(
+                    "Layer normalization kernel has no generated VJP"
+                )
+            dx, dw, db = affine_vjp(*ctx.launch, grad, x, w, b, mean, rstd, needs)
+        return dx, None, dw, db, None
+
+
+def layer_norm_vtc(input, normalized_shape, weight=None, bias=None, eps=1e-5):
+    """Run the original autotuner and differentiate its selected specialization."""
+    return _LayerNormVTC.apply(input, tuple(normalized_shape), weight, bias, eps)
