@@ -316,7 +316,7 @@ def test_vdot_backward_keeps_cpu_autograd():
         flag_gems.current_work_registrar = previous_registrar
 
 
-@pytest.mark.parametrize("dtype", [torch.float32])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.float64])
 @pytest.mark.parametrize("needs", [(True, True), (True, False), (False, True)])
 def test_vtc_vdot(dtype, needs):
     torch.manual_seed(274)
@@ -352,3 +352,24 @@ def test_vtc_vdot(dtype, needs):
             torch.testing.assert_close(ga.cpu(), gb.to(ga.dtype))
     for v, u in zip((*xs, y, seed), old):
         assert torch.equal(v, u)
+
+
+@pytest.mark.parametrize("dtype", [torch.float64])
+def test_vtc_vdot_partial_limit(dtype):
+    # One element beyond 1024 full tiles must use a second grid pass.
+    n = 1024 * 1024 + 1
+    torch.manual_seed(212)
+    x = torch.randn(n, device=flag_gems.device, dtype=dtype)
+    y = torch.randn_like(x)
+    x.requires_grad_()
+    y.requires_grad_()
+    z = flag_gems.vdot(x, y)
+    seed = torch.randn_like(z)
+    got = torch.autograd.grad(z, (x, y), seed)
+    refdtype = torch.complex128 if x.is_complex() else torch.float64
+    a, b = [t.detach().cpu().to(refdtype).requires_grad_() for t in (x, y)]
+    expected = torch.vdot(a, b)
+    want = torch.autograd.grad(expected, (a, b), seed.cpu().to(refdtype))
+    torch.testing.assert_close(z.cpu(), expected.to(dtype), rtol=3e-6, atol=1e-4)
+    for v, w in zip(got, want):
+        torch.testing.assert_close(v.cpu(), w.to(dtype))

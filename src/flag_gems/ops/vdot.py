@@ -135,25 +135,30 @@ def dot_kernel(
     inp_ptr,
     other_ptr,
     out_ptr,
-    n_elements,
+    n_elements: tl.constexpr,
     inp_stride: tl.constexpr,
     other_stride: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
+    precision: tl.constexpr = (
+        tl.float64 if inp_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
     pid = tl.program_id(0)
     num_progs = tl.num_programs(0)
     grid_stride = num_progs * BLOCK_SIZE
 
-    acc = tl.zeros([], dtype=tl.float32)
+    acc = tl.zeros([], dtype=precision)
 
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
 
-    for current_start in range(0, n_elements, grid_stride):
+    # The launch caps the number of partial sums at 1024.
+    for turn in range(tl.cdiv(n_elements, 1024 * BLOCK_SIZE)):
+        current_start = turn * grid_stride
         cur_offsets = current_start + offsets
         mask = cur_offsets < n_elements
 
         inp = tl.load(inp_ptr + inp_stride * cur_offsets, mask=mask, other=0.0).to(
-            tl.float32
+            precision
         )
         other = tl.load(
             other_ptr + other_stride * cur_offsets, mask=mask, other=0.0
@@ -330,8 +335,12 @@ def vdot_impl(input: Tensor, other: Tensor):
         num_blocks = triton.cdiv(n_elements, block_size)
         grid_size = min(num_blocks, 1024)
 
-        grid = (num_blocks,)
-        partial_sums = torch.empty(grid_size, dtype=torch.float32, device=inp.device)
+        grid = (grid_size,)
+        partial_sums = torch.empty(
+            grid_size,
+            dtype=torch.float64 if inp.dtype == torch.float64 else torch.float32,
+            device=inp.device,
+        )
         dot_kernel[grid](
             inp,
             other,
@@ -346,7 +355,7 @@ def vdot_impl(input: Tensor, other: Tensor):
         reduce_kernel[(1,)](
             partial_sums,
             output,
-            num_blocks,
+            grid_size,
             BLOCK_SIZE=reduce_bs,
         )
         return output

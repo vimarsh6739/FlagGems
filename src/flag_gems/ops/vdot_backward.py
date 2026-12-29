@@ -36,37 +36,6 @@ _NUM_WARPS = 4
 
 @libentry()
 @triton.jit
-def _vdot_bwd_real_kernel(
-    g_ptr,
-    a_ptr,
-    b_ptr,
-    ga_ptr,
-    gb_ptr,
-    n_elements,
-    S_STRIDE: tl.constexpr,
-    O_STRIDE: tl.constexpr,
-    BLOCK: tl.constexpr,
-    EVEN_N: tl.constexpr,
-):
-    """Real case: ``grad_a = g * b``, ``grad_b = g * a``, elementwise."""
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    g = tl.load(g_ptr)
-    if EVEN_N:
-        a = tl.load(a_ptr + offs * S_STRIDE)
-        b = tl.load(b_ptr + offs * O_STRIDE)
-        tl.store(ga_ptr + offs, (g * b).to(ga_ptr.dtype.element_ty))
-        tl.store(gb_ptr + offs, (g * a).to(gb_ptr.dtype.element_ty))
-    else:
-        mask = offs < n_elements
-        a = tl.load(a_ptr + offs * S_STRIDE, mask=mask, other=0.0)
-        b = tl.load(b_ptr + offs * O_STRIDE, mask=mask, other=0.0)
-        tl.store(ga_ptr + offs, (g * b).to(ga_ptr.dtype.element_ty), mask=mask)
-        tl.store(gb_ptr + offs, (g * a).to(gb_ptr.dtype.element_ty), mask=mask)
-
-
-@libentry()
-@triton.jit
 def _vdot_bwd_complex_kernel(
     g_ptr,
     a_ptr,
@@ -173,7 +142,7 @@ def vdot_backward(
     if grad_output.is_neg():
         grad_output = grad_output.resolve_neg()
 
-    if a.dtype == torch.float32:
+    if not a.is_complex():
         with torch_device_fn.device(a.device):
             return _pullback(grad_output, a, b, _needs)
     n = a.numel()
@@ -191,20 +160,6 @@ def vdot_backward(
                 torch.view_as_real(b),
                 torch.view_as_real(grad_a),
                 torch.view_as_real(grad_b),
-                n,
-                S_STRIDE=_flat_stride(a),
-                O_STRIDE=_flat_stride(b),
-                BLOCK=_BLOCK,
-                EVEN_N=(n % _BLOCK == 0),
-                num_warps=_NUM_WARPS,
-            )
-        else:
-            _vdot_bwd_real_kernel[grid](
-                grad_output,
-                a,
-                b,
-                grad_a,
-                grad_b,
                 n,
                 S_STRIDE=_flat_stride(a),
                 O_STRIDE=_flat_stride(b),
@@ -251,6 +206,24 @@ def _pullback(grad, a, b, needs):
     if a.dtype == torch.float32:
         # The atomic output is an accumulator. Its initial value is zero.
         seed = vtc.Duplicated(torch.zeros_like(grad), grad.clone())
+    else:
+        from flag_gems.ops.vdot import dot_kernel, reduce_kernel
+
+        kernel = dot_kernel
+        final = reduce_kernel
+        blocks = min(1024, blocks)
+        dtype = torch.float64 if a.dtype == torch.float64 else torch.float32
+        partial = torch.zeros(blocks, device=a.device, dtype=dtype)
+        # The final reduction is linear and needs no saved partials.
+        dp = torch.zeros_like(partial)
+        jit = final.jit_function
+        vtc.autodiff(jit, fast_math=True, zeroed_grad_args=(jit.arg_names[0],))[(1,)](
+            vtc.Duplicated(partial, dp),
+            vtc.DuplicatedNoNeed.from_seed(grad),
+            blocks,
+            BLOCK_SIZE=triton.next_power_of_2(blocks),
+        )
+        seed = vtc.DuplicatedNoNeed.from_seed(dp)
     rev = vtc.autodiff(kernel.jit_function, fast_math=True, zeroed_grad_args=active)
     rev[(blocks,)](*args, seed, size, *flags, *strides, BLOCK_SIZE=block)
     return tuple(
