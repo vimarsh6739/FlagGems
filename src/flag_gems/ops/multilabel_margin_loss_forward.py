@@ -1105,6 +1105,25 @@ def _rows_vjp(seed, rows, divisor, dtype):
     return grad
 
 
+def _tiles_vjp(seed, rows, tiles, cols, dtype):
+    point = seed.new_zeros((rows, tiles), dtype=dtype)
+    grad = torch.zeros_like(point)
+    fn = _reduce_tiled_rows_kernel.jit_function
+    reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("partial_ptr",))
+    reverse[(rows,)](
+        vtc.Duplicated(point, grad),
+        vtc.DuplicatedNoNeed.from_seed(pack_operand(seed, dtype)),
+        rows,
+        tiles,
+        cols,
+        1.0,
+        ACC_FP64=dtype == torch.float64,
+        ATOMIC_REDUCE=False,
+        BLOCK=256,
+    )
+    return grad
+
+
 def multilabel_margin_loss_forward_backward(
     grad_output: torch.Tensor,
     input: torch.Tensor,

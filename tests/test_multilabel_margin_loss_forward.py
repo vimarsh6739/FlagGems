@@ -565,3 +565,15 @@ def test_vtc_row_fold(rows):
     (want,) = torch.autograd.grad(x.mean(), x, seed.cpu().double())
     got = _rows_vjp(seed, rows, rows, torch.float32)
     torch.testing.assert_close(got.cpu(), want.float(), rtol=3e-6, atol=1e-8)
+
+
+@pytest.mark.multilabel_margin_loss_forward
+@pytest.mark.parametrize("count,cols", [(99, 257), (1024, 1024)])
+def test_vtc_tile_fold(count, cols):
+    from flag_gems.ops.multilabel_margin_loss_forward import _tiles_vjp
+
+    x = torch.randn(7, count, dtype=torch.float64, requires_grad=True)
+    g = torch.randn((7,), device=flag_gems.device)
+    (want,) = torch.autograd.grad(x.sum(1) / cols, x, g.cpu().double())
+    got = _tiles_vjp(g, 7, count, cols, torch.float32)
+    torch.testing.assert_close(got.cpu(), want.float(), rtol=3e-6, atol=1e-8)
