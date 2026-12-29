@@ -109,3 +109,11 @@ def test_vtc_erfinv(dtype):
 )
 def test_vtc_trunc(dtype):
     _check("trunc", dtype)
+
+
+@pytest.mark.frac
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float16, torch.bfloat16, torch.float64]
+)
+def test_vtc_frac(dtype):
+    _check("frac", dtype)

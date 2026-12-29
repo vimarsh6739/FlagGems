@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vtc_experimental import unary_vjp
+
 
 @triton.jit
 def frac_kernel(
@@ -112,3 +114,16 @@ def frac_out(input: torch.Tensor, out: torch.Tensor):
     assert out.dtype == input.dtype, "out must have the same dtype as input"
     _launch_frac(input, out)
     return out
+
+
+def value_and_vjp(grad, x):
+    """Compute the pointwise value and pullback in a single launch."""
+    return unary_vjp(
+        frac_kernel,
+        grad,
+        x,
+        return_value=True,
+        IS_FP16=x.dtype == torch.float16,
+        IS_BF16=x.dtype == torch.bfloat16,
+        IS_FP64=x.dtype == torch.float64,
+    )
