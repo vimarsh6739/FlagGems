@@ -121,8 +121,6 @@ class Flipud(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        if not ctx.dense:
-            return _flipud_impl(grad_output)
         dy = (
             torch.view_as_real(grad_output.resolve_conj())
             if grad_output.is_complex()
@@ -131,16 +129,32 @@ class Flipud(torch.autograd.Function):
         point = dy.new_zeros(dy.shape)
         n = dy.numel()
         grid = (triton.cdiv(n, 1024),)
-        dx = linear_vjp(
-            flipud_contiguous_kernel.jit_function,
-            grid,
-            dy,
-            point,
-            n,
-            point.size(0),
-            math.prod(point.shape[1:]),
-            BLOCK_SIZE=1024,
-        )
+        if ctx.dense:
+            dx = linear_vjp(
+                flipud_contiguous_kernel.jit_function,
+                grid,
+                dy,
+                point,
+                n,
+                point.size(0),
+                math.prod(point.shape[1:]),
+                BLOCK_SIZE=1024,
+            )
+        else:
+            # Compute logical element gradients even for expanded inputs.
+            # PyTorch reduces aliases when propagating through the view.
+            dx = linear_vjp(
+                flipud_strided_kernel.jit_function,
+                grid,
+                dy,
+                point,
+                n,
+                SHAPE=tuple(point.shape),
+                INPUT_STRIDES=tuple(point.stride()),
+                OUTPUT_STRIDES=tuple(point.stride()),
+                NDIM=point.ndim,
+                BLOCK_SIZE=1024,
+            )
         return torch.view_as_complex(dx) if grad_output.is_complex() else dx
 
 
