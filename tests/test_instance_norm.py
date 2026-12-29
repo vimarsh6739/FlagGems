@@ -219,7 +219,9 @@ def test_instance_norm_running_var_non_negative(shape):
     assert bool(torch.all(running_var >= 0)), "running_var must stay non-negative"
 
 
-@pytest.mark.parametrize("width,training", [(73, True), (513, True), (4099, True)])
+@pytest.mark.parametrize(
+    "width,training", [(73, True), (513, True), (4099, True), (73, False)]
+)
 @pytest.mark.parametrize("affine", [False, True])
 def test_vtc_instance_norm(width, training, affine):
     from flag_gems.fused.instance_norm import instance_norm_vtc

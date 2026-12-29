@@ -599,7 +599,7 @@ class InstanceNorm(torch.autograd.Function):
             else:  # use running stats instead of input stats
                 TILE_N = triton.next_power_of_2(N)
                 grid = (M, 1, 1)
-                instance_norm_use_running_stats_kernel[grid](
+                launch = instance_norm_use_running_stats_kernel[grid](
                     x,
                     y,
                     weight,
@@ -615,10 +615,18 @@ class InstanceNorm(torch.autograd.Function):
                     TILE_N,
                     HAS_WEIGHT_BIAS=has_weight_bias,
                 )
+                if getattr(ctx, "capture_vtc", False):
+                    ctx.launch = (
+                        instance_norm_use_running_stats_kernel.jit_function,
+                        grid,
+                        (M, N, C, eps, TILE_N),
+                        dict(launch[1], HAS_WEIGHT_BIAS=has_weight_bias),
+                    )
 
         if getattr(ctx, "capture_vtc", False):
             ctx.bias_dtype = bias.dtype if has_weight_bias else None
-            ctx.save_for_backward(x, weight, mean, rstd)
+            running = () if use_input_stats else (running_mean, running_var)
+            ctx.save_for_backward(x, weight, mean, rstd, *running)
         else:
             ctx.save_for_backward(x, weight, mean, rstd)
         ctx.M = M
@@ -706,12 +714,20 @@ class _InstanceNormVTC(InstanceNorm):
 
     @staticmethod
     def backward(ctx, grad):
-        x, w, mean, rstd = ctx.saved_tensors
+        x, w, mean, rstd, *running = ctx.saved_tensors
         # The bias is additive. Its primal value is absent from the
         # original saved tensors and is not needed for the derivative.
         bias = None if w is None else torch.zeros_like(w, dtype=ctx.bias_dtype)
         grads = affine_vjp(
-            *ctx.launch, grad, x, w, bias, mean, rstd, ctx.needs_input_grad[:3]
+            *ctx.launch,
+            grad,
+            x,
+            w,
+            bias,
+            mean,
+            rstd,
+            ctx.needs_input_grad[:3],
+            running=running,
         )
         return *grads, None, None, None, None, None, None
 
@@ -728,10 +744,7 @@ def instance_norm_vtc(
     cudnn_enable=False,
 ):
     """Use the original forward and apply AD only to normalization."""
-    if not use_input_stats:
-        raise NotImplementedError(
-            "No generated kernel for the selected instance normalization"
-        )
+
     if (weight is None) != (bias is None):
         raise NotImplementedError("Expected weight and bias together")
     return _InstanceNormVTC.apply(

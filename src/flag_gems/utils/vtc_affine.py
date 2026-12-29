@@ -35,6 +35,7 @@ def affine_vjp(
     needs,
     *,
     placeholders=False,
+    running=(),
 ):
     """Use the existing statistics only for a matching input specialization."""
     values = (x, weight, bias)
@@ -73,7 +74,9 @@ def affine_vjp(
         fn,
         fast_math=True,
         zeroed_grad_args=active_names,
-        saved_output_args=tuple(names[4:6]) if reuse else (),
+        saved_output_args=(
+            tuple(names[4 + len(running) : 6 + len(running)]) if reuse else ()
+        ),
     )
     with torch_device_fn.device(x.device):
         reverse[grid](
@@ -81,6 +84,7 @@ def affine_vjp(
             vtc.DuplicatedNoNeed.from_seed(operand(grad)),
             bind(points[1], dw),
             bind(points[2], db),
+            *(vtc.Const(a) for a in running),
             vtc.Const(stats[0]),
             vtc.Const(stats[1]),
             *sizes,
