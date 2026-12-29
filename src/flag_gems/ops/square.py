@@ -63,3 +63,11 @@ def square_(A):
     logger.debug("GEMS SQUARE_")
     _kernel_for(A.dtype)(A, out0=A)
     return A
+
+
+def square_vjp(grad, x):
+    from flag_gems.utils.vtc import pointwise_vjp
+
+    if _kernel_for(x.dtype) is not square_func:
+        raise TypeError("Mismatched square specialization")
+    return pointwise_vjp(square_func, grad, x)[0]

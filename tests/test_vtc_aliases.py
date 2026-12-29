@@ -163,3 +163,11 @@ def test_vtc_exp2():
     x = sample(23, 53)
     y = m.exp2(x)
     check((x,), y, torch.exp2, lambda g: m.primal_vjp(g, x, y))
+
+
+@pytest.mark.square
+def test_vtc_square():
+    m = import_module("flag_gems.ops.square")
+    x = sample(23, 53)
+    y = m.square(x)
+    check((x,), y, torch.square, lambda g: m.square_vjp(g, x))
