@@ -174,3 +174,9 @@ def test_vtc_erf_inplace(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_erfinv_inplace(dtype):
     _check("erfinv", dtype)
+
+
+@pytest.mark.exp
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_exp_inplace(dtype):
+    _check("exp", dtype)
