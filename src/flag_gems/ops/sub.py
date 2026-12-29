@@ -145,17 +145,6 @@ def _sub_complex_forward(A, B, alpha):
     return torch.view_as_complex(out)
 
 
-def _reduce_to_shape(grad, shape):
-    """Reduce a broadcast gradient down to the original operand shape."""
-    extra = grad.ndim - len(shape)
-    if extra > 0:
-        grad = grad.sum(dim=tuple(range(extra)))
-    dims = [i for i, s in enumerate(shape) if s == 1 and grad.shape[i] != 1]
-    if dims:
-        grad = grad.sum(dim=tuple(dims), keepdim=True)
-    return grad.reshape(shape)
-
-
 def sub_scalar_value_and_vjp(x, other, alpha, seed):
     """Joint primal and VJP for the real tensor-minus-scalar form.
 
@@ -249,10 +238,6 @@ class _Sub(torch.autograd.Function):
         )
         ctx.a_is_tensor = isinstance(A, torch.Tensor)
         ctx.b_is_tensor = isinstance(B, torch.Tensor)
-        if ctx.a_is_tensor:
-            ctx.a_shape, ctx.a_dtype = A.shape, A.dtype
-        if ctx.b_is_tensor:
-            ctx.b_shape, ctx.b_dtype = B.shape, B.dtype
         return _sub_forward(A, B, alpha)
 
     @staticmethod
@@ -296,18 +281,13 @@ class _Sub(torch.autograd.Function):
                 ),
                 None,
             )
-        grad_A = grad_B = None
-        if ctx.a_is_tensor and ctx.needs_input_grad[0]:
-            grad_A = _reduce_to_shape(grad_output, ctx.a_shape).to(ctx.a_dtype)
-        if ctx.b_is_tensor and ctx.needs_input_grad[1]:
-            # For complex operands ATen multiplies by conj(alpha). For real
-            # alpha this is the same scalar factor; validate_alpha has already
-            # rejected complex alpha for entirely real computations.
-            alpha = ctx.alpha.conjugate()
-            grad_B = (-alpha * _reduce_to_shape(grad_output, ctx.b_shape)).to(
-                ctx.b_dtype
-            )
-        return grad_A, grad_B, None
+
+        return (
+            *_sub_complex_vjp(
+                sub_complex_real_a_func, seed, ctx.alpha, ctx.kinds, needs
+            ),
+            None,
+        )
 
 
 def _sub_forward(A, B, alpha):
