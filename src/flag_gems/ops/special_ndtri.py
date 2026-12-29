@@ -162,10 +162,15 @@ def _ndtri_strided_kernel(
     d6,
     d7,
     BLOCK: tl.constexpr,
+    ONE_TILE: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     step = tl.num_programs(0) * BLOCK
-    for base in range(pid * BLOCK, n, step):
+    # The reverse grid covers all tiles. A static trip count
+    # avoids a data-dependent bound on the generated tape.
+    stop = 1 if ONE_TILE else tl.cdiv(n - pid * BLOCK, step)
+    for tile in range(stop):
+        base = pid * BLOCK + tile * step
         offs = base + tl.arange(0, BLOCK)
         mask = offs < n
         r = offs
@@ -185,7 +190,7 @@ def _ndtri_strided_kernel(
         r = r // s1
         o += (r % s0) * d0
         p = tl.load(x_ptr + o, mask=mask)
-        tl.store(out_ptr + offs, _ndtri_math(p), mask=mask)
+        tl.store(out_ptr + offs, _ndtri_math(p, ONE_TILE), mask=mask)
 
 
 @triton.jit
@@ -404,6 +409,11 @@ class _NdtriVTC(torch.autograd.Function):
                 kernel = _ndtri_flat_kernel
                 params = (count % block == 0,)
 
+            else:
+                kernel = _ndtri_strided_kernel
+                sizes, steps = _pad8(x.shape, x.stride())
+                params = (*sizes, *steps)
+
             with torch_device_fn.device(x.device):
                 rev = vtc.autodiff(
                     kernel,
@@ -428,8 +438,5 @@ def special_ndtri_vtc(x):
     """FP32 polynomial path with the input in place of the saved quantile."""
     if x.dtype != torch.float32:
         raise NotImplementedError("VTC requires the polynomial FP32 quantile")
-
-    if not x.is_contiguous():
-        raise NotImplementedError("strided VTC quantile")
 
     return _NdtriVTC.apply(x.resolve_neg())

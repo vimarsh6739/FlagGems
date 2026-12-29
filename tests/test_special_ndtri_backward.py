@@ -207,7 +207,7 @@ def test_special_ndtri_forward_only_override(monkeypatch):
 
 
 @pytest.mark.special_ndtri_backward
-@pytest.mark.parametrize("strided", [False])
+@pytest.mark.parametrize("strided", [False, True])
 def test_vtc_special_ndtri(strided):
     from flag_gems.ops.special_ndtri import special_ndtri_vtc
 
