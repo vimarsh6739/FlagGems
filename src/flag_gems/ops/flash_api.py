@@ -17,6 +17,7 @@ import math
 
 import torch
 import triton
+import vtc
 
 import flag_gems
 from flag_gems import runtime
@@ -27,6 +28,7 @@ from flag_gems.ops.flash_kernel import (
     flash_fwd_splitkv_combine_kernel,
     flash_fwd_splitkv_kernel,
     flash_varlen_fwd_kernel,
+    is_even_mn,
 )
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.random_utils import philox_backend_seed_offset
@@ -960,6 +962,153 @@ def mha_fwd(
     return_softmax,
     disable_splitkv=False,
 ):
+    return _mha_dense(
+        q,
+        k,
+        v,
+        out,
+        alibi_slopes,
+        p_dropout,
+        softmax_scale,
+        is_causal,
+        window_size_left,
+        window_size_right,
+        softcap,
+        return_softmax,
+        disable_splitkv,
+    )
+
+
+def _disjoint_points(q, k, v, grad):
+    result = []
+    seen = set()
+    for raw in (q, k, v, grad):
+        x = raw.resolve_neg().contiguous()
+        ptr = x.untyped_storage().data_ptr()
+        result.append(x.clone() if ptr in seen else x)
+        seen.add(ptr)
+    return result
+
+
+def _bind_flash(params, needs):
+    points = (params.q_ptr, params.k_ptr, params.v_ptr)
+    names = ("q_ptr", "k_ptr", "v_ptr")
+    grads = tuple(torch.zeros_like(x) if use else None for x, use in zip(points, needs))
+    active = tuple(name for name, use in zip(names, needs) if use)
+    for name, x, dx in zip(names, points, grads):
+        setattr(params, name, vtc.Duplicated(x, dx) if dx is not None else vtc.Const(x))
+    params.o_ptr = vtc.DuplicatedNoNeed.from_seed(params.o_ptr)
+    params.p_ptr = None
+    params.softmax_lse_ptr = vtc.Const(params.softmax_lse_ptr)
+    if not params.is_dropout:
+        params.philox_args = None
+    for name in (
+        "cu_seqlens_q_ptr",
+        "cu_seqlens_k_ptr",
+        "seqused_k_ptr",
+        "philox_args",
+        "alibi_slopes_ptr",
+        "page_table_ptr",
+    ):
+        if getattr(params, name) is not None:
+            setattr(params, name, vtc.Const(getattr(params, name)))
+    return active, grads
+
+
+def mha_vjp(
+    q,
+    k,
+    v,
+    grad,
+    *,
+    softmax_scale=None,
+    is_causal=False,
+    window_size_left=-1,
+    window_size_right=-1,
+    alibi_slopes=None,
+    softcap=0.0,
+    p_dropout=0.0,
+    philox_args=None,
+    needs=(True, True, True),
+):
+    """VJP of mha_fwd with disable_splitkv=True in BSHD layout.
+
+    The separate ATen callback also accepts independent log-sum-exp and
+    RNG formats. Here the replay uses the actual forward scale, window,
+    bottom-right alignment and Philox state.
+    """
+    if len(needs) != 3 or grad.shape != q.shape:
+        raise ValueError("Expected three activities and one output cotangent")
+    if not any(needs):
+        return (None,) * 3
+    if p_dropout and philox_args is None:
+        raise ValueError("Dropout replay requires the Philox state from mha_fwd")
+    if softmax_scale is None:
+        softmax_scale = q.shape[-1] ** (-0.5)
+    q, k, v, grad = _disjoint_points(q, k, v, grad)
+    return _mha_dense(
+        q,
+        k,
+        v,
+        grad,
+        alibi_slopes,
+        p_dropout,
+        softmax_scale,
+        is_causal,
+        window_size_left,
+        window_size_right,
+        softcap,
+        False,
+        True,
+        replay=(needs, philox_args),
+    )
+
+
+def _dense_vjp(params, needs):
+    m, n, d = params.seqlen_q, params.seqlen_k, params.d
+    active, grads = _bind_flash(params, needs)
+    if not m or not n:
+        return grads
+    bm = 32 if d <= 64 else 16
+    bn = 16
+    even = is_even_mn(m, n, bm, bn, params.window_size_left, params.window_size_right)
+    grid = (triton.cdiv(m, bm), params.b * params.h)
+    vtc.autodiff(
+        flash_fwd_kernel.jit_function,
+        fast_math=True,
+        strong_zero=True,
+        zeroed_grad_args=active,
+    )[grid](
+        *params.args(),
+        IS_EVEN_MN=even,
+        PRE_LOAD_V=False,
+        BLOCK_M=bm,
+        BLOCK_N=bn,
+        BLOCK_K=triton.next_power_of_2(d),
+        num_warps=4,
+        num_stages=1,
+        REPLAY_Q=m,
+        REPLAY_K=n,
+    )
+    return grads
+
+
+def _mha_dense(
+    q,
+    k,
+    v,
+    out,
+    alibi_slopes,
+    p_dropout,
+    softmax_scale,
+    is_causal,
+    window_size_left,
+    window_size_right,
+    softcap,
+    return_softmax,
+    disable_splitkv=False,
+    replay=None,
+):
     CHECK_DEVICE(q), CHECK_DEVICE(k), CHECK_DEVICE(v)
     q_dtype = q.dtype
     q_device = q.device
@@ -1001,7 +1150,8 @@ def mha_fwd(
     is_local = window_size_left >= 0 and window_size_right >= 0
 
     seqlenq_ngroups_swapped = (
-        seqlen_q == 1
+        replay is None
+        and seqlen_q == 1
         and alibi_slopes is None
         and num_heads > num_heads_k
         and window_size_left < 0
@@ -1059,11 +1209,14 @@ def mha_fwd(
         # Set dropout params
         if p_dropout > 0:
             is_dropout = True
-            increment = batch_size * num_heads * 32
-            philox_seed, philox_offset = philox_backend_seed_offset(increment)
-            philox_args = torch.tensor(
-                [philox_seed, philox_offset], dtype=torch.int64, device=q_device
-            )
+            if replay is not None:
+                philox_args = replay[1]
+            else:
+                increment = batch_size * num_heads * 32
+                philox_seed, philox_offset = philox_backend_seed_offset(increment)
+                philox_args = torch.tensor(
+                    [philox_seed, philox_offset], dtype=torch.int64, device=q_device
+                )
         else:
             is_dropout = False
             philox_args = torch.empty((2,), dtype=torch.int64, device=q_device)
@@ -1270,6 +1423,9 @@ def mha_fwd(
             0,  # block_size,
             0,  # k_page_stride,
         )
+
+        if replay is not None:
+            return _dense_vjp(params, replay[0])
 
         # Move TxD to last dims for correct stride in Triton tt.load
         if flag_gems.vendor_name == "iluvatar":

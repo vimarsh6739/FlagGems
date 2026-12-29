@@ -280,6 +280,13 @@ def keep(cfg, must_keep=None):
 
 
 def prune_fwd_configs(configs, nargs, **kwargs):
+    # For rounded head widths of 256 all original tiles can exceed
+    # the per-block shared memory limit. Keep the full original search.
+    if nargs["d"] > 128:
+        configs = [
+            *configs,
+            triton.Config(dict(BLOCK_M=16, BLOCK_N=16), num_warps=4, num_stages=1),
+        ]
     is_dropout = nargs["is_dropout"]
     if is_dropout:
         return list(
@@ -390,12 +397,18 @@ def flash_fwd_kernel(
     BLOCK_K: tl.constexpr,
     num_warps: tl.constexpr,
     num_stages: tl.constexpr,
+    REPLAY_Q: tl.constexpr = None,
+    REPLAY_K: tl.constexpr = None,
 ):
+    # Keep the tuned primal polymorphic in sequence length. The
+    # combined reverse needs explicit bounds for its internal scratch.
+    if REPLAY_Q is not None:
+        seqlen_q = REPLAY_Q
+        seqlen_k = REPLAY_K
     m_block = tl.program_id(0)
     bh = tl.program_id(1)
     hid = bh % h
     bid = bh // h
-    num_m_blocks = tl.cdiv(seqlen_q, BLOCK_M)
 
     # We draw a minimum covering frame on the attention map that this CTA is assigned to process.
     # The frame edges are rounded to multiples of BLOCK_M and BLOCK_N for rows and columns respectively.
@@ -409,7 +422,9 @@ def flash_fwd_kernel(
 
     col_max = seqlen_k
     if is_causal or is_local:
-        col_max += (m_block - num_m_blocks + 1) * BLOCK_M
+        # Align the causal diagonal with the true sequence length.
+        # Rounding Q up to a block boundary can drop valid keys.
+        col_max += (m_block + 1) * BLOCK_M - seqlen_q
         if is_local:
             col_max += window_size_right
         col_max = min(seqlen_k, col_max)
@@ -452,7 +467,7 @@ def flash_fwd_kernel(
     if IS_EVEN_MN & d == BLOCK_K:
         Q = tl.load(q_ptr + q_off, cache_modifier=".cg")
     else:
-        Q = tl.load(q_ptr + q_off, mask=qmask, cache_modifier=".cg")
+        Q = tl.load(q_ptr + q_off, mask=qmask, other=0.0, cache_modifier=".cg")
 
     if return_softmax:
         p_ptr += (
@@ -471,14 +486,14 @@ def flash_fwd_kernel(
     h_hk_ratio = h // hk
     k_ptr += bid * k_batch_stride
     k_ptr += (hid // h_hk_ratio) * k_head_stride
-    v_ptr += bid * k_batch_stride
-    v_ptr += (hid // h_hk_ratio) * k_head_stride
+    v_ptr += bid * v_batch_stride
+    v_ptr += (hid // h_hk_ratio) * v_head_stride
 
     k_offset = (
         tl.arange(0, BLOCK_N)[None, :] * k_row_stride + tl.arange(0, BLOCK_K)[:, None]
     )
     v_offset = (
-        tl.arange(0, BLOCK_N)[:, None] * k_row_stride + tl.arange(0, BLOCK_K)[None, :]
+        tl.arange(0, BLOCK_N)[:, None] * v_row_stride + tl.arange(0, BLOCK_K)[None, :]
     )
 
     p_bk0 = k_ptr + k_offset
@@ -486,7 +501,10 @@ def flash_fwd_kernel(
 
     if is_causal | is_local | (not IS_EVEN_MN):
         # Cut short masking cols if there's not enough cols out there
-        masking_cols = min(col_max - col_min, masking_cols)
+        if REPLAY_K is not None:
+            masking_cols = tl.minimum(col_max - col_min, masking_cols)
+        else:
+            masking_cols = min(col_max - col_min, masking_cols)
         for col_shift in tl.range(0, masking_cols, step=BLOCK_N):
             col_start = col_max - col_shift - BLOCK_N
             col_start = tl.multiple_of(col_start, BLOCK_N)
@@ -494,25 +512,34 @@ def flash_fwd_kernel(
             if IS_EVEN_MN & d == BLOCK_K:
                 K = tl.load(p_bk0 + off, cache_modifier=".cg")
                 if PRE_LOAD_V:
-                    V = tl.load(p_bv0 + off, cache_modifier=".cg")
+                    V = tl.load(p_bv0 + col_start * v_row_stride, cache_modifier=".cg")
             elif d == BLOCK_K:
                 col_idx = col_start + tl.arange(0, BLOCK_N)
                 kvmask = col_idx < seqlen_k
-                K = tl.load(p_bk0 + off, mask=kvmask[None, :], cache_modifier=".cg")
+                K = tl.load(
+                    p_bk0 + off, mask=kvmask[None, :], other=0.0, cache_modifier=".cg"
+                )
                 if PRE_LOAD_V:
-                    V = tl.load(p_bv0 + off, mask=kvmask[:, None], cache_modifier=".cg")
+                    V = tl.load(
+                        p_bv0 + col_start * v_row_stride,
+                        mask=kvmask[:, None],
+                        other=0.0,
+                        cache_modifier=".cg",
+                    )
             else:
                 col_idx = col_start + tl.arange(0, BLOCK_N)
                 kvmask = col_idx < seqlen_k
                 K = tl.load(
                     p_bk0 + off,
                     mask=kvmask[None, :] & dmask[:, None],
+                    other=0.0,
                     cache_modifier=".cg",
                 )
                 if PRE_LOAD_V:
                     V = tl.load(
-                        p_bv0 + off,
+                        p_bv0 + col_start * v_row_stride,
                         mask=kvmask[:, None] & dmask[None, :],
+                        other=0.0,
                         cache_modifier=".cg",
                     )
             S = tl.dot(Q, K, allow_tf32=False)
@@ -578,7 +605,9 @@ def flash_fwd_kernel(
                     else:
                         kvmask = col_idx < seqlen_k
                         tl.store(
-                            p_bp0 + col_start, P_drop, mask=qmask & kvmask[None, :]
+                            p_bp0 + col_start,
+                            P_drop,
+                            mask=(row_idx[:, None] < seqlen_q) & kvmask[None, :],
                         )
 
                 P = apply_dropout(
@@ -599,34 +628,47 @@ def flash_fwd_kernel(
                 )
 
             if not PRE_LOAD_V:
-                off = col_start * k_row_stride
                 if IS_EVEN_MN & d == BLOCK_K:
-                    V = tl.load(p_bv0 + off, cache_modifier=".cg")
+                    V = tl.load(p_bv0 + col_start * v_row_stride, cache_modifier=".cg")
                 elif d == BLOCK_K:
                     kvmask = col_idx < seqlen_k
-                    V = tl.load(p_bv0 + off, mask=kvmask[:, None], cache_modifier=".cg")
+                    V = tl.load(
+                        p_bv0 + col_start * v_row_stride,
+                        mask=kvmask[:, None],
+                        other=0.0,
+                        cache_modifier=".cg",
+                    )
                 else:
                     kvmask = col_idx < seqlen_k
                     V = tl.load(
-                        p_bv0 + off,
+                        p_bv0 + col_start * v_row_stride,
                         mask=kvmask[:, None] & dmask[None, :],
+                        other=0.0,
                         cache_modifier=".cg",
                     )
             acc_ = tl.dot(P, V, acc_, allow_tf32=False)
 
-    for col_start in tl.range(
-        col_min, col_max - masking_cols, step=BLOCK_N, num_stages=num_stages
-    ):
-        col_start = tl.multiple_of(col_start, BLOCK_N)
+    cols = col_max - masking_cols - col_min
+    if REPLAY_K is not None and (is_causal or is_local):
+        cols = tl.minimum(cols, tl.cdiv(REPLAY_K, BLOCK_N) * BLOCK_N)
+    for delta in tl.range(0, cols, step=BLOCK_N, num_stages=num_stages):
+        col_start = tl.multiple_of(col_min + delta, BLOCK_N)
         off = col_start * k_row_stride
         if d == BLOCK_K:
             K = tl.load(p_bk0 + off, cache_modifier=".cg")
             if PRE_LOAD_V:
-                V = tl.load(p_bv0 + off, cache_modifier=".cg")
+                V = tl.load(p_bv0 + col_start * v_row_stride, cache_modifier=".cg")
         else:
-            K = tl.load(p_bk0 + off, mask=dmask[:, None], cache_modifier=".cg")
+            K = tl.load(
+                p_bk0 + off, mask=dmask[:, None], other=0.0, cache_modifier=".cg"
+            )
             if PRE_LOAD_V:
-                V = tl.load(p_bv0 + off, mask=dmask[None, :], cache_modifier=".cg")
+                V = tl.load(
+                    p_bv0 + col_start * v_row_stride,
+                    mask=dmask[None, :],
+                    other=0.0,
+                    cache_modifier=".cg",
+                )
 
         S = tl.dot(Q, K)
         S = apply_softcap(S, softcap, is_softcap)
@@ -688,7 +730,11 @@ def flash_fwd_kernel(
                     tl.store(p_bp0 + col_start, P_drop)
                 else:
                     kvmask = col_idx < seqlen_k
-                    tl.store(p_bp0 + col_start, P_drop, mask=qmask & kvmask[None, :])
+                    tl.store(
+                        p_bp0 + col_start,
+                        P_drop,
+                        mask=(row_idx[:, None] < seqlen_q) & kvmask[None, :],
+                    )
 
             P = apply_dropout(
                 P,
@@ -708,11 +754,15 @@ def flash_fwd_kernel(
             )
 
         if not PRE_LOAD_V:
-            off = col_start * k_row_stride
             if d == BLOCK_K:
-                V = tl.load(p_bv0 + off, cache_modifier=".cg")
+                V = tl.load(p_bv0 + col_start * v_row_stride, cache_modifier=".cg")
             else:
-                V = tl.load(p_bv0 + off, mask=dmask[None, :], cache_modifier=".cg")
+                V = tl.load(
+                    p_bv0 + col_start * v_row_stride,
+                    mask=dmask[None, :],
+                    other=0.0,
+                    cache_modifier=".cg",
+                )
         acc_ = tl.dot(P, V, acc_)
 
     # LSE

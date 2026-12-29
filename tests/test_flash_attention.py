@@ -1334,3 +1334,116 @@ if vendor_name == "enflame":
         test_ascend_dense_forward_backward,
     ):
         _test_fn.pytestmark.insert(0, _enflame_flash_attention_mark)
+
+
+@pytest.mark.flash_attention_forward
+@pytest.mark.parametrize(
+    "mode,needs",
+    [
+        ("dropout", (True, True, True)),
+        ("local", (False, True, False)),
+        ("cap", (True, False, True)),
+        ("alibi", (True, True, True)),
+        ("alias", (True, True, True)),
+        ("gqa", (True, True, True)),
+        ("strided", (True, True, True)),
+        ("causal", (True, True, True)),
+        ("padded", (True, True, True)),
+        ("wide", (True, True, True)),
+    ],
+)
+def test_vtc_mha(mode, needs):
+    torch.manual_seed(45)
+    m, n = (65, 65) if mode == "causal" else (33, 37)
+    if mode == "gqa":
+        m = 1
+    hk = 1 if mode in ("causal", "gqa") else 2
+    d = 96 if mode == "padded" else 256 if mode == "wide" else 32
+    dtype = torch.bfloat16 if mode == "causal" else torch.float16
+
+    def point(m, h):
+        return (torch.randn(1, m, h, d, device=device) * 0.25).to(dtype)
+
+    q, k, v = point(m, 2), point(n, hk), point(n, hk)
+    if mode == "strided":
+        v = point(2 * n, hk)[:, ::2]
+    if mode == "alias":
+        v = k
+    dy = torch.randn_like(q)
+    before = [a.clone() for a in (q, k, v, dy)]
+    slopes = torch.tensor([0.05, -0.01], device=device) if mode == "alibi" else None
+    p = 0.25 if mode == "dropout" else 0.0
+    causal = mode == "causal"
+    left, right = (4, 5) if mode == "local" else (-1, -1)
+    cap = 1.25 if mode == "cap" else 0.0
+    scale = d**-0.5
+    y, _, _, _, lse, state, _, bits = flash_api.mha_fwd(
+        q,
+        k,
+        v,
+        None,
+        slopes,
+        p,
+        scale,
+        causal,
+        left,
+        right,
+        cap,
+        p > 0,
+        disable_splitkv=True,
+    )
+    a, b, c = [x.cpu().double().clone().requires_grad_() for x in (q, k, v)]
+    idx = torch.arange(n)[None, :] - torch.arange(m)[:, None] - (n - m)
+    logits = (
+        a.transpose(1, 2)
+        @ b.repeat_interleave(2 // hk, dim=2).transpose(1, 2).transpose(2, 3)
+    ) * scale
+    if cap:
+        logits = torch.tanh(logits / cap) * cap
+    if slopes is not None:
+        logits = logits - slopes.cpu().double()[:, None, None] * idx.abs()
+    if left >= 0:
+        logits = logits.masked_fill((idx < -left) | (idx > right), -float("inf"))
+    if causal:
+        logits = logits.masked_fill(idx > 0, -float("inf"))
+    prob = logits.softmax(-1)
+    if p:
+        prob = prob.masked_fill(torch.signbit(bits[..., :m, :n].cpu()), 0.0) / (1 - p)
+    target = (prob @ c.repeat_interleave(2 // hk, dim=2).transpose(1, 2)).transpose(
+        1, 2
+    )
+    expected = torch.autograd.grad(target, (a, b, c), dy.cpu().double())
+
+    def compare(got, want):
+        error = (got.cpu().double() - want.detach()).abs()
+        l2, peak = (0.008, 0.016) if dtype == torch.bfloat16 else (0.002, 0.005)
+        assert error.norm() <= l2 * want.norm()
+        assert error.max() <= peak * want.abs().max()
+
+    compare(y, target)
+    compare(lse, logits.logsumexp(-1))
+    for seed in (dy, torch.zeros_like(dy), dy):
+        actual = flash_api.mha_vjp(
+            q,
+            k,
+            v,
+            seed,
+            softmax_scale=scale,
+            is_causal=causal,
+            window_size_left=left,
+            window_size_right=right,
+            alibi_slopes=slopes,
+            softcap=cap,
+            p_dropout=p,
+            philox_args=state,
+            needs=needs,
+        )
+        for active, x, ref in zip(needs, actual, expected):
+            if not active:
+                assert x is None
+            elif seed is dy:
+                compare(x, ref)
+            else:
+                assert torch.count_nonzero(x) == 0
+    for x, original in zip((q, k, v, dy), before):
+        assert torch.equal(x, original)
