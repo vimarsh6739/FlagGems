@@ -232,7 +232,8 @@ def test_linalg_cross_backward_reused_graph_unaligned_gradient(dtype):
 
 @pytest.mark.linalg_cross_backward
 @pytest.mark.parametrize(
-    "shape1,shape2,dim,is_complex", [((263, 3), (263, 3), -1, False)]
+    "shape1,shape2,dim,is_complex",
+    [((263, 3), (263, 3), -1, False), ((3, 263), (3, 263), 0, False)],
 )
 @pytest.mark.parametrize("needs", [(True, True), (True, False), (False, True)])
 def test_linalg_cross_vtc(shape1, shape2, dim, is_complex, needs):
