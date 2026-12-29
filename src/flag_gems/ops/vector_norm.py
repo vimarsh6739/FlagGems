@@ -143,7 +143,7 @@ def max_norm_kernel_1(X, Mid, M, BLOCK_SIZE: tl.constexpr):
     else:
         acc_dtype = tl.float32
     x = tl.load(X, mask=mask, other=0.0).to(acc_dtype)
-    mid = tl.max(tl.abs(x))
+    mid = tl.max(_norm_abs(x))
     tl.store(Mid, mid)
 
 
@@ -779,13 +779,21 @@ def _norm_rows_vjp(x, y, grad, p, rows, n):
 
 
 def _norm_full_vjp(x, y, grad, p):
-    available = {2: (l2_norm_kernel_1, l2_norm_kernel_2)}
+    available = {
+        2: (l2_norm_kernel_1, l2_norm_kernel_2),
+        float("inf"): (max_norm_kernel_1, max_norm_kernel_2),
+    }
     if p not in available:
         raise NotImplementedError(f"No full VTC norm for order {p}")
     first, last = available[p]
     n = x.numel()
     block = triton.next_power_of_2(math.ceil(math.sqrt(n)))
-
+    if p in (float("inf"), -float("inf")):
+        # A nested maximum splits a tie between partials before the
+        # elements. Use one tile to give all tied elements equal weight.
+        block = triton.next_power_of_2(n)
+        if block > 65536:
+            raise NotImplementedError("VTC extrema need one tile for equal ties")
     groups = triton.cdiv(n, block)
     final_width = triton.next_power_of_2(groups)
     dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
