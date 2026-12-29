@@ -652,7 +652,7 @@ def nll_unreduced_vjp(grad, inp, target, weight=None, ignore_index=-100):
     The other ABI writes an atomic buffer and elects a final program.
     That separate synchronization contract is outside this VJP.
     """
-    if inp.ndim not in (1, 2) or grad.shape != target.shape:
+    if inp.ndim not in (1, 2, 4) or grad.shape != target.shape:
         raise ValueError("Expected a matching unreduced NLL target and seed")
     x = copy_tensor(inp)
     dx = torch.zeros_like(x)
@@ -663,8 +663,12 @@ def nll_unreduced_vjp(grad, inp, target, weight=None, ignore_index=-100):
     g = copy_tensor(grad.resolve_neg())
     block = 128
     n = 1 if x.ndim == 1 else x.shape[0]
-    fn = nll_loss_forward_kernel.jit_function
-    sizes = (n, x.shape[-1])
+    if x.ndim == 4:
+        fn = nll_loss2d_forward_kernel.jit_function
+        sizes = (n, x.shape[1], math.prod(x.shape[2:]))
+    else:
+        fn = nll_loss_forward_kernel.jit_function
+        sizes = (n, x.shape[-1])
     grid = (triton.cdiv(target.numel(), block),)
     reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("inp_ptr",))
     with torch_device_fn.device(inp.device):

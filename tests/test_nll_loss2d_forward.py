@@ -90,3 +90,31 @@ def test_nll_loss2d_forward(shape, dtype, ignore_index, reduction, weight):
     )
 
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=shape[dim])
+
+
+@pytest.mark.nll_loss2d_forward
+@pytest.mark.parametrize("weighted", [True, False])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_unreduced_vtc(weighted, dtype):
+    from flag_gems.ops.nllloss import nll_loss2d_forward, nll_unreduced_vjp
+
+    shape = (3, 19, 7, 13)
+    x = torch.randn(shape, device=flag_gems.device, dtype=dtype)
+    target = torch.randint(shape[1], (shape[0], *shape[2:]), device=x.device)
+    target.view(-1)[::7] = -100
+    w = torch.rand(shape[1], device=x.device, dtype=dtype) if weighted else None
+    y, _ = nll_loss2d_forward(x, target, w, 0, -100)
+    ref = x.cpu().double().requires_grad_()
+    expected = torch.nn.functional.nll_loss(
+        ref, target.cpu(), w.cpu().double() if weighted else None, reduction="none"
+    )
+    torch.testing.assert_close(y.cpu(), expected.to(dtype))
+    grad = torch.randn((*y.shape, 2), device=x.device, dtype=dtype)[..., 0]
+    before = grad.clone()
+    for seed in (grad, torch.zeros_like(grad), grad):
+        dx = nll_unreduced_vjp(seed, x, target, w, -100)
+        (want,) = torch.autograd.grad(
+            expected, ref, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(dx.cpu(), want.to(dtype))
+    assert torch.equal(grad, before) and torch.equal(x.cpu().double(), ref)
