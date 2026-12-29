@@ -50,3 +50,17 @@ def test_threshold_backward(shape, dtype):
     res_in_grad = flag_gems.threshold_backward(res_grad, res_inp, threshold)
 
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.threshold_backward
+def test_threshold_repeat_broadcast():
+    x = torch.tensor([-1.0, 0.25, 1.0], device=flag_gems.device)
+    seed = torch.randn(3, 5, device=x.device).t()
+    before = seed.clone()
+    for dy in (seed, torch.zeros_like(seed), seed):
+        ref = x.expand_as(dy).cpu().double().requires_grad_()
+        y = torch.nn.functional.threshold(ref, 0.25, -3.0)
+        (dx,) = torch.autograd.grad(y, ref, dy.cpu().double())
+        actual = flag_gems.threshold_backward(dy, x, 0.25)
+        torch.testing.assert_close(actual.cpu().double(), dx, atol=0, rtol=0)
+        assert torch.equal(seed, before)

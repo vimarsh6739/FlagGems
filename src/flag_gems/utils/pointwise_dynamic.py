@@ -878,6 +878,7 @@ class WrapperGenerator:
 
         for i in range(schema.num_output_tensors()):
             params.append(f"{self.output_name(i)}: Union[torch.Tensor, StridedBuffer]")
+        params.append("_entry=None")
         code.writeline(f"def {self.name}({_cs(params)}): ")
 
     def gen_docstring(self, code: IndentedBuffer):
@@ -1020,7 +1021,8 @@ class WrapperGenerator:
 
         code.writeline("with torch_device_fn.device(in0.device.index):")
         with code.indent():
-            code.writeline(f"{self.jit_fn_name}[grid](")
+            code.writeline(f"entry = {self.jit_fn_name} if _entry is None else _entry")
+            code.writeline("entry[grid](")
             with code.indent():
                 params = []
                 # NOTE: WRAP
@@ -1080,7 +1082,8 @@ class WrapperGenerator:
 
         code.writeline("with torch_device_fn.device(in0.device.index):")
         with code.indent():
-            code.writeline(f"{self.jit_fn_name}[grid](")
+            code.writeline(f"entry = {self.jit_fn_name} if _entry is None else _entry")
+            code.writeline("entry[grid](")
             with code.indent():
                 params = []
                 # NOTE: WRAP
@@ -1956,7 +1959,7 @@ class PointwiseDynamicFunction:
         accepted, so different token counts reuse the same materialization.
         """
 
-        key = f"{ndim}_{self.config.prefer_block_pointer}"
+        key = f"{ndim}_{self.config.prefer_block_pointer}_{self.config.balance_grid}"
         if key not in self._materialization_cache:
             self.instantiate(ndim)
         return self._materialization_cache[key]

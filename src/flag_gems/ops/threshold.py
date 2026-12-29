@@ -18,6 +18,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -28,12 +29,6 @@ def threshold_kernel(self, threshold, value):
     return tl.where(self > threshold, self, value)
 
 
-@pointwise_dynamic(is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def threshold_backward_kernel(grad_output, self, threshold):
-    return tl.where(self > threshold, grad_output, 0)
-
-
 def threshold(self, threshold, value):
     logger.debug("GEMS THRESHOLD")
     output = threshold_kernel(self, threshold, value)
@@ -42,8 +37,9 @@ def threshold(self, threshold, value):
 
 def threshold_backward(grad_output, self, threshold):
     logger.debug("GEMS THRESHOLD_BACKWARD")
-    grad_input = threshold_backward_kernel(grad_output, self, threshold)
-    return grad_input
+    # The replacement value is constant. Only the predicate affects the VJP.
+    (dx,) = pointwise_vjp(threshold_kernel, grad_output, self, threshold, 0)
+    return dx
 
 
 def threshold_backward_(grad_output, self, threshold):
