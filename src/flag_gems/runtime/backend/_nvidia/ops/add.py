@@ -17,6 +17,9 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
+
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -68,3 +71,31 @@ def add(x: torch.Tensor, y: torch.Tensor):
     # We return a handle to z but, since `torch_device_fn.synchronize()` hasn't been called, the kernel is still
     # running asynchronously at this point.
     return output
+
+
+def add_vjp(grad, needs=(True, True)):
+    """Differentiate the contiguous, same-dtype CUDA vector addition.
+
+    The Jacobian is independent of both inputs. As in the original add
+    backward, the upstream cotangent supplies all needed metadata.
+    """
+    seed = grad.resolve_neg().contiguous()
+    grads = tuple(torch.zeros_like(seed) if use else None for use in needs)
+    active = tuple(name for name, use in zip(("x_ptr", "y_ptr"), needs) if use)
+    if active and seed.numel():
+
+        def binding(dx):
+            point = torch.zeros_like(seed)
+            return vtc.Duplicated(point, dx) if dx is not None else vtc.Const(point)
+
+        with torch_device_fn.device(seed.device):
+            vtc.autodiff(add_kernel, fast_math=True, zeroed_grad_args=active)[
+                (triton.cdiv(seed.numel(), 1024),)
+            ](
+                binding(grads[0]),
+                binding(grads[1]),
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                seed.numel(),
+                BLOCK_SIZE=1024,
+            )
+    return grads

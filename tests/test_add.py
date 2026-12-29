@@ -689,3 +689,30 @@ def test_add_vtc_complex_storage(dtype):
     torch.testing.assert_close(
         torch.autograd.grad(out, (x, y), seed), torch.autograd.grad(gold, (x, y), seed)
     )
+
+
+@pytest.mark.add
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="NVIDIA specialization")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("needs", [(True, True), (False, True), (True, False)])
+def test_vtc_nvidia_add(dtype, needs):
+    from flag_gems.runtime.backend._nvidia.ops.add import add, add_vjp
+
+    torch.manual_seed(433)
+    x, y = [torch.randn(3257, device=flag_gems.device, dtype=dtype) for _ in range(2)]
+    g = torch.randn(x.numel() * 2, device=x.device, dtype=dtype)[::2]
+    before = [v.clone() for v in (x, y, g)]
+    a, b = [v.cpu().double().requires_grad_() for v in (x, y)]
+    target = a + b
+    assert torch.equal(add(x, y).cpu(), target.to(dtype))
+    for seed in (g, torch.zeros_like(g), g):
+        actual = add_vjp(seed, needs)
+        expected = torch.autograd.grad(
+            target, (a, b), seed.cpu().double(), retain_graph=True
+        )
+        for on, got, want in zip(needs, actual, expected):
+            if on:
+                assert torch.equal(got.cpu().double(), want)
+            else:
+                assert got is None
+    assert all(torch.equal(v, w) for v, w in zip((x, y, g), before))
