@@ -482,7 +482,9 @@ def test_higher_order_index_uses_compact_derivative_loop(dtype, order, strided):
 
 
 @pytest.mark.polygamma_backward
-@pytest.mark.parametrize("order,layout", [(0, "small"), (0, "tuned"), (0, "pointwise")])
+@pytest.mark.parametrize(
+    "order,layout", [(0, "small"), (0, "tuned"), (0, "pointwise"), (1, "small")]
+)
 def test_vtc_polygamma(order, layout):
     count = 65611 if layout == "tuned" else 257
     x = torch.linspace(0.25, 8.0, count, device=flag_gems.device)

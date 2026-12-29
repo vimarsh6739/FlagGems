@@ -207,13 +207,12 @@ def make_polygamma_plan(x, n):
 
 _pow = tl_extra_shim.pow
 logger = logging.getLogger(__name__)
-if hasattr(tl_extra_shim, "fast_dividef"):
-    _fast_dividef = tl_extra_shim.fast_dividef
-else:
 
-    @triton.jit
-    def _fast_dividef(a, b):
-        return a / b
+
+# The existing portable division also supports reverse mode.
+@triton.jit
+def _fast_dividef(a, b):
+    return a / b
 
 
 _SMALL_N_THRESHOLD = 65536
@@ -550,6 +549,12 @@ def _reverse_spec(x, order, inplace):
             block = _SMALL_BLOCK if x.numel() <= _SMALL_N_THRESHOLD else 1024
             return digamma_kernel_small, dict(BLOCK=block, num_warps=8), ()
         return digamma_kernel, "auto", ()
+    if order == 1:
+        if not _raw_ok(x, None):
+            return None
+        if inplace or x.numel() <= _SMALL_N_THRESHOLD:
+            block = _SMALL_BLOCK if x.numel() <= _SMALL_N_THRESHOLD else 1024
+            return trigamma_kernel_small, dict(BLOCK=block, num_warps=8), ()
     return None
 
 
