@@ -18,8 +18,11 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops.erfinv_ import erfinv_func
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc import pack_operand
 
 logger = logging.getLogger(__name__)
 
@@ -65,18 +68,12 @@ def _special_erfinv_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr)
     p = tl.where(use_low, pl, ph)
     res = p * xf
 
-    nan_vec = tl.full([BLOCK_SIZE], float("nan"), dtype=tl.float32)
-    inf_vec = tl.full([BLOCK_SIZE], float("inf"), dtype=tl.float32)
-
-    mask_nan = xf != xf
-    mask_oob = absx > 1.0
-    mask_pos1 = xf == 1.0
-    mask_neg1 = xf == -1.0
-
-    res = tl.where(mask_nan, nan_vec, res)
-    res = tl.where(mask_oob, nan_vec, res)
-    res = tl.where(mask_pos1, inf_vec, res)
-    res = tl.where(mask_neg1, -inf_vec, res)
+    # The original branch returned constants for the singular
+    # endpoints and invalid arguments. Keep the log singularity
+    # active, with exactly the same signed infinities and NaNs.
+    inside = absx < 1.0
+    z = tl.where(inside, 0.0, xf)
+    res = tl.where(inside, res, -z * tl.log(1.0 - z * z))
 
     y = res.to(x.dtype)
     tl.store(out_ptr + offsets, y, mask=mask)
@@ -100,18 +97,49 @@ def _launch_special_erfinv_kernel(x: torch.Tensor, out: torch.Tensor):
     )
 
 
-def special_erfinv(x: torch.Tensor):
-    """Special erfinv function"""
-    logger.debug("GEMS SPECIAL_ERFINV")
-    x_in = x
-    if not x_in.is_contiguous():
-        x_in = x_in.contiguous()
-    out = torch.empty_like(x_in)
-    _launch_special_erfinv_kernel(x_in, out)
-    # Match original shape/strides of input if needed
-    if out.shape != x.shape or out.stride() != x.stride():
-        out = out.reshape(x.shape).as_strided(x.size(), x.stride())
+def _forward(x):
+    point = pack_operand(x)
+    out = torch.empty_like(point)
+    if point.numel():
+        _launch_special_erfinv_kernel(point, out)
     return out
+
+
+class _SpecialErfinv(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return _forward(x)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (x,) = ctx.saved_tensors
+        point = pack_operand(x)
+        dx = torch.zeros_like(point)
+        if point.numel():
+            g = pack_operand(grad)
+            with torch_device_fn.device(x.device):
+                rev = vtc.autodiff(
+                    _special_erfinv_kernel,
+                    fast_math=True,
+                    strong_zero=True,
+                    zeroed_grad_args=("x_ptr",),
+                )
+                rev[(triton.cdiv(x.numel(), 1024),)](
+                    vtc.Duplicated(point, dx),
+                    vtc.DuplicatedNoNeed.from_seed(g),
+                    x.numel(),
+                    1024,
+                )
+        return dx
+
+
+def special_erfinv(x: torch.Tensor):
+    """Differentiate the polynomial kernel used by this overload."""
+    logger.debug("GEMS SPECIAL_ERFINV")
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _SpecialErfinv.apply(x)
+    return _forward(x)
 
 
 def special_erfinv_out(x: torch.Tensor, out: torch.Tensor):

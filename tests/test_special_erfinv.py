@@ -73,3 +73,41 @@ def test_special_erfinv_(shape, dtype):
 
     assert res_out is act_x
     utils.gems_assert_close(act_x, ref_out, dtype)
+
+
+@pytest.mark.special_erfinv
+@pytest.mark.parametrize("strided", [False, True])
+def test_vtc_special_erfinv(strided):
+    x = torch.linspace(-0.95, 0.95, 259, device=flag_gems.device).reshape(7, 37)
+    if strided:
+        x = x.t()
+    x.requires_grad_()
+    original = x.detach().clone()
+    r = x.detach().cpu().double().requires_grad_()
+    y = flag_gems.special_erfinv(x)
+    z = torch.erfinv(r)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=3e-6, atol=1e-6)
+    g = torch.sin(x.detach() * 3.0) - 0.25
+    for seed in (g, torch.zeros_like(g), -g, g):
+        before = seed.clone()
+        (got,) = torch.autograd.grad(y, x, seed, retain_graph=True)
+        (want,) = torch.autograd.grad(z, r, seed.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(got.cpu(), want.float(), rtol=3e-6, atol=2e-6)
+        assert torch.equal(seed, before)
+        assert torch.equal(x, original)
+
+
+@pytest.mark.special_erfinv
+def test_vtc_special_erfinv_endpoints():
+    x = torch.tensor(
+        [-2.0, -1.0, 0.0, 1.0, 2.0, float("nan")],
+        device=flag_gems.device,
+        requires_grad=True,
+    )
+    r = x.detach().cpu().double().requires_grad_()
+    y = flag_gems.special_erfinv(x)
+    z = torch.erfinv(r)
+    torch.testing.assert_close(y.cpu(), z.float(), equal_nan=True)
+    (got,) = torch.autograd.grad(y.sum(), x)
+    (want,) = torch.autograd.grad(z.sum(), r)
+    torch.testing.assert_close(got.cpu(), want.float(), equal_nan=True)
