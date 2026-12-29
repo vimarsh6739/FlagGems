@@ -554,3 +554,24 @@ def test_vtc_ldexp(dtype, integer):
             torch.testing.assert_close(a.cpu(), b.to(dtype), rtol=tol, atol=tol)
         assert torch.equal(seed, before)
         assert torch.equal(x, original)
+
+
+@pytest.mark.ldexp
+@pytest.mark.parametrize("dtype", [torch.complex64])
+def test_vtc_complex_ldexp(dtype):
+    x = torch.randn(137, device=flag_gems.device, dtype=dtype, requires_grad=True)
+    y = torch.randn_like(x.real)
+    r = x.detach().cpu().to(torch.complex128).requires_grad_()
+    val = flag_gems.ldexp(x, y)
+    ref = torch.ldexp(r, y.cpu().double())
+    tol = 1e-11 if dtype == torch.complex128 else 3e-6
+    torch.testing.assert_close(val.cpu(), ref.to(dtype), rtol=tol, atol=tol)
+    g = torch.randn_like(val)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        before = seed.clone()
+        (got,) = torch.autograd.grad(val, x, seed, retain_graph=True)
+        (want,) = torch.autograd.grad(
+            ref, r, seed.cpu().to(torch.complex128), retain_graph=True
+        )
+        torch.testing.assert_close(got.cpu(), want.to(dtype), rtol=tol, atol=tol)
+        assert torch.equal(seed, before)

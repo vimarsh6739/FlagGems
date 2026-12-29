@@ -24,7 +24,7 @@ from flag_gems.ops.neg import neg
 from flag_gems.ops.zeros_like import zeros_like
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.type_utils import ELEMENTWISE_TYPE_PROMOTION_KIND, type_promotion
-from flag_gems.utils.vtc import pack_operand, pointwise_vjp
+from flag_gems.utils.vtc import complex_input_vjp, pack_operand, pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -416,6 +416,10 @@ def _backward(grad_output, self, other, needs):
         return _real_vjp(
             ldexp_fp64_func, grad_output, self, other, torch.float64, needs
         )
+    if dtype == torch.complex64:
+        yr, yi = _complex_parts(other, torch.float32)
+        g = complex_input_vjp(ldexp_complex_func, grad_output, yr, yi)
+        return (g if self.is_complex() else g.real), None
     scale = _ldexp_impl(torch.ones_like(self), other)
     grad_self = grad_output * scale
     if other.is_floating_point() and not self.is_complex():
