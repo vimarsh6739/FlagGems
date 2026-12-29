@@ -499,7 +499,7 @@ def test_vtc_bias_free_epilogue():
 
 
 @pytest.mark.cudnn_convolution_relu
-@pytest.mark.parametrize("rank", [1, 2])
+@pytest.mark.parametrize("rank", [1, 2, 3])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
 def test_vtc_fused_conv_relu(rank, dtype):
     torch.manual_seed(42)

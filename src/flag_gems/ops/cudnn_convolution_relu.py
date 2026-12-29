@@ -371,8 +371,8 @@ def conv3d_relu_forward_kernel(
             output_c_offset < out_per_group_c
         )[None, :]
 
-        input_block = tl.load(curr_input_pointer, mask=input_mask)
-        weight_block = tl.load(curr_weight_pointer, mask=weight_mask)
+        input_block = tl.load(curr_input_pointer, mask=input_mask, other=0.0)
+        weight_block = tl.load(curr_weight_pointer, mask=weight_mask, other=0.0)
 
         accum += tl.dot(input_block, weight_block, allow_tf32=False)
 
@@ -380,10 +380,12 @@ def conv3d_relu_forward_kernel(
         None, :
     ]
     mask_bias = (output_c_offset < out_per_group_c)[None, :]
-    bias = tl.load(bias_pointer, mask_bias).to(tl.float32)
+    bias = tl.load(bias_pointer, mask_bias, other=0.0).to(tl.float32)
     accum = accum + bias
     # See conv2d_relu_forward_kernel: single rounding before the clip.
-    accum = tl.maximum(accum, 0.0)
+    # Match the separate ReLU epilogue's closed non-positive
+    # branch so the derivative at an exact zero is zero.
+    accum = tl.where(accum > 0.0, accum, 0.0)
 
     output_pointer += (
         (output_n_stride * in_n_point_value)[:, None]
@@ -597,7 +599,7 @@ def _launch_conv3d_relu(input, weight, bias, stride, padding, dilation, groups):
         triton.cdiv(int(out_c // groups), META["BLOCK_CO"]),
         groups,
     )
-    conv3d_relu_forward_kernel[grid](
+    _, tile = conv3d_relu_forward_kernel[grid](
         input,
         weight,
         bias,
@@ -628,7 +630,7 @@ def _launch_conv3d_relu(input, weight, bias, stride, padding, dilation, groups):
         dilation_width,
         groups=groups,
     )
-    return output
+    return output, conv3d_relu_forward_kernel, tile
 
 
 def _conv_forward(input, weight, bias, stride, padding, dilation, groups, ndim):
@@ -669,8 +671,8 @@ def _conv_forward(input, weight, bias, stride, padding, dilation, groups, ndim):
             dilation,
             groups,
         )
-    return _launch_conv3d_relu(
-        input, weight, flat_bias, stride, padding, dilation, groups
+    return _fused(
+        _launch_conv3d_relu, input, weight, flat_bias, stride, padding, dilation, groups
     )
 
 
