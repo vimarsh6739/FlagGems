@@ -19,53 +19,17 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
+from flag_gems.ops.reflection_pad1d import reflection_pad1d_kernel
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
 
-@triton.jit
-def reflection_pad1d_backward_kernel(
-    grad_output_ptr,
-    grad_input_ptr,
-    B,
-    W_in,
-    pad_left,
-    W_out,
-    BLOCK_W: tl.constexpr,
-):
-    pid_b = tl.program_id(axis=0)
-    pid_w = tl.program_id(axis=1)
-
-    offs_w = pid_w * BLOCK_W + tl.arange(0, BLOCK_W)
-    mask = offs_w < W_in
-
-    base_out = pid_b * W_out
-    base_in = pid_b * W_in
-
-    # Each input element receives the center gradient and, when reflected,
-    # at most one contribution from each padded side.
-    center_out = pad_left + offs_w
-    acc = tl.load(grad_output_ptr + base_out + center_out, mask=mask, other=0.0).to(
-        tl.float32
-    )
-
-    left_mask = mask & (offs_w > 0) & (offs_w <= pad_left)
-    left_out = tl.where(left_mask, pad_left - offs_w, 0)
-    acc += tl.load(grad_output_ptr + base_out + left_out, mask=left_mask, other=0.0).to(
-        tl.float32
-    )
-
-    pad_right = W_out - W_in - pad_left
-    right_start = W_in - pad_right - 1
-    right_mask = mask & (offs_w < W_in - 1) & (offs_w >= right_start)
-    right_out = tl.where(right_mask, pad_left + 2 * (W_in - 1) - offs_w, 0)
-    acc += tl.load(
-        grad_output_ptr + base_out + right_out, mask=right_mask, other=0.0
-    ).to(tl.float32)
-
-    tl.store(grad_input_ptr + base_in + offs_w, acc, mask=mask)
+_reverse = vtc.autodiff(
+    reflection_pad1d_kernel, fast_math=True, zeroed_grad_args=("in_ptr",)
+)
 
 
 def _launch_reflection_pad1d_backward(
@@ -116,12 +80,21 @@ def _launch_reflection_pad1d_backward(
             "padding values must be less than the input width for reflection padding"
         )
 
-    grad_input = torch.empty_like(x)
-    grid = (B, triton.cdiv(W_in, 256))
-    with torch_device_fn.device(x.device):
-        reflection_pad1d_backward_kernel[grid](
-            grad_output, grad_input, B, W_in, pad_left, W_out, BLOCK_W=256
-        )
+    if grad_output.shape != (*leading_shape, W_out):
+        raise ValueError("grad_output shape does not match reflection_pad1d")
+    grad_input = torch.zeros_like(x)
+    grid = (B, triton.cdiv(W_out, 256))
+    if B:
+        with torch_device_fn.device(x.device):
+            _reverse[grid](
+                vtc.Duplicated(x, grad_input),
+                vtc.DuplicatedNoNeed.from_seed(grad_output),
+                B,
+                W_in,
+                pad_left,
+                W_out,
+                BLOCK_W=256,
+            )
     return grad_input
 
 
