@@ -21,10 +21,11 @@ import triton.language as tl
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.vtc import saved_pointwise_vjp
 
 logger = logging.getLogger(__name__)
 exp = tl_extra_shim.exp
-exp2 = tl_extra_shim.exp2
+
 _MATCH_THEAD_FP32 = tl.constexpr(runtime_device.vendor_name == "thead")
 
 
@@ -32,14 +33,14 @@ _MATCH_THEAD_FP32 = tl.constexpr(runtime_device.vendor_name == "thead")
 @triton.jit
 def sigmoid_forward(x):
     if tl.constexpr(x.dtype == tl.float64):
-        result = 1 / (1.0 + exp(-x))
+        result = 1 / (1.0 + tl.exp(-x))
     elif _MATCH_THEAD_FP32 and x.dtype == tl.float32:
         # The T-Head ATen kernel uses expf and round-to-nearest division.
         result = tl.div_rn(1.0, 1.0 + exp(-x))
     else:
         # log2(e), written as a literal for older Triton versions.
         log2e: tl.constexpr = 1.4426950408889634
-        result = 1 / (1 + exp2(-x.to(tl.float32) * log2e))
+        result = 1 / (1 + tl.exp2(-x.to(tl.float32) * log2e))
     return result
 
 
@@ -109,3 +110,8 @@ def sigmoid_(A):
         return _launch_thead_fp32_contiguous(A, A)
     out = sigmoid_forward(A, out0=A)
     return out
+
+
+def sigmoid_primal_vjp(grad_output, x, result):
+    """Differentiate sigmoid_forward given its actual input and saved result."""
+    return saved_pointwise_vjp(sigmoid_forward, grad_output, x, result)

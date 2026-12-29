@@ -122,3 +122,22 @@ def test_thead_sigmoid_fp32_matches_aten(name, transpose):
     if name == "sigmoid_":
         assert actual is x
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.sigmoid
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_sigmoid_primal_vjp(dtype):
+    from flag_gems.ops.sigmoid import sigmoid_primal_vjp
+
+    x = (torch.randn(23, 59, device=flag_gems.device)).to(dtype)
+    seed = torch.randn(59, 23, device=x.device, dtype=dtype).T
+    result = flag_gems.sigmoid(x)
+    saved = [t.clone() for t in (x, result, seed)]
+    ref_x = x.detach().cpu().double().requires_grad_()
+    ref = torch.sigmoid(ref_x)
+    for dy in (seed, torch.zeros_like(seed), seed):
+        (dx,) = torch.autograd.grad(ref, ref_x, dy.cpu().double(), retain_graph=True)
+        got = sigmoid_primal_vjp(dy, x, result)
+        torch.testing.assert_close(got.cpu(), dx.to(dtype))
+    for t, before in zip((x, result, seed), saved):
+        torch.testing.assert_close(t, before, rtol=0, atol=0)
