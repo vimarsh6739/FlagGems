@@ -233,3 +233,33 @@ def test_cartesian_prod_backward_mixed_requires_grad(sizes, needs):
             utils.gems_assert_close(got.grad, ref.grad, torch.float32)
         else:
             assert got.grad is None
+
+
+@pytest.mark.cartesian_prod
+@pytest.mark.parametrize("sizes", [(11, 5, 17), (2, 2, 3, 2, 2, 2, 2, 2)])
+@pytest.mark.parametrize("all_active", [True, False])
+def test_cartesian_prod_vtc(sizes, all_active):
+    inputs = [
+        torch.randn(n, device=flag_gems.device, requires_grad=all_active or i % 2 == 0)
+        for i, n in enumerate(sizes)
+    ]
+    points = [t.detach().cpu().double().requires_grad_(t.requires_grad) for t in inputs]
+    out = flag_gems.cartesian_prod(*inputs)
+    want = torch.cartesian_prod(*points)
+    torch.testing.assert_close(out.cpu(), want.float(), rtol=0, atol=0)
+    seed = torch.randn_like(out)
+    saved = seed.clone()
+    for g in (seed, torch.zeros_like(seed), seed):
+        grads = torch.autograd.grad(
+            out, [x for x in inputs if x.requires_grad], g, retain_graph=True
+        )
+        gold = torch.autograd.grad(
+            want,
+            [x for x in points if x.requires_grad],
+            g.cpu().double(),
+            retain_graph=True,
+        )
+        for dx, ref in zip(grads, gold):
+            torch.testing.assert_close(dx.cpu(), ref.float(), rtol=1e-5, atol=3e-5)
+    assert torch.equal(seed, saved)
+    assert all(torch.equal(x.cpu().double(), p) for x, p in zip(inputs, points))

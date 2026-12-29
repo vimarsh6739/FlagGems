@@ -28,6 +28,9 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
+
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -174,64 +177,6 @@ def _cartesian_prod_fwd_kernel(
     tl.store(out_ptr + off, acc, mask=mask)
 
 
-@triton.jit(do_not_specialize=["M"])
-def _cartesian_prod_bwd_kernel(
-    gout_ptr,
-    M,
-    q0,
-    q1,
-    q2,
-    q3,
-    q4,
-    q5,
-    q6,
-    q7,
-    s0: tl.constexpr,
-    s1: tl.constexpr,
-    s2: tl.constexpr,
-    s3: tl.constexpr,
-    s4: tl.constexpr,
-    s5: tl.constexpr,
-    s6: tl.constexpr,
-    s7: tl.constexpr,
-    pr0: tl.constexpr,
-    pr1: tl.constexpr,
-    pr2: tl.constexpr,
-    pr3: tl.constexpr,
-    pr4: tl.constexpr,
-    pr5: tl.constexpr,
-    pr6: tl.constexpr,
-    pr7: tl.constexpr,
-    N: tl.constexpr,
-    NEEDS: tl.constexpr,
-    WIDE: tl.constexpr,
-    BLOCK_ROWS: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    if WIDE:
-        rows = pid.to(tl.int64) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS).to(tl.int64)
-    else:
-        rows = pid * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
-    row_mask = rows < M
-
-    qs = (q0, q1, q2, q3, q4, q5, q6, q7)
-    sizes = (s0, s1, s2, s3, s4, s5, s6, s7)
-    prs = (pr0, pr1, pr2, pr3, pr4, pr5, pr6, pr7)
-
-    # each output element feeds exactly one input element, so this is a scatter-add
-    for k in tl.static_range(N):
-        if NEEDS[k]:
-            if prs[k] % BLOCK_ROWS == 0:
-                # PR[k] spans whole row blocks: this program writes a single index
-                base = (pid // (prs[k] // BLOCK_ROWS)) % sizes[k]
-                idx = tl.zeros([BLOCK_ROWS], dtype=tl.int32) + base
-            else:
-                idx = (rows // prs[k]) % sizes[k]
-            # accumulate in fp32 (fp64 for fp64) and cast once, like the reference
-            v = tl.load(gout_ptr + tl.where(row_mask, rows * N + k, 0))
-            tl.atomic_add(qs[k] + idx, v.to(qs[k].dtype.element_ty), mask=row_mask)
-
-
 def _normalize(args, kwargs):
     """Accept run(t1, t2, ...), run([t1, t2]) and the tensors= keyword form."""
     if kwargs:
@@ -360,22 +305,36 @@ class _CartesianProd(torch.autograd.Function):
                 return (None, None) + tuple(
                     None if a is None else a.to(grad_out.dtype) for a in accs
                 )
-            pad = _MAX_TENSORS - n
-            qs = tuple(a if a is not None else live for a in accs) + (live,) * pad
-            szs = tuple(sizes) + (1,) * pad
-            prs = tuple(_suffix_products(sizes)) + (1,) * pad
-            _cartesian_prod_bwd_kernel[(triton.cdiv(m, _BLOCK_ROWS_BWD),)](
-                gout,
-                m,
-                *qs,
-                *szs,
-                *prs,
-                N=n,
-                NEEDS=needs,
-                WIDE=m * n > _INT32_SAFE,
-                BLOCK_ROWS=_BLOCK_ROWS_BWD,
-                num_warps=_NUM_WARPS,
-            )
+
+            else:
+                # A Cartesian gather is linear. No saved points are needed.
+                pts = [
+                    torch.zeros(s, dtype=acc_dtype, device=gout.device) for s in sizes
+                ]
+                args = [
+                    vtc.Duplicated(x, dx) if dx is not None else vtc.Const(x)
+                    for x, dx in zip(pts, accs)
+                ]
+                pad = _MAX_TENSORS - n
+                args.extend([vtc.Const(pts[0])] * pad)
+                fn = _cartesian_prod_fwd_kernel
+                active = tuple(
+                    name for name, need in zip(fn.arg_names[2:], needs) if need
+                )
+                with torch_device_fn.device(gout.device):
+                    reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=active)
+                    reverse[(triton.cdiv(m, _BLOCK_ROWS_BWD),)](
+                        vtc.DuplicatedNoNeed.from_seed(gout.to(acc_dtype)),
+                        m,
+                        *args,
+                        *(sizes + (1,) * pad),
+                        *(tuple(_suffix_products(sizes)) + (1,) * pad),
+                        N=n,
+                        WIDE=m * n > _INT32_SAFE,
+                        BLOCK_ROWS=_BLOCK_ROWS_BWD,
+                        BLOCK_N=triton.next_power_of_2(n),
+                        num_warps=_NUM_WARPS,
+                    )
         return (None, None) + tuple(
             None if a is None else a.to(grad_out.dtype) for a in accs
         )
