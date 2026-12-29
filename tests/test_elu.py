@@ -81,3 +81,14 @@ def test_elu_backward(shape, dtype, is_result):
     )
 
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.elu_backward
+def test_elu_forward_vjp():
+    x = torch.tensor([-10.0, -0.1, 0.0, 1.0, 100.0], device=flag_gems.device)
+    xref = x.cpu().double().requires_grad_()
+    dy = torch.randn_like(x)
+    ref = torch.nn.functional.elu(xref, alpha=1.25) * 0.75
+    expected = torch.autograd.grad(ref, xref, dy.cpu().double())[0]
+    got = flag_gems.elu_backward(dy, 1.25, 0.75, 1.0, False, x)
+    torch.testing.assert_close(got.cpu(), expected.float(), rtol=3e-6, atol=1e-7)

@@ -14,11 +14,13 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -28,25 +30,13 @@ logger = logging.getLogger(__name__)
 )
 @triton.jit
 def elu_forward_kernel(x, alpha, scale, input_scale):
+    # Do not exponentiate a large positive argument in the inactive branch.
+    small = tl.where(x > 0, 0.0, x.to(tl.float32))
     return tl.where(
         x > 0,
         scale * input_scale * x,
-        scale * alpha * (tl.exp(x.to(tl.float32) * input_scale) - 1),
+        scale * alpha * (tl.exp(small * input_scale) - 1),
     )
-
-
-@pointwise_dynamic(
-    is_tensor=[True, False, False, False, True], promotion_methods=[(0, 4, "DEFAULT")]
-)
-@triton.jit
-def elu_backward_kernel_with_self(grad_output, alpha, scale, input_scale, x):
-    x_fp32 = x.to(tl.float32)
-    grad_input = tl.where(
-        x > 0,
-        grad_output * scale * input_scale,
-        grad_output * (scale * alpha * tl.exp(x_fp32 * input_scale) * input_scale),
-    )
-    return grad_input
 
 
 @pointwise_dynamic(
@@ -78,10 +68,15 @@ def elu_backward(grad_output, alpha, scale, input_scale, is_result, self_or_resu
         return elu_backward_kernel_with_result(
             grad_output, alpha, scale, input_scale, self_or_result
         )
-    else:
-        return elu_backward_kernel_with_self(
-            grad_output, alpha, scale, input_scale, self_or_result
-        )
+    (dx,) = pointwise_vjp(
+        elu_forward_kernel,
+        grad_output.float(),
+        self_or_result.float(),
+        alpha,
+        scale,
+        input_scale,
+    )
+    return dx.to(torch.promote_types(grad_output.dtype, self_or_result.dtype))
 
 
 @libentry()
