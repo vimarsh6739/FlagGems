@@ -19,6 +19,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 from torch import Tensor
 
 from flag_gems.runtime import torch_device_fn
@@ -57,8 +58,8 @@ def _bn_fused_kernel(
     rvar_out_ptr,
     w_ptr,
     b_ptr,
-    N,
-    L,
+    N: tl.constexpr,
+    L: tl.constexpr,
     sN,
     sC,
     sL,
@@ -95,7 +96,7 @@ def _bn_fused_kernel(
             acc += x
             acc2 += x * x
 
-    cntf = (N * L).to(tl.float32)
+    cntf = tl.full((), N * L, tl.float32)
     mu = tl.sum(acc) / cntf
     var = tl.maximum(tl.sum(acc2) / cntf - mu * mu, 0.0)
     invstd = 1.0 / tl.sqrt(var + eps)
@@ -491,4 +492,117 @@ def _batch_norm_with_update_functional(
         reserve,
         running_mean_out,
         running_var_out,
+    )
+
+
+class _FunctionalVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w, b, rm, rv, momentum, eps):
+        out = _batch_norm_with_update_functional(x, w, b, rm, rv, momentum, eps)
+        ctx.save_for_backward(x, w)
+        ctx.bias_dtype = b.dtype if b is not None else None
+        ctx.params = (float(momentum), float(eps))
+        ctx.mark_non_differentiable(*out[1:])
+        return out
+
+    @staticmethod
+    def backward(ctx, dy, *_):
+        x, w = ctx.saved_tensors
+        n, c = x.shape[:2]
+        need = ctx.needs_input_grad[:3]
+        b = (
+            None
+            if ctx.bias_dtype is None
+            else torch.zeros(c, dtype=ctx.bias_dtype, device=x.device)
+        )
+        values = x, w, b
+
+        def wide(a):
+            if a is None:
+                return None
+            a = a.contiguous()
+            return a.float() if a.dtype in (torch.float16, torch.bfloat16) else a
+
+        point, weight, bias = points = tuple(map(wide, values))
+        dx, dw, db = grads = tuple(
+            torch.zeros_like(a) if active else None for a, active in zip(points, need)
+        )
+        if not x.numel():
+            return (
+                *(
+                    torch.zeros_like(a) if active else None
+                    for a, active in zip(values, need)
+                ),
+                None,
+                None,
+                None,
+                None,
+            )
+        point = point.view(n, c, -1)
+        seed = wide(dy).view_as(point)
+        spatial = point.shape[-1]
+        sizes = (n, spatial, *point.stride(), *seed.stride()[:2])
+        block = min(4096, max(16, _next_pow2(spatial)))
+        flags = dict(
+            HAS_RM=False,
+            HAS_RV=False,
+            HAS_W=w is not None,
+            HAS_B=b is not None,
+            SL1=True,
+            num_warps=1,
+        )
+        names = tuple(k for k, a in zip(("x_ptr", "w_ptr", "b_ptr"), need) if a)
+
+        def bind(a, g=None):
+            if a is None:
+                return None
+            return vtc.Duplicated(a, g) if g is not None else vtc.Const(a)
+
+        # Mean and inverse scale share one storage in the original ABI.
+        # This rules out saved_output_args. Recompute them locally and
+        # direct passive state stores to scratch. Initial running estimates
+        # never contribute to the normalized result during training.
+        statistics = [vtc.Const(point.new_empty(c)) for _ in range(4)]
+        tail = (
+            *statistics[:2],
+            None,
+            None,
+            *statistics[2:],
+            bind(weight, dw),
+            bind(bias, db),
+            *sizes,
+        )
+        inputs = (bind(point, dx), vtc.DuplicatedNoNeed.from_seed(seed))
+        with torch_device_fn.device(x.device):
+            reverse = vtc.autodiff(
+                _bn_fused_kernel, fast_math=True, zeroed_grad_args=names
+            )
+            reverse[(c,)](
+                *inputs,
+                *tail,
+                *ctx.params,
+                **flags,
+                BLOCK=block,
+                EXACT=spatial % block == 0,
+            )
+        result = tuple(
+            g.to(t.dtype) if g is not None else None for t, g in zip(values, grads)
+        )
+        return *result, None, None, None, None
+
+
+def _batch_norm_with_update_functional_vtc(
+    input,
+    weight=None,
+    bias=None,
+    running_mean=None,
+    running_var=None,
+    momentum=0.1,
+    eps=1e-5,
+):
+    """Return the original state outputs and preserve both input estimates."""
+    if input.shape[1] < 16 and input.numel() > 16384 * input.shape[1]:
+        raise NotImplementedError("Expected the fused normalization kernel")
+    return _FunctionalVTC.apply(
+        input, weight, bias, running_mean, running_var, momentum, eps
     )

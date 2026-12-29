@@ -257,3 +257,54 @@ def test_batch_norm_with_update_functional_no_running_stats(shape, dtype, affine
     utils.gems_assert_close(res_out, ref_out, dtype)
     utils.gems_assert_close(res_running_mean_out, ref_running_mean_out, dtype)
     utils.gems_assert_close(res_running_var_out, ref_running_var_out, dtype)
+
+
+@pytest.mark.parametrize("shape", [(3, 5, 73)])
+@pytest.mark.parametrize("affine", [True, False])
+def test_vtc_functional_update(shape, affine):
+    from flag_gems.ops._batch_norm_with_update_functional import (
+        _batch_norm_with_update_functional_vtc,
+    )
+
+    torch.manual_seed(868)
+    x = torch.randn(shape, device=flag_gems.device)
+    c = shape[1]
+    w, b, rm, rv = (torch.randn(c, device=x.device) for _ in range(4))
+    rv = rv.abs() + 0.5
+    args = (x, w, b) if affine else (x,)
+    before = [v.clone() for v in (*args, rm, rv)]
+    inputs = [v.requires_grad_() for v in args]
+    ref = [v.cpu().double().requires_grad_() for v in args]
+    mu, var = rm.cpu().double(), rv.cpu().double()
+    eps = 1e-4
+    want, m, r = torch.native_batch_norm(
+        ref[0],
+        ref[1] if affine else None,
+        ref[2] if affine else None,
+        mu,
+        var,
+        True,
+        0.1,
+        eps,
+    )
+    out = _batch_norm_with_update_functional_vtc(
+        x, w if affine else None, b if affine else None, rm, rv, 0.1, eps
+    )
+    y, mean, inv, reserve, updated_m, updated_v = out
+    assert reserve.numel() == 0
+    for a, z in zip((y, mean, inv, updated_m, updated_v), (want, m, r, mu, var)):
+        torch.testing.assert_close(a.cpu(), z.float(), rtol=1e-5, atol=2e-6)
+    seed = torch.randn_like(x)
+    saved = [v.clone() for v in (*out, seed)]
+    gold = torch.autograd.grad(want, ref, seed.cpu().double())
+    for g in (seed, torch.zeros_like(seed), seed):
+        actual = torch.autograd.grad(y, inputs, g, retain_graph=True)
+        for grad, z in zip(actual, gold):
+            if g is seed:
+                d = grad.cpu().double() - z
+                assert d.norm() <= 3e-6 * z.norm()
+                assert d.abs().max() <= 1e-5 * z.abs().max()
+            else:
+                assert not torch.count_nonzero(grad)
+    assert all(torch.equal(v, z) for v, z in zip((*out, seed), saved))
+    assert all(torch.equal(v, z) for v, z in zip((*args, rm, rv), before))
