@@ -43,6 +43,7 @@ def _masked_softmax_kernel(
     x = tl.load(input_ptr + base + k_offsets * inner, mask=valid, other=0.0)
     m = tl.load(mask_ptr + base + k_offsets * inner, mask=valid, other=True)
 
+    m = m != 0
     x_f32 = x.to(tl.float32)
     neg_inf = float("-inf")
     x_masked = tl.where(m, neg_inf, x_f32)
@@ -207,3 +208,54 @@ def _masked_softmax(self, mask, dim=None, mask_type=None):
         BLOCK_K=BLOCK_K,
     )
     return output
+
+
+def masked_softmax_primal_vjp(seed, x, mask, result, dim=-1, mask_type=2):
+    """Differentiate the selected mask specialization with its saved result.
+
+    The separate output-only backward operator does not have the original
+    logits or distinguish compact mask representations.
+    """
+    import vtc
+
+    from flag_gems.runtime import torch_device_fn
+    from flag_gems.utils.vtc_softmax import _pullback
+
+    if not -x.ndim <= dim < x.ndim or x.shape != seed.shape or x.shape != result.shape:
+        raise ValueError(
+            "Expected a valid dimension and matching seed, logits and result"
+        )
+    if (
+        x.dtype != result.dtype
+        or seed.dtype != result.dtype
+        or mask.dtype != torch.bool
+    ):
+        raise ValueError("Expected a boolean mask and matching floating dtypes")
+    if not x.numel():
+        return torch.empty_like(x)
+    dim = dim % x.ndim
+    point = x.contiguous()
+    dx = torch.zeros_like(point)
+    k = point.shape[dim]
+    inner = point.stride(dim)
+    m = point.numel() // k
+    selected = _masked_softmax_kernel
+    layout = inner
+    if mask_type == 2:
+        if mask.shape != x.shape:
+            raise ValueError("A type-two mask must have the logits shape")
+
+    else:
+        raise ValueError("Unsupported mask type or layout")
+    # The BoolTensor has one byte per logical value. The byte view
+    # avoids a pointer bitcast that prevents saved-output analysis.
+    with torch_device_fn.device(x.device):
+        _pullback(selected)[(m,)](
+            vtc.Duplicated(point, dx),
+            vtc.Const(mask.contiguous().view(torch.uint8)),
+            vtc.Duplicated(result.contiguous(), seed.resolve_neg().contiguous()),
+            k,
+            layout,
+            BLOCK_K=triton.next_power_of_2(k),
+        )
+    return dx

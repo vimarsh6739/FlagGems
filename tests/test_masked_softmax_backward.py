@@ -74,3 +74,42 @@ def test_masked_softmax_backward(shape_dim, dtype):
     utils.gems_assert_close(
         res_grad_input, ref_grad_input, dtype, reduce_dim=shape[dim]
     )
+
+
+@pytest.mark.masked_softmax_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("kind,dim", [(2, 2), (2, -1)])
+def test_masked_softmax_vtc(dtype, kind, dim):
+    from flag_gems.ops._masked_softmax import _masked_softmax, masked_softmax_primal_vjp
+
+    x = torch.randn((2, 3, 11, 17), device=flag_gems.device, dtype=dtype)
+    x[0, 0] = 0.0
+    if kind == 1:
+        mask = torch.rand((2, 17), device=x.device) > 0.6
+        mask[:, 0] = False
+        full = mask[:, None, None, :].expand_as(x)
+    elif kind == 0:
+        mask = torch.rand((11, 17), device=x.device) > 0.6
+        mask[:, 0] = False
+        full = mask.expand_as(x)
+    else:
+        mask = torch.rand(x.shape, device=x.device) > 0.6
+        mask.select(dim, 0).zero_()
+        full = mask
+    y = _masked_softmax(x, mask, dim, kind)
+    ref = x.cpu().double().requires_grad_()
+    gold = torch.softmax(ref.masked_fill(full.cpu(), -torch.inf), dim)
+    torch.testing.assert_close(y.cpu(), gold.to(dtype))
+    old = y.clone()
+    dy = torch.randn_like(x)
+    before = dy.clone()
+    for g in (dy, torch.zeros_like(dy), dy):
+        dx = masked_softmax_primal_vjp(g, x, mask, y, dim, kind)
+        (want,) = torch.autograd.grad(gold, ref, g.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(dx.cpu(), want.to(dtype))
+    assert torch.equal(y, old) and torch.equal(before, dy)
+    all_masked = torch.ones_like(mask)
+    empty_row = _masked_softmax(x, all_masked, dim, kind)
+    assert torch.isnan(empty_row).all()
+    zero = masked_softmax_primal_vjp(dy, x, all_masked, empty_row, dim, kind)
+    assert torch.count_nonzero(zero) == 0
