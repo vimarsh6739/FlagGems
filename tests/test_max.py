@@ -686,3 +686,26 @@ def test_vtc_max_rows():
         assert torch.equal(grad.cpu(), want.float())
         assert torch.equal(idx.cpu(), selected)
     assert torch.equal(x.cpu(), point.float())
+
+
+@pytest.mark.max_backward
+def test_vtc_max_columns():
+    x = torch.randn((7, 37, 3), device=flag_gems.device)
+    x.select(1, 1).fill_(32.0)
+    x.select(1, x.shape[1] - 1).fill_(32.0)
+    point = x.detach().double().cpu().requires_grad_()
+    x.requires_grad_()
+    actual, idx = flag_gems.max_dim(x, 1, keepdim=True)
+    target, selected = torch.max(point, 1, keepdim=True)
+    torch.testing.assert_close(actual.cpu(), target.float())
+    assert torch.equal(idx.cpu(), selected)
+    assert not idx.requires_grad
+    g = torch.randn_like(actual)
+    for seed in (g, torch.zeros_like(g), -g):
+        grad = torch.autograd.grad(actual, x, seed, retain_graph=True)[0]
+        (want,) = torch.autograd.grad(
+            target, point, seed.cpu().double(), retain_graph=True
+        )
+        assert torch.equal(grad.cpu(), want.float())
+        assert torch.equal(idx.cpu(), selected)
+    assert torch.equal(x.cpu(), point.float())
