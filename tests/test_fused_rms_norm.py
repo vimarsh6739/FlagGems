@@ -346,3 +346,33 @@ def test_fused_rms_norm_reuse_statistics(dtype):
         torch.testing.assert_close(actual.cpu(), gold.to(dtype))
     for value, unchanged in zip((x, dy, rstd), (*before, saved)):
         torch.testing.assert_close(value, unchanged, rtol=0, atol=0)
+
+
+@pytest.mark.fused_rms_norm
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("mask", [(True, False), (False, True), (True, True)])
+def test_fused_rms_norm_weighted_activities(dtype, mask):
+    eps = 0.013
+    x = torch.randn(79, 3, 7, dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(7, 3, dtype=dtype, device=x.device).T
+    inputs = (x.requires_grad_(mask[0]), weight.requires_grad_(mask[1]))
+    y, rstd = flag_gems._fused_rms_norm(x, [3, 7], weight, eps)
+    saved = rstd.clone()
+    refs = tuple(
+        t.detach().cpu().double().requires_grad_(t.requires_grad) for t in inputs
+    )
+    ref = torch.nn.functional.rms_norm(refs[0], (3, 7), refs[1], eps)
+    dy = torch.randn_like(y)
+    for seed in (dy, torch.zeros_like(dy), dy):
+        grads = torch.autograd.grad(
+            y, [t for t in inputs if t.requires_grad], seed, retain_graph=True
+        )
+        gold = torch.autograd.grad(
+            ref,
+            [t for t in refs if t.requires_grad],
+            seed.cpu().double(),
+            retain_graph=True,
+        )
+        for result, expected in zip(grads, gold):
+            torch.testing.assert_close(result.cpu(), expected.to(dtype))
+    torch.testing.assert_close(rstd, saved, rtol=0, atol=0)

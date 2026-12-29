@@ -16,6 +16,7 @@
 
 import logging
 import math
+from functools import lru_cache
 
 import torch
 import triton
@@ -465,21 +466,54 @@ _unweighted_reverse = vtc.autodiff(
 )
 
 
-def _fused_rms_norm_vjp(dy, x, normalized_shape, inv_rms, eps):
+@lru_cache(None)
+def _weighted_reverse(active, reuse):
+    return vtc.autodiff(
+        _fused_rms_norm_kernel.jit_function,
+        fast_math=True,
+        zeroed_grad_args=active,
+        saved_output_args=("INV_RMS",) if reuse else (),
+    )
+
+
+def _fused_rms_norm_vjp(
+    dy, x, normalized_shape, inv_rms, eps, weight=None, output_mask=(True, False)
+):
     """Pull back the matching forward. The ATen backward can also be called
     with independent statistics and without the original epsilon.
     """
     rows = inv_rms.numel()
     cols = math.prod(normalized_shape)
     x = resolve_norm_operand(x).contiguous()
-    dx = torch.zeros_like(x)
-    if rows and cols:
+    want_x, want_w = output_mask
+    dx = torch.zeros_like(x) if want_x else None
+    args = [vtc.Duplicated(x, dx) if want_x else vtc.Const(x)]
+    dw = None
+    stats = inv_rms
+    if weight is None:
+        reverse = _unweighted_reverse
+    else:
+        w = resolve_norm_operand(weight).contiguous()
+        # One program per row shares the weight shadow. Widen its atomic
+        # accumulation as in the handwritten reduction. A different pointer
+        # dtype changes the specialization, so recompute in that case.
+        reuse = not (want_w and w.dtype in (torch.float16, torch.bfloat16))
+        if not reuse:
+            w = w.float()
+            stats = torch.empty_like(inv_rms)
+        dw = torch.zeros_like(w) if want_w else None
+        args.append(vtc.Duplicated(w, dw) if want_w else vtc.Const(w))
+        active = tuple(
+            name for name, enabled in zip(("in_ptr", "w_ptr"), output_mask) if enabled
+        )
+        reverse = _weighted_reverse(active, reuse)
+    if rows and cols and (want_x or want_w):
         seed = resolve_norm_operand(dy).contiguous()
         with torch_device_fn.device(x.device):
-            _unweighted_reverse[(rows,)](
+            reverse[(rows,)](
                 vtc.DuplicatedNoNeed.from_seed(seed),
-                vtc.Const(inv_rms),
-                vtc.Duplicated(x, dx),
+                vtc.Const(stats),
+                *args,
                 cols,
                 1,
                 cols,
@@ -488,7 +522,9 @@ def _fused_rms_norm_vjp(dy, x, normalized_shape, inv_rms, eps):
                 eps,
                 triton.next_power_of_2(cols),
             )
-    return dx
+    if weight is None:
+        return dx
+    return dx, dw.to(weight.dtype) if dw is not None else None
 
 
 class _FusedRmsNorm(torch.autograd.Function):
@@ -509,8 +545,14 @@ class _FusedRmsNorm(torch.autograd.Function):
             dx = _fused_rms_norm_vjp(dy, x, normalized_shape, inv_rms, ctx.eps)
             return dx, None, None, None
 
-        dx, dw = _fused_rms_norm_backward(
-            dy, x, normalized_shape, inv_rms, weight, (True, weight is not None)
+        dx, dw = _fused_rms_norm_vjp(
+            dy,
+            x,
+            normalized_shape,
+            inv_rms,
+            ctx.eps,
+            weight,
+            (ctx.needs_input_grad[0], ctx.needs_input_grad[2]),
         )
         return dx, None, dw, None
 
