@@ -275,3 +275,39 @@ def test_segment_reduce_indices_unsupported():
     indices = torch.tensor([0, 0, 1, 1], dtype=torch.int64, device=flag_gems.device)
     with pytest.raises(RuntimeError, match="indices based reduction is not supported"):
         flag_gems.segment_reduce(data, "sum", indices=indices)
+
+
+@pytest.mark.parametrize("reduce", ["sum", "mean", "prod"])
+@pytest.mark.parametrize("inner", [0])
+def test_vtc_segments(reduce, inner):
+    torch.manual_seed(954)
+    if inner == 0:
+        options = {
+            "offsets": torch.tensor([0, 2, 9, 9, 13, 27], device=flag_gems.device),
+            "initial": 0.75,
+        }
+        shape = (27, 19)
+    else:
+        count = (1 << 20) // (inner * 7) + 1
+        options = {
+            "lengths": torch.full(
+                (count,), 7, device=flag_gems.device, dtype=torch.long
+            )
+        }
+        shape = (count * 7, inner)
+    x = torch.randn(shape, device=flag_gems.device) * 0.25 + 1.0
+    x[0, :2] = 0.0
+    x[1, 0] = 0.0
+    a = x.cpu().double().requires_grad_()
+    opts = {k: v.cpu() if torch.is_tensor(v) else v for k, v in options.items()}
+    ref = torch.segment_reduce(a, reduce, **opts)
+    got = flag_gems.segment_reduce(x, reduce, **options)
+    torch.testing.assert_close(got.cpu(), ref.float(), rtol=3e-6, atol=1e-6)
+    seed = torch.randn(*got.shape, 2, device=x.device)[..., 1]
+    saved = [v.clone() for v in (x, got, seed)]
+    for g in (seed, torch.zeros_like(seed), seed):
+        want = torch.autograd.grad(ref, a, g.cpu().double(), retain_graph=True)[0]
+        dx = flag_gems._segment_reduce_backward(g, got, x, reduce, **options)
+        torch.testing.assert_close(dx.cpu(), want.float(), rtol=4e-6, atol=1e-6)
+    for v, u in zip((x, got, seed), saved):
+        assert torch.equal(v, u)

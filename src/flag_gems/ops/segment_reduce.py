@@ -18,6 +18,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -640,7 +641,7 @@ def _segment_reduce_forward_kernel(
     output,
     segment_count,
     inner_size,
-    data_size_axis,
+    data_size_axis: tl.constexpr,
     IS_SUM: tl.constexpr,
     IS_MEAN: tl.constexpr,
     IS_MAX: tl.constexpr,
@@ -666,17 +667,15 @@ def _segment_reduce_forward_kernel(
 
     acc = tl.full((), INITIAL_VALUE, dtype=compute_dtype)
     if IS_PROD:
-        pos = segment_start
-        while pos < segment_end:
+        for j in range(0, tl.minimum(segment_length, data_size_axis)):
+            pos = segment_start + j
             data_offset = (
                 outer_idx * data_size_axis * inner_size + pos * inner_size + inner_idx
             )
             value = tl.load(data + data_offset).to(compute_dtype)
             acc *= value
-            pos += 1
     else:
-        pos = segment_start
-        while pos < segment_end:
+        for pos in range(segment_start, segment_end, BLOCK_SIZE):
             segment_offsets = pos + tl.arange(0, BLOCK_SIZE)
             mask = segment_offsets < segment_end
             data_offsets = (
@@ -712,14 +711,12 @@ def _segment_reduce_forward_kernel(
                 chunk = tl.min(tl.where(mask & ~nan_mask, values, float("inf")), axis=0)
                 chunk = tl.where(has_nan, nan_value, chunk)
                 acc = tl.where(has_nan, chunk, tl.minimum(acc, chunk))
-            pos += BLOCK_SIZE
 
     if IS_MEAN:
-        acc_is_nan = acc != acc
-        nan_value = acc / acc
+        # An empty mean without an initial value is a constant NaN.
         if not HAS_INITIAL:
-            acc = tl.where(segment_length == 0, nan_value, acc)
-        acc = tl.where((segment_length > 0) & ~acc_is_nan, acc / segment_length, acc)
+            acc = tl.where(segment_length == 0, float("nan"), acc)
+        acc = acc / tl.maximum(segment_length, 1)
 
     tl.store(output + pid, acc)
 
@@ -1073,6 +1070,34 @@ def _segment_reduce_backward(
     segment_count = output_shape[axis]
     inner_size = _prod(data_contig.shape[axis + 1 :])
     data_size_axis = data_contig.shape[axis]
+    if reduce in ("sum", "mean", "prod"):
+        has_initial, initial_value = _make_initial(reduce, initial)
+        reverse = vtc.autodiff(
+            _segment_reduce_forward_kernel.jit_function,
+            fast_math=True,
+            zeroed_grad_args=("data",),
+        )
+        with torch_device_fn.device(data.device):
+            reverse[(output_contig.numel(),)](
+                vtc.Duplicated(data_contig, grad_input),
+                vtc.Const(offsets_contig),
+                vtc.DuplicatedNoNeed.from_seed(grad_contig),
+                segment_count,
+                inner_size,
+                data_size_axis,
+                reduce == "sum",
+                reduce == "mean",
+                False,
+                False,
+                reduce == "prod",
+                has_initial,
+                initial_value,
+                BLOCK_SIZE=_get_block_size(data.device),
+            )
+        return grad_input
+
+    # The tie convention for min/max depends on the sign of the seed
+    # and cannot be a linear pullback of the primal.
     _, initial_prod_value = _make_initial("prod", initial)
     grid = (output_contig.numel(),)
 
