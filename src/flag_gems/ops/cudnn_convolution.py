@@ -814,7 +814,7 @@ def _direct_conv3d_kernel(
     )
 
 
-def _direct_conv3d(input, weight, padding, stride, dilation, groups):
+def _direct_conv3d(input, weight, padding, stride, dilation, groups, seed=None):
     N, _, D, H, W = input.shape
     OC, weight_c, KD, KH, KW = weight.shape
     PD, PH, PW = padding
@@ -835,7 +835,10 @@ def _direct_conv3d(input, weight, padding, stride, dilation, groups):
         OC // groups,
         groups,
     )
-    _direct_conv3d_kernel[grid](
+    output = _conv_launch(
+        _direct_conv3d_kernel,
+        grid,
+        seed,
         input,
         weight,
         output,

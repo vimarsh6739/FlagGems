@@ -42,6 +42,7 @@ from flag_gems import runtime
 from flag_gems.ops.cudnn_convolution import (
     _depthwise_conv,
     _direct_conv,
+    _direct_conv3d,
     _pointwise_conv,
     _select_conv,
 )
@@ -52,6 +53,7 @@ _REVERSED = (
     _depthwise_conv,
     _pointwise_conv,
     _direct_conv,
+    _direct_conv3d,
 )
 
 logger = logging.getLogger(__name__)
@@ -630,5 +632,7 @@ def cudnn_convolution_backward(
             dx = path(x, w, ndim, seed=g)
         elif path is _direct_conv:
             dx = path(x, w, pad, strd, dil, groups, ndim, seed=g)
+        elif path is _direct_conv3d:
+            dx = path(x, w, pad, strd, dil, groups, seed=g)
         return contiguous_cast(dx, input.dtype)
     return _grad_input(grad_output, input, weight, pad, strd, dil, groups)
