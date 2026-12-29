@@ -114,9 +114,11 @@ def test_cummaxmin_backward(shape, dtype, reduce_op):
 
 
 @pytest.mark.cummax
-@pytest.mark.parametrize("shape,dim", [((313,), 0), ((1027,), 0)])
+@pytest.mark.parametrize(
+    "shape,dim", [((313,), 0), ((1027,), 0), ((3, 137, 7), 1), ((5, 515), -1)]
+)
 def test_vtc_cummax(shape, dim):
-    from flag_gems.ops.cummax import cummax_backward_vtc
+    from flag_gems.ops.cummax import cummaxmin_backward
 
     # Duplicate values, repeated selections, and an incomplete tile.
     x = torch.randn(shape, device=flag_gems.device).round()
@@ -128,7 +130,7 @@ def test_vtc_cummax(shape, dim):
     g = torch.randn_like(y)
     for seed in (g, torch.zeros_like(g), -g, g):
         before = seed.clone()
-        actual = cummax_backward_vtc(seed, x, i, dim)
+        actual = cummaxmin_backward(seed, x, i, dim)
         (want,) = torch.autograd.grad(
             expected, ref, seed.cpu().double(), retain_graph=True
         )

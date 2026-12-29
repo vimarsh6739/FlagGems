@@ -348,6 +348,8 @@ def scan_part_max_abc_kernel(
     part_base,
     BLOCK_SIZE: tl.constexpr,
     USE_OUT_INDICES: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
+    INDEX_STRIDE: tl.constexpr = 1,
 ):
     pid_a = ext.program_id(0)
     pid_b = part_base + ext.program_id(1)
@@ -360,34 +362,43 @@ def scan_part_max_abc_kernel(
     offset = a_idx * B * C + b_idx * C + c_idx
 
     mask = b_idx < B
-    min_value = get_dtype_min(inp.type.element_ty)
-    # Clamped load + select instead of a masked strided load: the masked form
-    # is miscompiled by some backends, which then read other blocks' data
-    # (visible as a wrong partial max for the last, partially-filled block).
-    safe_off = a_idx * B * C + tl.minimum(b_idx, B - 1) * C + c_idx
-    inp_vals = tl.load(inp + safe_off)
-    inp_vals = tl.where(mask, inp_vals, min_value)
-    if (
-        tl.constexpr(inp_vals.dtype.is_int64())
-        or tl.constexpr(inp_vals.dtype.is_uint64())
-    ) or tl.constexpr(inp_vals.dtype.is_fp64()):
-        inp_vals = inp_vals
-    elif tl.constexpr(inp_vals.dtype.is_int()):
-        inp_vals = inp_vals.to(tl.int32)
+    if REUSE_INDEX:
+        loc = tl.load(out_indices + offset, mask, other=0) // INDEX_STRIDE
     else:
-        inp_vals = inp_vals.to(tl.float32)
-    if tl.constexpr(USE_OUT_INDICES):
-        in_indices_vals = tl.load(out_indices + safe_off)
-        in_indices_vals = tl.where(mask, in_indices_vals, -1)
+        min_value = get_dtype_min(inp.type.element_ty)
+        # Clamped load + select instead of a masked strided load: the masked form
+        # is miscompiled by some backends, which then read other blocks' data
+        # (visible as a wrong partial max for the last, partially-filled block).
+        safe_off = a_idx * B * C + tl.minimum(b_idx, B - 1) * C + c_idx
+        inp_vals = tl.load(inp + safe_off)
+        inp_vals = tl.where(mask, inp_vals, min_value)
+        if (
+            tl.constexpr(inp_vals.dtype.is_int64())
+            or tl.constexpr(inp_vals.dtype.is_uint64())
+        ) or tl.constexpr(inp_vals.dtype.is_fp64()):
+            inp_vals = inp_vals
+        elif tl.constexpr(inp_vals.dtype.is_int()):
+            inp_vals = inp_vals.to(tl.int32)
+        else:
+            inp_vals = inp_vals.to(tl.float32)
+        if tl.constexpr(USE_OUT_INDICES):
+            in_indices_vals = tl.load(out_indices + safe_off)
+            in_indices_vals = tl.where(mask, in_indices_vals, -1)
+        else:
+            in_indices_vals = b_idx
+        result, cummax_indices = tl_cummax(inp_vals, in_indices_vals, axis=0)
+
+        loc = cummax_indices
+        tl.store(out_indices + offset, loc, mask)
+    if REUSE_INDEX or not USE_OUT_INDICES:
+        # The local scan chooses the rightmost winner. Its global
+        # location is the only input needed to replay the value load.
+        value = tl.load(inp + (a_idx * B * C + loc * C + c_idx), mask, other=0.0)
+        tl.store(out + offset, value, mask)
     else:
-        in_indices_vals = b_idx
-    result, cummax_indices = tl_cummax(inp_vals, in_indices_vals, axis=0)
-
-    out_ptrs = out + offset
-    tl.store(out_ptrs, result, mask=mask)
-
-    out_indices_ptrs = out_indices + offset
-    tl.store(out_indices_ptrs, cummax_indices, mask=mask)
+        # The recursive scan stores absolute positions, not offsets
+        # into this shorter array of between-tile extrema.
+        tl.store(out + offset, result, mask)
 
 
 @libentry()
@@ -589,84 +600,6 @@ def cummax(
     return out, out_indices
 
 
-@triton.jit
-def cummaxmin_backward_kernel(
-    grad_ptr,
-    indices_ptr,
-    grad_input_ptr,
-    reduction_size,
-    inner_size,
-    red_stride,
-    BLOCK_SIZE: tl.constexpr,
-):
-    """Backward for cummax/cummin when the reduction axis is the last (inner_size == 1).
-
-    The logical layout is [outer, reduction, inner] where ``dim`` is the reduction
-    axis. Program id 0 indexes an (outer, inner) pair packed as
-    ``row = outer * inner_size + inner``. Each grad element at reduction position
-    ``i`` scatters (atomic add) into grad_input at the reduction position given by
-    ``indices``, keeping outer/inner fixed. Accumulation is done in float32.
-    """
-    row = tl.program_id(0)
-    outer = row // inner_size
-    inner = row % inner_size
-
-    base = outer * (reduction_size * inner_size) + inner
-
-    grad_base = grad_ptr + base
-    indices_base = indices_ptr + base
-    grad_input_base = grad_input_ptr + base
-
-    for block_start in range(0, reduction_size, BLOCK_SIZE):
-        pos = block_start + tl.arange(0, BLOCK_SIZE)
-        mask = pos < reduction_size
-
-        off = pos * red_stride
-        g = tl.load(grad_base + off, mask=mask, other=0.0).to(tl.float32)
-        t = tl.load(indices_base + off, mask=mask, other=0)
-
-        # Scatter to target reduction position (same outer/inner row).
-        tl.atomic_add(grad_input_base + t * red_stride, g, mask=mask)
-
-
-@triton.jit
-def cummaxmin_backward_inner_kernel(
-    grad_ptr,
-    indices_ptr,
-    grad_input_ptr,
-    reduction_size,
-    inner_size,
-    BLOCK_SIZE: tl.constexpr,
-):
-    """Coalesced backward variant for inner_size > 1 (reduction axis is interior).
-
-    Program id 0 indexes an (outer, r) pair as ``row = outer * reduction_size + r``.
-    Threads vectorize over the contiguous inner axis (stride 1), so grad and
-    indices loads are fully coalesced. Each element ``grad[outer, r, j]`` scatters
-    into ``grad_input[outer, t, j]`` where ``t = indices[outer, r, j]``, keeping the
-    inner column ``j`` fixed. Accumulation is done in float32.
-    """
-    row = tl.program_id(0)
-    outer = row // reduction_size
-
-    outer_base = outer * (reduction_size * inner_size)
-    src_base = outer_base + row % reduction_size * inner_size
-
-    grad_base = grad_ptr + src_base
-    indices_base = indices_ptr + src_base
-
-    for block_start in range(0, inner_size, BLOCK_SIZE):
-        j = block_start + tl.arange(0, BLOCK_SIZE)
-        mask = j < inner_size
-
-        g = tl.load(grad_base + j, mask=mask, other=0.0).to(tl.float32)
-        t = tl.load(indices_base + j, mask=mask, other=0)
-
-        # Target keeps inner column j fixed, varies reduction position by t.
-        out_off = outer_base + t * inner_size + j
-        tl.atomic_add(grad_input_ptr + out_off, g, mask=mask)
-
-
 def cummaxmin_backward(
     grad_output: Tensor, input: Tensor, indices: Tensor, dim: int
 ) -> Tensor:
@@ -689,61 +622,6 @@ def cummaxmin_backward(
     """
     logger.debug("GEMS CUMMAXMIN_BACKWARD")
 
-    ndim = grad_output.ndim
-    if dim < 0:
-        dim = dim + ndim
-
-    shape = list(grad_output.shape)
-    reduction_size = shape[dim]
-
-    # Ensure contiguous so strides are the standard row-major layout.
-    grad_c = grad_output.contiguous()
-    indices_c = indices.contiguous()
-
-    # inner_size = product of dims after `dim`; outer_size = product before.
-    inner_size = 1
-    for i in range(dim + 1, ndim):
-        inner_size *= shape[i]
-    outer_size = 1
-    for i in range(dim):
-        outer_size *= shape[i]
-
-    # Float32 accumulator in the same [outer, reduction, inner] contiguous layout,
-    # matching the reference upcast-accumulate semantics.
-    grad_input_f32 = torch.zeros(shape, dtype=torch.float32, device=grad_output.device)
-
-    if inner_size == 1:
-        # Reduction axis is last (stride 1): vectorize over reduction, coalesced.
-        num_rows = outer_size * inner_size
-        BLOCK_SIZE = min(triton.next_power_of_2(max(reduction_size, 1)), 1024)
-        grid = (num_rows,)
-        with torch_device_fn.device(grad_output.device):
-            cummaxmin_backward_kernel[grid](
-                grad_c,
-                indices_c,
-                grad_input_f32,
-                reduction_size,
-                inner_size,
-                inner_size,  # red_stride == inner_size == 1
-                BLOCK_SIZE,
-            )
-    else:
-        # Reduction axis is interior: vectorize over the contiguous inner axis
-        # so grad/indices loads and scatter are coalesced.
-        BLOCK_SIZE = min(triton.next_power_of_2(max(inner_size, 1)), 1024)
-        grid = (outer_size * reduction_size,)
-        with torch_device_fn.device(grad_output.device):
-            cummaxmin_backward_inner_kernel[grid](
-                grad_c,
-                indices_c,
-                grad_input_f32,
-                reduction_size,
-                inner_size,
-                BLOCK_SIZE,
-            )
-
-    return grad_input_f32.to(grad_output.dtype)
-
-
-def cummax_backward_vtc(grad_output, input, indices, dim):
-    return selected_scan_vjp(grad_output, indices, dim, scan_part_max_kernel)
+    return selected_scan_vjp(
+        grad_output, indices, dim, scan_part_max_kernel, scan_part_max_abc_kernel
+    )
