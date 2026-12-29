@@ -831,6 +831,8 @@ def test_index_add_backward(shape, dim, dtype):
         ("unique", torch.float32),
         ("unique", torch.bfloat16),
         ("dense", torch.bfloat16),
+        ("generated", torch.float32),
+        ("generated", torch.bfloat16),
     ],
 )
 @pytest.mark.parametrize("needs", [(False, True), (True, False), (True, True)])
@@ -853,7 +855,11 @@ def test_vtc_index_add(mode, dtype, needs):
     alpha = -0.75
     ref = torch.index_add(a, 1, index, b, alpha=alpha)
     active = [i for i, on in enumerate(needs) if on]
-    y = mod.index_add_(x.clone(), 1, idx, src, alpha=alpha)
+    if mode == "generated":
+        pts = [(x, src)[i].requires_grad_() for i in active]
+        y = mod.index_add_vtc(x, 1, idx, src, alpha=alpha)
+    else:
+        y = mod.index_add_(x.clone(), 1, idx, src, alpha=alpha)
     torch.testing.assert_close(
         y.cpu(),
         ref.to(dtype),
@@ -872,8 +878,11 @@ def test_vtc_index_add(mode, dtype, needs):
     old = seed.clone()
     want = torch.autograd.grad(ref, [(a, b)[i] for i in active], seed.cpu().double())
     for g in (seed, torch.zeros_like(seed), seed):
-        result = mod.index_add_inplace_vjp(g, 1, idx, src, alpha, needs)
-        got = [result[i] for i in active]
+        if mode == "generated":
+            got = torch.autograd.grad(y, pts, g, retain_graph=True)
+        else:
+            result = mod.index_add_inplace_vjp(g, 1, idx, src, alpha, needs)
+            got = [result[i] for i in active]
         for value, w in zip(got, want):
             torch.testing.assert_close(
                 value.cpu(),

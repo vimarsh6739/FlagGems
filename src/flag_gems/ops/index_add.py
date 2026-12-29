@@ -224,6 +224,9 @@ class IndexAddFunction:
         self.overloads: Mapping[str, Callable] = {}
 
     def __call__(self, *args, **kwargs):
+        return self.materialize(*args)(*args, **kwargs)
+
+    def materialize(self, *args):
         key = f"{self.arg_key(*args)}"
         if key in self.overloads:
             overload = self.overloads[key]
@@ -252,7 +255,7 @@ class IndexAddFunction:
             overload = getattr(m, "_index_add_wrapper")
             self.overloads[key] = overload
 
-        return overload(*args, **kwargs)
+        return overload
 
     def arg_key(self, *args):
         tensors = [item for item in args if torch.is_tensor(item)]
@@ -810,3 +813,66 @@ def index_add_inplace_vjp(grad, dim, index, src, alpha=1, needs=(True, True)):
                 num_warps=4,
             )
     return shadow if nx else None, ds
+
+
+class _IndexAddVTC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, index, src, alpha):
+        ctx.save_for_backward(index)
+        ctx.dim = dim
+        ctx.shape = src.shape
+        ctx.alpha = alpha
+        return _index_add_impl(inp, dim, index, src, alpha)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (index,) = ctx.saved_tensors
+        dim = ctx.dim
+        nx, _, _, ns, _ = ctx.needs_input_grad
+        src = grad.new_zeros(ctx.shape)
+        dx = grad.resolve_neg().clone(memory_format=torch.contiguous_format)
+        ds = torch.zeros_like(src) if ns else None
+        if src.numel():
+            # Materialize the same rank-specific code used by forward.
+            wrapper = _index_add_func.materialize(dx, index, src)
+            primal = wrapper.__globals__["_index_add_jit_function"].jit_function
+            active = ("src",) if ns else ()
+            reverse = vtc.autodiff(primal, fast_math=True, zeroed_grad_args=active)
+            source = vtc.Duplicated(src, ds) if ns else vtc.Const(src)
+            out = vtc.Duplicated(torch.zeros_like(dx), dx)
+            n = src.numel()
+            with torch_device_fn.device(grad.device):
+                reverse[(triton.cdiv(n, 128),)](
+                    vtc.Const(index),
+                    source,
+                    out,
+                    n,
+                    dx.numel(),
+                    math.prod(dx.shape[dim + 1 :]),
+                    dx.size(dim),
+                    src.size(dim),
+                    dx.size(dim) - src.size(dim),
+                    ctx.alpha,
+                    *src.stride(),
+                    *src.shape,
+                    128,
+                    n * src.element_size() > 2147483647,
+                )
+        return dx if nx else None, None, None, ds, None
+
+
+def index_add_vtc(inp, dim, index, src, alpha=1):
+    dim = _validate_index_add_args(inp, dim, index, src)
+    alpha = _normalize_index_add_alpha(inp, alpha)
+    index = _resolve_kernel_tensor(index).reshape(-1)
+    shape = inp.shape
+    if not inp.ndim:
+        inp, src = inp.reshape(1), src.reshape(1)
+    if inp.dtype == torch.bfloat16:
+        # Keep the original host promotion visible to autograd.
+        return (
+            _IndexAddVTC.apply(inp.float(), dim, index, src.float(), alpha)
+            .to(inp.dtype)
+            .view(shape)
+        )
+    return _IndexAddVTC.apply(inp, dim, index, src, alpha).view(shape)
