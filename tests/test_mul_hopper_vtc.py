@@ -17,6 +17,9 @@ import flag_gems
         ("plane", (True, True)),
         ("plane", (True, False)),
         ("plane", (False, True)),
+        ("dense", (True, True)),
+        ("dense", (True, False)),
+        ("dense", (False, True)),
     ],
 )
 def test_mul_vtc_hopper(kind, needs):
@@ -29,8 +32,15 @@ def test_mul_vtc_hopper(kind, needs):
     def rand(*shape):
         return torch.randn(shape, device=flag_gems.device)
 
-    x = rand(16, 1031, 64).transpose(0, 1) if kind == "plane" else rand(1031, 16, 64)
-    w = rand(1031, 1, 64)
+    if kind == "dense":
+        x, w = rand(67, 73), rand(67, 73)
+    else:
+        x = (
+            rand(16, 1031, 64).transpose(0, 1)
+            if kind == "plane"
+            else rand(1031, 16, 64)
+        )
+        w = rand(1031, 1, 64)
     a, b = (v.cpu().double().requires_grad_() for v in (x, w))
     x.requires_grad_(needs[0])
     w.requires_grad_(needs[1])

@@ -517,6 +517,31 @@ class _HopperMulFunction(MulFunction):
     @staticmethod
     def backward(ctx, grad_output):
         input, other = ctx.saved_tensors
+        if (
+            input.shape == other.shape
+            and input.dtype == other.dtype
+            and input.is_contiguous()
+            and other.is_contiguous()
+            and input.is_floating_point()
+            and input.numel() < 2**31
+        ):
+            n = input.numel()
+            grid = (triton.cdiv(n, 256),)
+            with torch_device_fn.device(input.device):
+                return product_launch(
+                    mul_contiguous_kernel.jit_function,
+                    grid,
+                    ctx.needs_input_grad,
+                    input.resolve_neg(),
+                    other.resolve_neg(),
+                    grad_output.resolve_neg().contiguous(),
+                    n,
+                    dtype=_dtype_name(input.dtype),
+                    BLOCK_SIZE=256,
+                    IS_BOOL=False,
+                    EVEN_SIZE=n % 256 == 0,
+                    NUM_SMS=0,
+                )
         return mul_backward(
             grad_output,
             input,
