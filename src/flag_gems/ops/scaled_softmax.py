@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.utils import libentry
 
@@ -55,7 +56,7 @@ def scaled_softmax_forward_kernel(
     input_ptr,
     scale_factor,
     query_seq_len,
-    key_seq_len,
+    key_seq_len: tl.constexpr,
     stride_b,
     stride_h,
     stride_q,
@@ -81,7 +82,12 @@ def scaled_softmax_forward_kernel(
     m = tl.full([BLOCK_Q], -float("inf"), dtype=tl.float32)
     exp_sum = tl.zeros([BLOCK_Q], dtype=tl.float32)
 
-    for k_block_idx in range(0, tl.cdiv(key_seq_len, BLOCK_K)):
+    # Load each tile only once for short rows. Two input loads
+    # cause separate reduced-precision accumulations in the reverse pass.
+    COUNT: tl.constexpr = tl.cdiv(key_seq_len, BLOCK_K)
+    REUSE: tl.constexpr = COUNT <= 4
+    tiles = ()
+    for k_block_idx in (tl.static_range if REUSE else range)(0, COUNT):
         k_offsets = k_block_idx * BLOCK_K + tl.arange(0, BLOCK_K)
         block_ptr = row_start_ptr[:, None] + k_offsets[None, :]
 
@@ -94,6 +100,8 @@ def scaled_softmax_forward_kernel(
         )
         s_block = s_block * scale_factor
 
+        if REUSE:
+            tiles += (s_block,)
         m_new = tl.max(s_block, axis=1)
         m_old = m
         m = tl.maximum(m_old, m_new)
@@ -114,7 +122,7 @@ def scaled_softmax_forward_kernel(
         + query_offsets * stride_q
     )
 
-    for k_block_idx in range(0, tl.cdiv(key_seq_len, BLOCK_K)):
+    for k_block_idx in (tl.static_range if REUSE else range)(0, COUNT):
         k_offsets = k_block_idx * BLOCK_K + tl.arange(0, BLOCK_K)
 
         block_ptr_in = row_start_ptr[:, None] + k_offsets[None, :]
@@ -124,16 +132,70 @@ def scaled_softmax_forward_kernel(
         col_mask = k_offsets[None, :] < key_seq_len
         mask = row_mask & col_mask
 
-        s_block = tl.load(
-            block_ptr_in, mask=mask, other=-float("inf"), eviction_policy="evict_first"
-        )
-
-        s_block = s_block * scale_factor
+        if REUSE:
+            s_block = tiles[k_block_idx]
+        else:
+            s_block = tl.load(
+                block_ptr_in,
+                mask=mask,
+                other=-float("inf"),
+                eviction_policy="evict_first",
+            )
+            s_block = s_block * scale_factor
         s_block = s_block - m[:, None]
         p_block = tl.exp(s_block)
         p_block = p_block * exp_sum_inv[:, None]
 
         tl.store(block_ptr_out, p_block, mask=mask, cache_modifier=".cs")
+
+
+class _ScaledSoftmaxReverse:
+    def __init__(self):
+        self.fn = scaled_softmax_forward_kernel.jit_function
+        self.arg_names = ["seed", "point", "dx", *self.fn.arg_names[2:]]
+        self.reverse = vtc.autodiff(
+            self.fn, fast_math=True, strong_zero=True, zeroed_grad_args=("input_ptr",)
+        )
+
+    def run(self, seed, point, dx, *sizes, grid, warmup, **opts):
+        return self.reverse.run(
+            vtc.DuplicatedNoNeed.from_seed(seed),
+            vtc.Duplicated(point, dx),
+            *sizes,
+            grid=grid,
+            warmup=warmup,
+            **opts,
+        )
+
+
+_scaled_reverse = triton.autotune(
+    configs=autotune_configs, key=["query_seq_len", "key_seq_len"], reset_to_zero=["dx"]
+)(_ScaledSoftmaxReverse())
+
+
+def scaled_softmax_primal_vjp(seed, x, scale_factor):
+    """Reverse the actual logits. The forward and reverse autotuners
+    may choose different partitions of the online reduction, so each
+    reverse trial must compute its own matching primal.
+    """
+    if (
+        seed.shape != x.shape
+        or seed.dtype != x.dtype
+        or seed.device != x.device
+        or x.ndim != 4
+    ):
+        raise ValueError("Expected matching four-dimensional input and seed")
+    b, h, q, k = x.shape
+    if x.dtype not in (torch.float16, torch.bfloat16) or q <= 1 or k > 16384 or k % 8:
+        raise ValueError("Unsupported scaled softmax dtype or shape")
+    a = x.contiguous()
+    dx = torch.zeros_like(a)
+    if a.numel():
+        grid = lambda meta: (triton.cdiv(q, meta["BLOCK_Q"]), h, b)
+        _scaled_reverse[grid](
+            seed.resolve_neg().contiguous(), a, dx, scale_factor, q, k, *a.stride()[:-1]
+        )
+    return dx
 
 
 def scaled_softmax_forward(input_t: torch.Tensor, scale_factor: float):

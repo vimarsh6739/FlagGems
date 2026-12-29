@@ -135,3 +135,27 @@ def test_scaled_softmax_backward(
     utils.gems_assert_close(
         in_grad, in_grad_ref, dtype, equal_nan=True, reduce_dim=s.shape[-1]
     )
+
+
+@pytest.mark.scaled_softmax_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_scaled_softmax_vtc_online(dtype):
+    from flag_gems.ops.scaled_softmax import (
+        scaled_softmax_forward,
+        scaled_softmax_primal_vjp,
+    )
+
+    x = torch.randn((1, 2, 11, 72), device=flag_gems.device, dtype=dtype)
+    x[..., 0, :] = 0.0
+    ref = x.cpu().double().requires_grad_()
+    before = x.clone()
+    y = scaled_softmax_forward(x, 0.75)
+    gold = torch.softmax(ref * 0.75, -1)
+    torch.testing.assert_close(y.cpu(), gold.to(dtype))
+    seed = torch.randn_like(x)
+    old = seed.clone()
+    for g in (seed, torch.zeros_like(seed), seed):
+        got = scaled_softmax_primal_vjp(g, x, 0.75)
+        (want,) = torch.autograd.grad(gold, ref, g.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(got.cpu(), want.to(dtype))
+    assert torch.equal(x, before) and torch.equal(old, seed)
