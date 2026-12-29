@@ -518,3 +518,53 @@ def test_backward_private_buffer_does_not_mutate_caller(
     assert got[2].data_ptr() != incoming.data_ptr()
     for value, ref in zip(got, want):
         utils.gems_assert_close(value, utils.to_reference(ref), value.dtype, atol=1e-4)
+
+
+@pytest.mark.ormqr
+@pytest.mark.ormqr_backward
+@pytest.mark.parametrize(
+    "left,tiled,standalone", [pytest.param(True, False, True, id="replay")]
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_vtc_householder(left, tiled, standalone, dtype):
+    torch.manual_seed(42)
+    rows, cols = (135, 9) if tiled else (13, 7)
+    device = flag_gems.device
+    a, tau = [t.to(device) for t in torch.geqrf(torch.randn(2, rows, 3, dtype=dtype))]
+    x = torch.randn(2, rows, cols, device=device, dtype=dtype)
+    if not left:
+        x = x.transpose(-1, -2)
+    args = (a, tau, x)
+    points = [t.cpu().double().requires_grad_() for t in args]
+    tol = 3e-6 if dtype == torch.float32 else 1e-11
+
+    def check(y, ref):
+        delta = y.cpu().double() - ref
+        assert delta.norm() <= tol * ref.norm()
+        assert delta.abs().max() <= 3 * tol * ref.abs().max()
+
+    for active in ([(0, 1, 2)] if standalone else [(0,), (1,), (2,), (0, 1, 2)]):
+        for i, t in enumerate(args):
+            t.requires_grad_(i in active)
+        y = flag_gems.ormqr(*args, left=left, transpose=True)
+        ref = ormqr_fp64_reference(*points, left=left, transpose=True)
+        check(y, ref)
+        g = torch.randn_like(y)
+        for seed in (g, torch.zeros_like(g), -g, g):
+            old = seed.clone()
+            if standalone:
+                from flag_gems.ops.ormqr import ormqr_backward
+
+                actual = ormqr_backward(*args, seed, left, True)
+            else:
+                actual = torch.autograd.grad(
+                    y, [args[i] for i in active], seed, retain_graph=True
+                )
+            want = torch.autograd.grad(
+                ref, [points[i] for i in active], seed.cpu().double(), retain_graph=True
+            )
+            for got, expected in zip(actual, want):
+                check(got, expected)
+            assert torch.equal(seed, old)
+            for t, p in zip(args, points):
+                assert torch.equal(t.cpu().double(), p)

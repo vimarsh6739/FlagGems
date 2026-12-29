@@ -19,9 +19,11 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic
+from flag_gems.utils.reduction_helpers import contiguous_cast, copy_to
 
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
@@ -47,10 +49,6 @@ def _reflect(
     T,
     C,
     O,
-    G,
-    DA,
-    DT,
-    D,
     N: tl.constexpr,
     M: tl.constexpr,
     J: tl.constexpr,
@@ -58,12 +56,7 @@ def _reflect(
     TS: tl.constexpr,
     CS: tl.constexpr,
     OS: tl.constexpr,
-    GS: tl.constexpr,
-    DAS: tl.constexpr,
-    DTS: tl.constexpr,
-    DS: tl.constexpr,
     BS: tl.constexpr,
-    BACKWARD: tl.constexpr,
     BN: tl.constexpr,
     BM: tl.constexpr,
 ):
@@ -85,116 +78,88 @@ def _reflect(
         C + cb + row[:, None] * CS[-2] + col[None, :] * CS[-1], valid, other=0
     ).to(dtype)
     s = tl.sum(v[:, None] * c, 0)
-    if BACKWARD:
-        gb = linear_offset(batch, BS, GS)
-        g = tl.load(
-            G + gb + row[:, None] * GS[-2] + col[None, :] * GS[-1], valid, other=0
-        ).to(dtype)
-        d = tl.sum(v[:, None] * g, 0)
-        dv = -t * (tl.sum(g * s[None, :], 1) + tl.sum(c * d[None, :], 1))
-        dt = -tl.sum(d * s, 0)
-        dab = linear_offset(batch, BS, DAS)
-        dtb = linear_offset(batch, BS, DTS)
-        tl.store(
-            DA + dab + row * DAS[-2] + J * DAS[-1], tl.where(row > J, dv, 0), row < N
+    y = c - t * v[:, None] * s[None, :]
+    tl.store(O + ob + row[:, None] * OS[-2] + col[None, :] * OS[-1], y, valid)
+
+
+def _private(t):
+    return copy_to(torch.empty(t.shape, dtype=t.dtype, device=t.device), t)
+
+
+def _reflector_vjp(a, tau, other, grad, left, transpose, needs, selected=False):
+    # Preserve the original replay strategy. The public node saves only
+    # its three operands. The prefix states live within one backward.
+    need_a, need_t, need_c = needs
+    batch_shape = tuple(other.shape[:-2])
+    batch = math.prod(batch_shape)
+    m, n = other.shape[-2:]
+    k = tau.shape[-1]
+    order = list(range(k)) if left == transpose else list(range(k - 1, -1, -1))
+    a, tau = contiguous_cast(a), contiguous_cast(tau)
+    if a.untyped_storage().data_ptr() == tau.untyped_storage().data_ptr():
+        tau = _private(tau)
+    da = zero_gradient(a) if need_a else None
+    dt = zero_gradient(tau) if need_t else None
+    g = _private(grad)
+    if not k or not other.numel():
+        return da, dt, g if need_c else None
+    bound = (
+        vtc.Duplicated(a, da) if need_a else vtc.Const(a),
+        vtc.Duplicated(tau, dt) if need_t else vtc.Const(tau),
+    )
+    x = contiguous_cast(other)
+    if any(
+        x.untyped_storage().data_ptr() == p.untyped_storage().data_ptr()
+        for p in (a, tau)
+    ):
+        x = _private(x)
+    fn = _reflect
+    grid = (batch,)
+    rows, cols = (m, n) if left else (n, m)
+    cs = tuple(x.stride())
+    if not left:
+        cs = (*cs[:-2], cs[-1], cs[-2])
+    opts = dict(num_warps=8, enable_fp_fusion=False)
+
+    def sizes(j):
+        return (
+            rows,
+            cols,
+            j,
+            tuple(a.stride()),
+            tuple(tau.stride()),
+            cs,
+            cs,
+            batch_shape,
+            triton.next_power_of_2(rows),
+            triton.next_power_of_2(cols),
         )
-        tl.store(DT + dtb + J * DTS[-1], dt)
-        db = linear_offset(batch, BS, DS)
-        dc = g - t * v[:, None] * d[None, :]
-        tl.store(D + db + row[:, None] * DS[-2] + col[None, :] * DS[-1], dc, valid)
-    else:
-        y = c - t * v[:, None] * s[None, :]
-        tl.store(O + ob + row[:, None] * OS[-2] + col[None, :] * OS[-1], y, valid)
+
+    states = [x]
+    for j in order[:-1]:
+        y = torch.empty_like(x)
+        fn[grid](a, tau, states[-1], y, *sizes(j), **opts)
+        states.append(y)
+    active = tuple(name for name, use in zip(("A", "T"), needs) if use)
+    for r, (j, point) in enumerate(zip(reversed(order), reversed(states))):
+        # A fresh input shadow for C and a private seed. A and tau
+        # receive contributions across the reverse sequence.
+        dc = zero_gradient(point)
+        fresh = (*active, "C") if r == 0 else ("C",)
+        vtc.autodiff(fn, fast_math=True, zeroed_grad_args=fresh)[grid](
+            *bound,
+            vtc.Duplicated(point, dc),
+            vtc.DuplicatedNoNeed(torch.empty_like(g), g),
+            *sizes(j),
+            **opts,
+        )
+        g = dc
+    return da, dt, g if need_c else None
 
 
 def ormqr_backward(a, tau, other, grad, left, transpose):
-    """First-order reflector VJP; higher derivatives of a/tau are unsupported.
-
-    Forward states retain O(k * other.numel()) elements. A single private
-    gradient buffer suffices because each CTA reads its full batch before writing.
-    """
-    shape = tuple(other.shape)
-    batch_shape = shape[:-2]
-    batch = math.prod(batch_shape)
-    n, m = shape[-2:] if left else shape[-2:][::-1]
-    count = tau.shape[-1]
-    order = list(range(count)) if left == transpose else list(range(count - 1, -1, -1))
-
-    # Right application reuses the left-reflector kernel through transposed
-    # logical strides; order above is the forward reflector order, replayed
-    # in reverse by the VJP below.
-    def strides(x):
-        s = tuple(x.stride())
-        return s if left else (*s[:-2], s[-1], s[-2])
-
-    dt = torch.empty(tau.shape, dtype=tau.dtype, device=tau.device)
-    da = zero_gradient(a)
-    states = [other]
     with torch_device_fn.device(a.device):
-        # Backward needs the input to each reflector, not the final output.
-        for j in order[:-1]:
-            y = torch.empty(shape, dtype=other.dtype, device=other.device)
-            _reflect[batch,](
-                a,
-                tau,
-                states[-1],
-                y,
-                grad,
-                da,
-                dt,
-                y,
-                n,
-                m,
-                j,
-                tuple(a.stride()),
-                tuple(tau.stride()),
-                strides(states[-1]),
-                strides(y),
-                strides(grad),
-                tuple(da.stride()),
-                tuple(dt.stride()),
-                strides(y),
-                batch_shape,
-                False,
-                triton.next_power_of_2(n),
-                triton.next_power_of_2(m),
-                num_warps=8,
-                enable_fp_fusion=False,
-            )
-            states.append(y)
-        # Parameter gradients need the saved forward states. Only the running
-        # gradient can reuse buffers; never overwrite other or the caller's grad.
-        dx = torch.empty(shape, dtype=other.dtype, device=other.device)
-        for index in range(count - 1, -1, -1):
-            _reflect[batch,](
-                a,
-                tau,
-                states[index],
-                dx,
-                grad,
-                da,
-                dt,
-                dx,
-                n,
-                m,
-                order[index],
-                tuple(a.stride()),
-                tuple(tau.stride()),
-                strides(states[index]),
-                strides(dx),
-                strides(grad),
-                tuple(da.stride()),
-                tuple(dt.stride()),
-                strides(dx),
-                batch_shape,
-                True,
-                triton.next_power_of_2(n),
-                triton.next_power_of_2(m),
-                num_warps=8,
-                enable_fp_fusion=False,
-            )
-            grad = dx
-    return (da, dt, grad)
+        return _reflector_vjp(a, tau, other, grad, left, transpose, (True, True, True))
 
 
 logger = logging.getLogger(__name__)
@@ -788,5 +753,15 @@ class _OrmqrFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         a, tau, other = ctx.saved_tensors
-        da, dt, dc = ormqr_backward(a, tau, other, grad, ctx.left, ctx.transpose)
+        with torch_device_fn.device(a.device):
+            da, dt, dc = _reflector_vjp(
+                a,
+                tau,
+                other,
+                grad,
+                ctx.left,
+                ctx.transpose,
+                ctx.needs_input_grad[:3],
+                selected=True,
+            )
         return (da, dt, dc, None, None)
