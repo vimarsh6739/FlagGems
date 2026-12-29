@@ -1657,3 +1657,65 @@ def test_vtc_split_partials(splits, active):
                 compare(x, y)
     for x, y in zip(points, before):
         assert torch.equal(x, y)
+
+
+@pytest.mark.flash_attention_forward
+@pytest.mark.parametrize("mode", ["grouped", "causal", "single", "window"])
+def test_vtc_splitkv_chain(mode):
+    torch.manual_seed(42)
+    m, n, d = (197, 197, 32) if mode == "causal" else (33, 197, 32)
+    if mode == "single":
+        m = 1
+
+    def point(length, heads):
+        return (torch.randn(1, length, heads, d, device=device) * 0.25).half()
+
+    q, k, v = point(m, 2), point(n, 1), point(n, 1)
+    scale = d ** (-0.5)
+    dy = torch.randn_like(q)
+    causal = mode == "causal"
+    left, right = (9, 4) if mode == "window" else (-1, -1)
+    active = (False, True, True) if mode == "grouped" else (True, True, True)
+    before = [a.clone() for a in (q, k, v, dy)]
+    y, _, _, _, lse, *_ = flash_api.mha_fwd(
+        q, k, v, None, None, 0.0, scale, causal, left, right, 0.0, False
+    )
+    a, b, c = [x.cpu().double().requires_grad_() for x in (q, k, v)]
+    scores = a.transpose(1, 2) @ b.transpose(1, 2).transpose(2, 3) * scale
+    idx = torch.arange(n)[None, :] - torch.arange(m)[:, None] - (n - m)
+    if causal:
+        scores = scores.masked_fill(idx > 0, -float("inf"))
+    if left >= 0:
+        scores = scores.masked_fill((idx < -left) | (idx > right), -float("inf"))
+    target = (scores.softmax(-1) @ c.transpose(1, 2)).transpose(1, 2)
+    expected = torch.autograd.grad(target, (a, b, c), dy.cpu().double())
+
+    def compare(x, y):
+        err = (x.cpu().double() - y.detach()).abs()
+        assert err.norm() <= 0.002 * y.norm()
+        assert err.max() <= 0.005 * y.abs().max()
+
+    compare(y, target)
+    compare(lse, scores.logsumexp(-1))
+    for seed in (dy, torch.zeros_like(dy), dy):
+        grads = flash_api.mha_vjp(
+            q,
+            k,
+            v,
+            seed,
+            softmax_scale=scale,
+            is_causal=causal,
+            window_size_left=left,
+            window_size_right=right,
+            needs=active,
+            disable_splitkv=False,
+        )
+        for use, x, ref in zip(active, grads, expected):
+            if not use:
+                assert x is None
+            elif seed is dy:
+                compare(x, ref)
+            else:
+                assert torch.count_nonzero(x) == 0
+    for a, b in zip((q, k, v, dy), before):
+        assert torch.equal(a, b)

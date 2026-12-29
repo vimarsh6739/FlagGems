@@ -1173,8 +1173,9 @@ def mha_vjp(
     p_dropout=0.0,
     philox_args=None,
     needs=(True, True, True),
+    disable_splitkv=True,
 ):
-    """VJP of mha_fwd with disable_splitkv=True in BSHD layout.
+    """VJP of mha_fwd in BSHD layout. Match the forward split-KV option.
 
     The separate ATen callback also accepts independent log-sum-exp and
     RNG formats. Here the replay uses the actual forward scale, window,
@@ -1202,7 +1203,7 @@ def mha_vjp(
         window_size_right,
         softcap,
         False,
-        True,
+        disable_splitkv,
         replay=(needs, philox_args),
     )
 
@@ -1327,6 +1328,28 @@ def mha_split_vjp(
     return grads
 
 
+def _combine_vjp(args, grid):
+    # The forward already constructs this layout for each split. Its
+    # partial normalizers and values are both active in the merge.
+    partial = args["out_splits_ptr"]
+    logs = args["lse_splits_ptr"]
+    dpartial = torch.zeros_like(partial)
+    dlogs = torch.zeros_like(logs)
+    args.update(
+        out_ptr=vtc.DuplicatedNoNeed.from_seed(args["out_ptr"]),
+        lse_ptr=vtc.Const(args["lse_ptr"]),
+        out_splits_ptr=vtc.Duplicated(partial, dpartial),
+        lse_splits_ptr=vtc.Duplicated(logs, dlogs),
+    )
+    vtc.autodiff(
+        flash_fwd_splitkv_combine_kernel.jit_function,
+        fast_math=True,
+        strong_zero=True,
+        zeroed_grad_args=("out_splits_ptr", "lse_splits_ptr"),
+    )[grid](**args)
+    return dpartial, dlogs
+
+
 def _mha_dense(
     q,
     k,
@@ -1385,7 +1408,7 @@ def _mha_dense(
     is_local = window_size_left >= 0 and window_size_right >= 0
 
     seqlenq_ngroups_swapped = (
-        replay is None
+        (replay is None or not disable_splitkv)
         and not split_params
         and seqlen_q == 1
         and alibi_slopes is None
@@ -1571,9 +1594,29 @@ def _mha_dense(
                         "num_heads": H,
                         "seqlen_q": Q,
                     }
+                    if replay is not None:
+                        # Replay only the partials, without saving them
+                        # in the user-visible forward or across calls.
+                        dy, dl = _combine_vjp(
+                            combine_args, (triton.cdiv(B * H * Q, BLOCK_M),)
+                        )
+                        return mha_split_vjp(
+                            q,
+                            k,
+                            v,
+                            dy,
+                            dl,
+                            softmax_scale=softmax_scale,
+                            is_causal=is_causal,
+                            alibi_slopes=alibi_slopes,
+                            softcap=softcap,
+                            needs=replay[0],
+                        )
                     combine_kernel(**combine_args)
                     return kernel
 
+            if replay is not None:
+                return _dense_vjp(params, replay[0])
             # Last option: flash_fwd
             logger.debug("kernel: flash_fwd")
             grid = lambda args: (
@@ -1662,7 +1705,7 @@ def _mha_dense(
 
         if split_params:
             return params
-        if replay is not None:
+        if replay is not None and disable_splitkv:
             return _dense_vjp(params, replay[0])
 
         # Move TxD to last dims for correct stride in Triton tt.load
@@ -1671,6 +1714,13 @@ def _mha_dense(
             params.k_ptr = k.transpose(1, 2)
             params.v_ptr = v.transpose(1, 2)
         kernel = dispatch(batch_size, num_heads, seqlen_q, seqlen_k, head_size, params)
+        if replay is not None:
+            dq, dk, dv = kernel
+            if seqlenq_ngroups_swapped and dq is not None:
+                dq = dq.transpose(1, 2).reshape(
+                    batch_size, 1, num_heads_k * seqlen_q, head_size
+                )
+            return dq, dk, dv
 
         if _debug:
             print(f"{kernel.name} shared memory:", kernel.metadata.shared)
