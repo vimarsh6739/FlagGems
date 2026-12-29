@@ -423,7 +423,7 @@ def _pointwise_conv_kernel(
     output_ptr,
     M,
     N,
-    K,
+    K: tl.constexpr,
     in_n_stride,
     in_c_stride,
     in_sp_stride,
@@ -475,7 +475,7 @@ def _pointwise_conv_kernel(
     tl.store(out_ptrs, acc, mask=out_mask)
 
 
-def _pointwise_conv(input, weight, ndim):
+def _pointwise_conv(input, weight, ndim, seed=None):
     # input (N, C_in, *spatial), weight (OC, C_in, 1, 1, ...)
     N = input.shape[0]
     C_in = input.shape[1]
@@ -501,7 +501,10 @@ def _pointwise_conv(input, weight, ndim):
         triton.cdiv(spatial, meta["BLOCK_N"]),
         N,
     )
-    _pointwise_conv_kernel[grid](
+    output = _conv_launch(
+        _pointwise_conv_kernel,
+        grid,
+        seed,
         input,
         weight,
         output,
@@ -518,6 +521,8 @@ def _pointwise_conv(input, weight, ndim):
         1,
     )
     # restore the spatial shape
+    if seed is not None:
+        return output
     return output.view((N, OC, *input.shape[2:]))
 
 

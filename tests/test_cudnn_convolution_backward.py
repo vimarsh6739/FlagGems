@@ -151,7 +151,7 @@ def test_cudnn_convolution_backward_shape_and_dtype(shape, kernel, dtype):
 
 
 @pytest.mark.cudnn_convolution_backward
-@pytest.mark.parametrize("c,co,groups,k", [(3, 2, 3, (3, 3))])
+@pytest.mark.parametrize("c,co,groups,k", [(3, 2, 3, (3, 3)), (17, 19, 1, (1, 1))])
 def test_vtc_cudnn_input(c, co, groups, k):
     dim = len(k)
     h = (7, 9, 6)[:dim]

@@ -39,11 +39,18 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.ops.cudnn_convolution import _depthwise_conv, _select_conv
+from flag_gems.ops.cudnn_convolution import (
+    _depthwise_conv,
+    _pointwise_conv,
+    _select_conv,
+)
 from flag_gems.utils.reduction_helpers import contiguous_cast
 from flag_gems.utils.vtc_conv import conv_operand
 
-_REVERSED = (_depthwise_conv,)
+_REVERSED = (
+    _depthwise_conv,
+    _pointwise_conv,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -617,5 +624,7 @@ def cudnn_convolution_backward(
         if path is _depthwise_conv:
             dx = path(x, w, pad, strd, dil, ndim, seed=g)
 
+        elif path is _pointwise_conv:
+            dx = path(x, w, ndim, seed=g)
         return contiguous_cast(dx, input.dtype)
     return _grad_input(grad_output, input, weight, pad, strd, dil, groups)
