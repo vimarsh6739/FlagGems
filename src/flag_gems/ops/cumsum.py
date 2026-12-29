@@ -33,6 +33,7 @@ from flag_gems.utils.reduction_helpers import (
     prepare_out,
     reduction_dtype,
 )
+from flag_gems.utils.vtc_linear import linear_vjp
 
 # Capture the original NPU kernel before registering cumsum. BiSheng's
 # hfusion.cumsum cannot lower FP64, including the out and in-place variants.
@@ -1152,3 +1153,22 @@ def normed_cumsum(inp, dim=-1):
             TILE=TILE,
         )
         return out
+
+
+def cumsum_rows_vjp(grad, x):
+    """Reverse the row kernel with the same tile as reduce_then_scan_row."""
+    n = x.shape[-1]
+    if n > _ROW_SCAN_TILE_LIMIT:
+        raise NotImplementedError("Split sum scan requires block carries")
+    if grad.shape != x.shape:
+        raise ValueError("Wrong cumsum seed shape")
+    block = triton.next_power_of_2(max(1, n))
+    return linear_vjp(
+        reduce_then_scan_root_scan_kernel_row,
+        (math.prod(x.shape[:-1]), 1, 1),
+        grad,
+        x.contiguous(),
+        n,
+        block,
+        num_warps=8 if block > 2048 else 4,
+    )
