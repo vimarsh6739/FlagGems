@@ -228,8 +228,8 @@ def test_triu_backward_wired_into_autograd(diagonal, monkeypatch):
         torch.triu(ref_x, diagonal), (ref_x,), (utils.to_reference(grad),)
     )
 
-    real = tb._triu_bwd_rows_kernel
-    monkeypatch.setattr(tb, "_triu_bwd_rows_kernel", _Spy())
+    real = tb._reverse
+    monkeypatch.setattr(tb, "_reverse", _Spy())
     with _registered_triu():
         inp = x.clone().requires_grad_()
         out = torch.triu(inp, diagonal)

@@ -29,7 +29,10 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
+from flag_gems import runtime
+from flag_gems.ops.triu import triu_kernel
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -236,6 +239,30 @@ def _launch_rows(g, out, M, N, diag, R, n_elem, n_sm):
         )
 
 
+class _TriuReverse:
+    def __init__(self, kernel):
+        self.fn = kernel.jit_function
+        self.arg_names = ["seed", "dx", *self.fn.arg_names[2:]]
+        self.reverse = vtc.autodiff(self.fn, fast_math=True, zeroed_grad_args=("X",))
+
+    def run(self, seed, dx, *sizes, grid, warmup, **meta):
+        # Triu is linear, so the Jacobian does not depend on the evaluation
+        # point. The upstream autograd bridge saves only the diagonal.
+        return self.reverse.run(
+            vtc.Duplicated(seed, dx),
+            vtc.DuplicatedNoNeed.from_seed(seed),
+            *sizes,
+            grid=grid,
+            warmup=warmup,
+            **meta,
+        )
+
+
+_reverse = triton.autotune(
+    configs=runtime.get_tuned_config("triu"), key=["M", "N"], reset_to_zero=["dx"]
+)(_TriuReverse(triu_kernel))
+
+
 def triu_backward(
     grad_output: torch.Tensor, self: torch.Tensor, diagonal: int = 0
 ) -> torch.Tensor:
@@ -254,6 +281,12 @@ def triu_backward(
     N = shape[-1]
     M = shape[-2]
     diag = int(diagonal)
+    if len(shape) == 2:
+        out.zero_()
+        grid = lambda meta: (triton.cdiv(M, meta["M_BLOCK_SIZE"]),)
+        with torch_device_fn.device(g.device):
+            _reverse[grid](g.contiguous(), out, M, N, diag)
+        return out
     R = n_elem // N
     n_sm = _num_sm(g.device)
 
