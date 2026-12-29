@@ -18,6 +18,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -93,7 +94,28 @@ def rot90_kernel(
         tl.store(out_ptr + offsets, values, mask=valid)
 
 
-def _rot90_impl(input, k, dims):
+class _RotationVJP:
+    fn = rot90_kernel.fn
+    arg_names = ["point", "dx", "seed", *fn.arg_names[2:]]
+    reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("in_ptr",))
+
+    def run(self, point, dx, seed, *sizes, grid, warmup, **meta):
+        return self.reverse.run(
+            vtc.Duplicated(point, dx),
+            vtc.DuplicatedNoNeed.from_seed(seed),
+            *sizes,
+            grid=grid,
+            warmup=warmup,
+            **meta,
+        )
+
+
+_reverse = triton.autotune(
+    configs=runtime.get_tuned_config("rot90"), key=["n_elements"], reset_to_zero=["dx"]
+)(_RotationVJP())
+
+
+def _rot90_impl(input, k, dims, *, seed=None):
     """Rotate the selected plane without materializing a contiguous input."""
     dims = _normalize_dims(dims)
     ndim = input.ndim
@@ -128,7 +150,11 @@ def _rot90_impl(input, k, dims):
         base_offset += (out_shape[dim1] - 1) * input_strides[dim1]
         input_strides[dim1] *= -1
 
-    out = torch.empty(out_shape, device=input.device, dtype=input.dtype)
+    out = (
+        torch.empty(out_shape, device=input.device, dtype=input.dtype)
+        if seed is None
+        else torch.zeros_like(input)
+    )
     n_elements = out.numel()
     if n_elements == 0:
         return out
@@ -156,9 +182,10 @@ def _rot90_impl(input, k, dims):
     else:
         grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     with torch_device_fn.device(input.device):
-        rot90_kernel[grid](
-            input,
-            out,
+        launch = rot90_kernel if seed is None else _reverse
+        args = (input, out) if seed is None else (input, out, seed)
+        launch[grid](
+            *args,
             n_elements,
             tuple(out_shape),
             tuple(input_strides),
@@ -172,9 +199,17 @@ def _rot90_impl(input, k, dims):
 
 
 def rot90_backward(grad, k=1, dims=[0, 1]):
-    """Rotate the output gradient in the opposite direction in one launch."""
+    """Evaluate the linear rotation VJP using only the original shape."""
     logger.debug("GEMS ROT90_BACKWARD")
-    return _rot90_impl(grad.resolve_neg(), -k, dims)
+    dims = _normalize_dims(dims)
+    seed = grad.resolve_neg().contiguous()
+    shape = list(seed.shape)
+    # Odd rotations exchange the two extents. Reconstruct the primal
+    # domain from the output shape. The point's values are immaterial.
+    if k % 2 and len(dims) == 2 and all(-len(shape) <= d < len(shape) for d in dims):
+        a, b = dims
+        shape[a], shape[b] = shape[b], shape[a]
+    return _rot90_impl(seed.view(shape), k, dims, seed=seed)
 
 
 class Rot90AutogradFunction(torch.autograd.Function):

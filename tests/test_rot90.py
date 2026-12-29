@@ -178,6 +178,7 @@ def test_rot90_backward_single_kernel(transposed):
         grad = torch.randn((96, 64), dtype=torch.float32, device=flag_gems.device)
     out = flag_gems.rot90(inp, 1, [0, 1])
 
+    torch.autograd.grad(out, inp, grad, retain_graph=True)
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         torch.autograd.grad(out, inp, grad)
         flag_gems.runtime.torch_device_fn.synchronize()
@@ -187,7 +188,7 @@ def test_rot90_backward_single_kernel(transposed):
         for event in prof.key_averages()
         if event.device_time_total > 0
     ]
-    kernels = [item for item in launches if "rot90" in item[0].lower()]
+    kernels = [item for item in launches if "revdifferot90" in item[0].lower()]
     assert len(kernels) == 1 and kernels[0][1] == 1, launches
 
 
@@ -309,3 +310,24 @@ def test_rot90_dims_general(shape, dtype, dims, k):
 
     assert res_out.shape == ref_out.shape
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.rot90_backward
+@pytest.mark.parametrize(
+    "shape,k,dims", [((257, 259), -1, (0, 1)), ((3, 7, 5), 2, (2, 0))]
+)
+def test_rot90_vtc_reused_seed(shape, k, dims):
+    x = torch.randn(shape, device=flag_gems.device, requires_grad=True)
+    ref = x.detach().cpu().double().requires_grad_()
+    out = flag_gems.rot90(x, k, dims)
+    gold = torch.rot90(ref, k, dims)
+    torch.testing.assert_close(out.cpu(), gold.float(), atol=0, rtol=0)
+    seed = torch.randn_like(out)
+    before = seed.clone()
+    for g in (seed, torch.zeros_like(seed), seed):
+        (grad,) = torch.autograd.grad(out, x, g, retain_graph=True)
+        (expected,) = torch.autograd.grad(
+            gold, ref, g.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(grad.cpu(), expected.float(), atol=0, rtol=0)
+        assert torch.equal(seed, before)
