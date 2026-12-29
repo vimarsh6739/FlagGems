@@ -241,3 +241,42 @@ def view_copy_vjp(fn, point, seed, *, input_view=None, output_view=None):
     bindings = (vtc.Duplicated(src, dsrc), result)
     primal.wrapper(src, out0=out, _entry=_BoundEntry(reverse, bindings))
     return dx
+
+
+def complex_input_vjp(fn, grad, *passive):
+    """Pull back a two-output pointwise kernel in interleaved real storage.
+
+    The first two arguments are the real and imaginary components. Preserve
+    stride two for each component on both sides of the differentiated call.
+    """
+    dx = grad.new_zeros(grad.shape)
+    if not grad.numel():
+        return dx
+    point = torch.zeros_like(dx)
+    output = torch.empty_like(dx)
+    shadow = (
+        grad.resolve_conj().resolve_neg().clone(memory_format=torch.contiguous_format)
+    )
+
+    def pair(x):
+        parts = torch.view_as_real(x).view(-1, 2)
+        return parts[:, 0], parts[:, 1]
+
+    x = pair(point)
+    y = pair(output)
+    args = (
+        *x,
+        *(
+            t.expand(grad.shape).reshape(-1) if isinstance(t, torch.Tensor) else t
+            for t in passive
+        ),
+    )
+    primal = fn.materialize(1)
+    reverse = _reverse(primal.jit_function, (0, 1), False)
+    bindings = [vtc.Duplicated(a, b) for a, b in zip(x, pair(dx))]
+    bindings.extend(vtc.Const(a) for a in args[2:])
+    # Components share storage. Bind both outputs explicitly so the
+    # generated reverse can consume their private interleaved shadows.
+    bindings.extend(vtc.Duplicated(a, b) for a, b in zip(y, pair(shadow)))
+    primal.wrapper(*args, out0=y[0], out1=y[1], _entry=_BoundEntry(reverse, bindings))
+    return dx

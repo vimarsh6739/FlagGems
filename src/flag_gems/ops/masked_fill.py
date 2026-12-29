@@ -24,7 +24,7 @@ from flag_gems.ops.clone import clone
 from flag_gems.ops.sum_to_size import sum_to_size
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, pointwise_dynamic
-from flag_gems.utils.vtc import pointwise_vjp
+from flag_gems.utils.vtc import complex_input_vjp, pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -313,7 +313,17 @@ def masked_fill_vjp(grad, inp, mask, value, *, value_grad=False):
     """
     shape = torch.broadcast_shapes(inp.shape, mask.shape)
     point = inp.new_zeros(shape)
-
+    if inp.is_complex():
+        if value_grad:
+            raise NotImplementedError("Only input activity for complex fills")
+        if isinstance(value, torch.Tensor):
+            raise NotImplementedError("Expected a host scalar")
+        fill = complex(value)
+        a, bits = _scalar_payload(fill.real, inp.real.dtype)
+        b, _ = _scalar_payload(fill.imag, inp.real.dtype)
+        return complex_input_vjp(
+            masked_fill_complex_scalar_kernel, grad, mask, a, b, bits, False, False
+        )
     if not inp.is_floating_point():
         raise TypeError("Expected floating inputs")
     if isinstance(value, torch.Tensor):
