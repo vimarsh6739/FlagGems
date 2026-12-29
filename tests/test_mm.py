@@ -1130,3 +1130,37 @@ def test_mm_preserves_keyword_arguments(dtype):
     operands = tuple(inspect.signature(flag_gems.mm).parameters)[:2]
     actual = flag_gems.mm(**dict(zip(operands, (a, b))))
     utils.gems_assert_equal(actual, expected.to(dtype))
+
+
+@pytest.mark.mm
+@pytest.mark.parametrize(
+    "needs", [(True, True), (True, False), (False, True), (False, False)]
+)
+def test_mm_vtc_activities(needs):
+    from flag_gems.ops.mm import mm_primal_vjp
+
+    x = torch.randn((67, 43), device=flag_gems.device)
+    y = torch.randn((73, 43), device=x.device).t()
+    a, b = (v.cpu().double().requires_grad_() for v in (x, y))
+    out = flag_gems.mm(x, y)
+    ref = a @ b
+    torch.testing.assert_close(out.cpu(), ref.float(), rtol=1e-5, atol=1e-5)
+    g = torch.randn((73, 67), device=x.device).t()
+    before = g.clone()
+    for seed in (g, torch.zeros_like(g), g):
+        grads = mm_primal_vjp(seed, x, y, needs)
+        expected = torch.autograd.grad(
+            ref, (a, b), seed.cpu().double(), retain_graph=True
+        )
+        for got, want, enabled in zip(grads, expected, needs):
+            if enabled:
+                torch.testing.assert_close(
+                    got.cpu(), want.float(), rtol=1e-5, atol=1e-5
+                )
+            else:
+                assert got is None
+    assert (
+        torch.equal(g, before)
+        and torch.equal(x.cpu().double(), a)
+        and torch.equal(y.cpu().double(), b)
+    )

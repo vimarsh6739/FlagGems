@@ -18,6 +18,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.ops.mm_streamk import streamk_mm
@@ -75,7 +76,7 @@ def mm_kernel_general(
     C,
     M,
     N,
-    K,
+    K: tl.constexpr,
     stride_am,
     stride_ak,
     stride_bk,
@@ -679,3 +680,55 @@ def mm_backward(grad_output, a, b, needs_input_grad=(True, True)):
         _HOPPER_MM_BACKWARD = hopper_mm_backward
 
     return _HOPPER_MM_BACKWARD(grad_output, a, b, needs_input_grad)
+
+
+def mm_primal_vjp(grad_output, a, b, needs_input_grad=(True, True)):
+    """Pull back general_mm with independent real inputs.
+
+    The direct Hopper backward entry accepts activity flags, whereas
+    the generic public mm_backward is device-gated. This entry targets
+    the generic Triton primal and has no architecture dispatch.
+    """
+    if any(v.is_complex() for v in (grad_output, a, b)):
+        raise NotImplementedError("Expected real matrices")
+    if len(needs_input_grad) != 2:
+        raise ValueError("Expected one activity flag per operand")
+    m, k = a.shape
+    n = b.shape[1]
+    if grad_output.shape != (m, n) or b.shape[0] != k:
+        raise ValueError("Incompatible matrix shapes")
+    dtype = torch.float64 if a.dtype == torch.float64 else torch.float32
+    x, y, seed = (v.resolve_neg().contiguous().to(dtype) for v in (a, b, grad_output))
+    active = tuple(name for name, need in zip(("A", "B"), needs_input_grad) if need)
+    grads = tuple(
+        torch.zeros_like(p) if need else None
+        for p, need in zip((x, y), needs_input_grad)
+    )
+    if active and m and n and k:
+        fn = mm_kernel_general.jit_function
+        # Use the small-matrix tile of the fused reference backward.
+        bm, bn, bk = 64, 32, 32
+        grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn),)
+        args = [
+            vtc.Duplicated(p, g) if g is not None else vtc.Const(p)
+            for p, g in zip((x, y), grads)
+        ]
+        with torch_device_fn.device(a.device):
+            vtc.autodiff(fn, fast_math=True, zeroed_grad_args=active)[grid](
+                *args,
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                m,
+                n,
+                k,
+                *x.stride(),
+                *y.stride(),
+                *seed.stride(),
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                BLOCK_K=bk,
+                GROUP_M=8,
+                IS_FP64=dtype == torch.float64,
+            )
+    return tuple(
+        g.to(p.dtype) if g is not None else None for p, g in zip((a, b), grads)
+    )
