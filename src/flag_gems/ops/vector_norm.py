@@ -758,6 +758,25 @@ def _norm_rows_vjp(x, y, grad, p, rows, n):
     )
 
 
+def _norm_full_vjp(x, y, grad, p):
+    available = {2: (l2_norm_kernel_1, l2_norm_kernel_2)}
+    if p not in available:
+        raise NotImplementedError(f"No full VTC norm for order {p}")
+    first, last = available[p]
+    n = x.numel()
+    block = triton.next_power_of_2(math.ceil(math.sqrt(n)))
+
+    groups = triton.cdiv(n, block)
+    final_width = triton.next_power_of_2(groups)
+    dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+    mid = torch.empty(groups, dtype=dtype, device=x.device)
+
+    # Recompute only the partial values needed by the second VJP.
+    first[(groups,)](x, mid, n, block)
+    dmid = _norm_pullback(last, (1,), mid, y, grad, groups, final_width)
+    return _norm_pullback(first, (groups,), x, mid, dmid, n, block)
+
+
 class _VTCVectorNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, p, dims, keepdim, dtype):
@@ -781,7 +800,7 @@ class _VTCVectorNorm(torch.autograd.Function):
             if not x.numel():
                 dx = torch.zeros_like(x)
             elif full:
-                raise NotImplementedError("Only row norms are integrated")
+                dx = _norm_full_vjp(x, y, grad, p)
             else:
                 dx = _norm_rows_vjp(x, y, grad, p, rows, n)
         return dx.permute(inv), None, None, None, None
