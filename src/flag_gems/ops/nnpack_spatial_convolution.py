@@ -27,7 +27,7 @@ Contract owned by the pinned Gems pytest:
   All arithmetic lives in the @triton.jit kernels; the host wrapper only
   validates operands, allocates outputs, reads metadata and launches kernels.
 * The tests also compare input/weight/bias gradients, so the forward is wrapped
-  in a torch.autograd.Function whose backward is three more device kernels.
+  in a torch.autograd.Function whose backward differentiates the forward kernel with VTC.
 
 Math (2-D cross-correlation, NCHW):
     out[n, oc, oh, ow] = bias[oc]
@@ -69,6 +69,7 @@ import triton.language as tl
 
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc_conv import conv_launch
 
 logger = logging.getLogger(__name__)
 
@@ -83,7 +84,7 @@ def _conv_fwd_kernel(
     b_ptr,
     o_ptr,
     N,
-    IC,
+    IC: tl.constexpr,
     H,
     W,
     OC,
@@ -107,6 +108,7 @@ def _conv_fwd_kernel(
     sow,
     HAS_BIAS: tl.constexpr,
     COMPENSATE: tl.constexpr,
+    TILE_OC: tl.constexpr,
     BLOCK_W: tl.constexpr,
     BLOCK_OC: tl.constexpr,
     KH: tl.constexpr,
@@ -116,9 +118,15 @@ def _conv_fwd_kernel(
     oh = tl.program_id(1)
     pid_n = tl.program_id(2)
 
+    oc = tl.arange(0, BLOCK_OC)
+    if TILE_OC:
+        # More than one 32-channel tile must cover all the channels,
+        # in both the forward and its pullback.
+        tiles_w = tl.cdiv(OW, BLOCK_W)
+        oc += (pid_w // tiles_w) * BLOCK_OC
+        pid_w = pid_w % tiles_w
     ow = pid_w * BLOCK_W + tl.arange(0, BLOCK_W)
     ow_valid = ow < OW
-    oc = tl.arange(0, BLOCK_OC)
     oc_valid = oc < OC
 
     # s holds the running sum, c the Neumaier correction.
@@ -164,228 +172,6 @@ def _conv_fwd_kernel(
     tl.store(optr, acc, mask=ow_valid[:, None] & oc_valid[None, :])
 
 
-# ---------------------------------------------------------------------------
-# backward: gradient wrt the input (transposed convolution = gather over OC)
-# ---------------------------------------------------------------------------
-@triton.jit
-def _conv_bwd_x_kernel(
-    g_ptr,
-    w_ptr,
-    dx_ptr,
-    N,
-    IC,
-    H,
-    W,
-    OC,
-    OH,
-    OW,
-    PH,
-    PW,
-    SH,
-    SW,
-    sgn,
-    sgc,
-    sgh,
-    sgw,
-    swo,
-    swc,
-    swh,
-    sww,
-    sdn,
-    sdc,
-    sdh,
-    sdw,
-    BLOCK_W: tl.constexpr,
-    BLOCK_IC: tl.constexpr,
-    BLOCK_OC: tl.constexpr,
-    KH: tl.constexpr,
-    KW: tl.constexpr,
-):
-    pid_w = tl.program_id(0)
-    ih = tl.program_id(1)
-    pid_n = tl.program_id(2)
-
-    col = pid_w * BLOCK_W + tl.arange(0, BLOCK_W)
-    col_valid = col < W
-    ic = tl.arange(0, BLOCK_IC)
-    ic_valid = ic < IC
-    occ = tl.arange(0, BLOCK_OC)
-    oc_valid = occ < OC
-
-    s = tl.zeros((BLOCK_W, BLOCK_IC), dtype=tl.float32)
-    c = tl.zeros((BLOCK_W, BLOCK_IC), dtype=tl.float32)
-    g_n = g_ptr + pid_n * sgn
-
-    for kh_i in tl.static_range(0, KH):
-        num = ih + PH - kh_i
-        oh = num // SH
-        ok_h = (num >= 0) & (num - oh * SH == 0) & (oh < OH)
-        for kw_i in tl.static_range(0, KW):
-            numw = col + PW - kw_i
-            ow = numw // SW
-            ok_w = col_valid & (numw >= 0) & (numw - ow * SW == 0) & (ow < OW)
-            m = ok_h & ok_w
-            gv = tl.load(
-                g_n + occ[:, None] * sgc + (oh * sgh + ow * sgw)[None, :],
-                mask=oc_valid[:, None] & m[None, :],
-                other=0.0,
-            )
-            # w[oc, ic, kh, kw] read as a [BLOCK_OC, BLOCK_IC] tile so its leading
-            # axis matches the contraction axis of trans(gv).
-            wv = tl.load(
-                w_ptr
-                + occ[:, None] * swo
-                + ic[None, :] * swc
-                + (kh_i * swh + kw_i * sww),
-                mask=oc_valid[:, None] & ic_valid[None, :],
-                other=0.0,
-            )
-            v = tl.dot(tl.trans(gv), wv, input_precision="ieee")
-            t = s + v
-            c += tl.where(tl.abs(s) >= tl.abs(v), (s - t) + v, (v - t) + s)
-            s = t
-
-    tl.store(
-        dx_ptr + pid_n * sdn + ic[None, :] * sdc + (ih * sdh + col * sdw)[:, None],
-        s + c,
-        mask=col_valid[:, None] & ic_valid[None, :],
-    )
-
-
-# ---------------------------------------------------------------------------
-# backward: gradient wrt the weight (reduction over (n, oh, ow))
-# ---------------------------------------------------------------------------
-@triton.jit
-def _conv_bwd_w_kernel(
-    g_ptr,
-    x_ptr,
-    dw_ptr,
-    N,
-    IC,
-    H,
-    W,
-    OC,
-    OH,
-    OW,
-    PH,
-    PW,
-    SH,
-    SW,
-    KH,
-    KW,
-    sgn,
-    sgc,
-    sgh,
-    sgw,
-    sxn,
-    sxc,
-    sxh,
-    sxw,
-    NSPLIT: tl.constexpr,
-    BLOCK_SP: tl.constexpr,
-    BLOCK_OC: tl.constexpr,
-    BLOCK_IC: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    kh = tl.program_id(1)
-    kw = tl.program_id(2)
-
-    nspatial = N * OH * OW
-    chunk = (nspatial + NSPLIT - 1) // NSPLIT
-    start = pid * chunk
-    stop = tl.minimum(start + chunk, nspatial)
-
-    oc = tl.arange(0, BLOCK_OC)
-    ic = tl.arange(0, BLOCK_IC)
-    oc_valid = oc < OC
-    ic_valid = ic < IC
-    offs = tl.arange(0, BLOCK_SP)
-
-    acc = tl.zeros((BLOCK_OC, BLOCK_IC), dtype=tl.float32)
-    s = start
-    while s < stop:
-        sp = s + offs
-        spm = sp < stop
-        n = sp // (OH * OW)
-        rem = sp - n * (OH * OW)
-        oh = rem // OW
-        ow = rem - oh * OW
-        ih = oh * SH - PH + kh
-        iw = ow * SW - PW + kw
-        iok = spm & (ih >= 0) & (ih < H) & (iw >= 0) & (iw < W)
-        gv = tl.load(
-            g_ptr + n * sgn + oc[:, None] * sgc + (oh * sgh + ow * sgw)[None, :],
-            mask=oc_valid[:, None] & iok[None, :],
-            other=0.0,
-        )
-        xv = tl.load(
-            x_ptr + n * sxn + ic[:, None] * sxc + (ih * sxh + iw * sxw)[None, :],
-            mask=ic_valid[:, None] & iok[None, :],
-            other=0.0,
-        )
-        # per-(n,oh,ow) column sums of the product; masked lanes contribute 0.
-        acc += tl.sum(gv[:, None, :] * xv[None, :, :], axis=2)
-        s += BLOCK_SP
-
-    tl.atomic_add(
-        dw_ptr
-        + oc[:, None] * (IC * KH * KW)
-        + ic[None, :] * (KH * KW)
-        + (kh * KW + kw),
-        acc,
-        mask=oc_valid[:, None] & ic_valid[None, :],
-    )
-
-
-# ---------------------------------------------------------------------------
-# backward: gradient wrt the bias
-# ---------------------------------------------------------------------------
-@triton.jit
-def _conv_bwd_b_kernel(
-    g_ptr,
-    db_ptr,
-    N,
-    OC,
-    OH,
-    OW,
-    sgn,
-    sgc,
-    sgh,
-    sgw,
-    NSPLIT: tl.constexpr,
-    BLOCK_SP: tl.constexpr,
-    BLOCK_OC: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    nspatial = N * OH * OW
-    chunk = (nspatial + NSPLIT - 1) // NSPLIT
-    start = pid * chunk
-    stop = tl.minimum(start + chunk, nspatial)
-
-    oc = tl.arange(0, BLOCK_OC)
-    oc_valid = oc < OC
-    offs = tl.arange(0, BLOCK_SP)
-
-    acc = tl.zeros((BLOCK_OC,), dtype=tl.float32)
-    s = start
-    while s < stop:
-        sp = s + offs
-        spm = sp < stop
-        n = sp // (OH * OW)
-        rem = sp - n * (OH * OW)
-        oh = rem // OW
-        ow = rem - oh * OW
-        gv = tl.load(
-            g_ptr + n * sgn + oc[:, None] * sgc + (oh * sgh + ow * sgw)[None, :],
-            mask=oc_valid[:, None] & spm[None, :],
-            other=0.0,
-        )
-        acc += tl.sum(gv, axis=1)
-        s += BLOCK_SP
-    tl.atomic_add(db_ptr + oc, acc, mask=oc_valid)
-
-
-# ---------------------------------------------------------------------------
 # host helpers
 # ---------------------------------------------------------------------------
 def _p2(v):
@@ -514,13 +300,17 @@ def _to_dev(t):
     return t.to(_device())
 
 
-def _forward(shape, input, weight, bias):
+def _forward(shape, input, weight, bias, grad_out=None, needs=None):
     batch, ic, h, w, oc, kh, kw, oh, ow, ph, pw, sh, sw = shape
     x = _to_dev(input)
     wt = _to_dev(weight)
     bdev = _to_dev(bias)
-    out = torch.empty((batch, oc, oh, ow), dtype=torch.float32, device=x.device)
-    if out.numel() == 0:
+    out = (
+        _to_dev(grad_out)
+        if needs is not None
+        else torch.empty((batch, oc, oh, ow), dtype=torch.float32, device=x.device)
+    )
+    if needs is None and out.numel() == 0:
         return out
 
     # A program's tile stays inside one output row, so BLOCK_W never exceeds OW
@@ -536,8 +326,11 @@ def _forward(shape, input, weight, bias):
     # occupancy limiter the profile identified (long_scoreboard stalls at 12.5%
     # occupancy).  The narrow small-shape path is launch bound and keeps 4.
     num_warps = 8 if (ow >= 64 and ic * kh * kw > 1) else 4
-    grid = (triton.cdiv(ow, block_w), oh, batch)
-    _conv_fwd_kernel[grid](
+    grid = (triton.cdiv(ow, block_w) * triton.cdiv(oc, block_oc), oh, batch)
+    return conv_launch(
+        _conv_fwd_kernel,
+        grid,
+        needs,
         x,
         wt,
         bdev if bdev is not None else wt,
@@ -571,6 +364,7 @@ def _forward(shape, input, weight, bias):
         # stride-2 overflow into NaN where the oracle reports +-inf, so it is
         # engaged only where the contraction actually has rounding error to
         # recover (see the module docstring).
+        TILE_OC=oc > block_oc,
         COMPENSATE=(sh == 1 and sw == 1 and ic * kh * kw > 1),
         BLOCK_W=block_w,
         BLOCK_OC=block_oc,
@@ -578,109 +372,6 @@ def _forward(shape, input, weight, bias):
         KW=kw,
         num_warps=num_warps,
     )
-    return out
-
-
-def _backward(shape, input, weight, grad_out):
-    batch, ic, h, w, oc, kh, kw, oh, ow, ph, pw, sh, sw = shape
-    x = _to_dev(input)
-    wt = _to_dev(weight)
-    g = _to_dev(grad_out)
-    dx = torch.zeros((batch, ic, h, w), dtype=torch.float32, device=x.device)
-    dw = torch.zeros((oc, ic, kh, kw), dtype=torch.float32, device=x.device)
-    db = torch.zeros((oc,), dtype=torch.float32, device=x.device)
-
-    if dx.numel() > 0:
-        block_ic = max(16, _p2(ic))
-        block_w = max(16, min(64, _p2(w)))
-        grid = (triton.cdiv(w, block_w), h, batch)
-        _conv_bwd_x_kernel[grid](
-            g,
-            wt,
-            dx,
-            batch,
-            ic,
-            h,
-            w,
-            oc,
-            oh,
-            ow,
-            ph,
-            pw,
-            sh,
-            sw,
-            g.stride(0),
-            g.stride(1),
-            g.stride(2),
-            g.stride(3),
-            wt.stride(0),
-            wt.stride(1),
-            wt.stride(2),
-            wt.stride(3),
-            dx.stride(0),
-            dx.stride(1),
-            dx.stride(2),
-            dx.stride(3),
-            BLOCK_W=block_w,
-            BLOCK_IC=block_ic,
-            BLOCK_OC=max(16, _p2(oc)),
-            KH=kh,
-            KW=kw,
-            num_warps=4,
-        )
-
-    if dw.numel() > 0:
-        nsplit = 4
-        _conv_bwd_w_kernel[(nsplit, kh, kw)](
-            g,
-            x,
-            dw,
-            batch,
-            ic,
-            h,
-            w,
-            oc,
-            oh,
-            ow,
-            ph,
-            pw,
-            sh,
-            sw,
-            kh,
-            kw,
-            g.stride(0),
-            g.stride(1),
-            g.stride(2),
-            g.stride(3),
-            x.stride(0),
-            x.stride(1),
-            x.stride(2),
-            x.stride(3),
-            NSPLIT=nsplit,
-            BLOCK_SP=64,
-            BLOCK_OC=max(16, _p2(oc)),
-            BLOCK_IC=max(16, _p2(ic)),
-            num_warps=4,
-        )
-
-    if db.numel() > 0:
-        _conv_bwd_b_kernel[(4,)](
-            g,
-            db,
-            batch,
-            oc,
-            oh,
-            ow,
-            g.stride(0),
-            g.stride(1),
-            g.stride(2),
-            g.stride(3),
-            NSPLIT=4,
-            BLOCK_SP=64,
-            BLOCK_OC=max(16, _p2(oc)),
-            num_warps=4,
-        )
-    return dx, dw, db
 
 
 class _ConvFunction(torch.autograd.Function):
@@ -689,7 +380,6 @@ class _ConvFunction(torch.autograd.Function):
         out = _forward(shape, input, weight, bias)
         ctx.save_for_backward(input, weight)
         ctx.shape = shape
-        ctx.has_bias = bias is not None
         # The kernels run on the accelerator, but the pytests build the operands
         # on the host and autograd validates both the sampling result and every
         # returned gradient against them, so each tensor goes back to the device
@@ -702,12 +392,15 @@ class _ConvFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         input, weight = ctx.saved_tensors
-        dx, dw, db = _backward(ctx.shape, input, weight, grad_out)
-        dx = dx.to(ctx.input_device)
-        dw = dw.to(ctx.weight_device)
-        if not ctx.has_bias:
-            return dx, dw, None, None
-        return dx, dw, db.to(ctx.bias_device), None
+        needs = ctx.needs_input_grad[:3]
+        # The affine bias needs no extra saved point.
+        bias = input.new_zeros(weight.shape[0]) if needs[2] else None
+        grads = _forward(ctx.shape, input, weight, bias, grad_out, needs)
+        devices = (ctx.input_device, ctx.weight_device, ctx.bias_device)
+        return (
+            *(g.to(d) if g is not None else None for g, d in zip(grads, devices)),
+            None,
+        )
 
 
 def nnpack_spatial_convolution(input, weight, bias, padding, stride=[1, 1], **kwargs):
@@ -739,7 +432,11 @@ def nnpack_spatial_convolution(input, weight, bias, padding, stride=[1, 1], **kw
         out.copy_(result if out.is_cuda else result.to(out.device))
         return out
 
-    if torch.is_grad_enabled() and (input.requires_grad or weight.requires_grad):
+    if torch.is_grad_enabled() and (
+        input.requires_grad
+        or weight.requires_grad
+        or (bias is not None and bias.requires_grad)
+    ):
         return _ConvFunction.apply(input, weight, bias, shape)
 
     result = _forward(shape, input, weight, bias)
