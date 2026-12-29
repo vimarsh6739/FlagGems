@@ -376,6 +376,10 @@ def _coalesced_vjp(grad, nnz, shape, k, ks, kd, dtype):
     dense = tuple(shape[k:])
     kept = tuple(shape[d] for d in kd)
     seed = grad._values().expand((nnz,) + kept) if ks else grad.expand(kept)
+    if not kept and not ks:
+        from flag_gems.ops._sparse_sum import _total_vjp
+
+        return _total_vjp(seed, (nnz,) + dense, dtype)
     if not ks:
         seed = _row_vjp(seed, (nnz,) + kept, dtype)
     if len(kd) < len(dense):
@@ -494,7 +498,7 @@ def _sparse_sum_backward(grad, self, dim, out=None):
     # Differentiate real reductions. ATen also exposes this function
     # for copies, discrete values and independent regather requests.
     real = self.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
-    if n_elem and real and (not ks and kd or same_row and len(kd) < len(dense_sizes)):
+    if n_elem and real and (not ks or same_row and len(kd) < len(dense_sizes)):
         out_vals = _coalesced_vjp(grad, nnz, shape, k, ks, kd, self.dtype)
     elif not n_elem:
         out_vals = torch.empty(

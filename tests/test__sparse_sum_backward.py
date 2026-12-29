@@ -967,6 +967,8 @@ def test_vtc_sparse_sum_partials():
         ((5, 9, 7), (2, 4)),
         ((9, 3, 5), (0, 1, 3)),
         ((37, 9), (2, 3)),
+        ((), (0, 1)),
+        ((17, 3), (0, 1, 2, 3)),
     ],
 )
 def test_vtc_sparse_sum_axes(dense, dims, dtype):

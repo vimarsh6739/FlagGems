@@ -713,3 +713,24 @@ def _partial_vjp(seed, shape, dtype):
         BLOCK=1024,
         MODE=mode,
     )
+
+
+def _total_vjp(seed, shape, dtype):
+    # Both stages are linear. Their VJPs need only the shapes and modes,
+    # so no partials are saved or recomputed.
+    count = _numel(shape)
+    if not count:
+        return torch.zeros(shape, dtype=dtype, device=seed.device)
+    rows = triton.cdiv(count, 1024)
+    mode, acc = _acc_mode(dtype)
+    mid = torch.zeros(rows, dtype=acc, device=seed.device)
+    dmid = linear_vjp(
+        _ssum_stage2.jit_function,
+        (1,),
+        _acc_seed(seed, acc),
+        mid,
+        rows,
+        BLOCK=triton.next_power_of_2(rows),
+        MODE=mode,
+    )
+    return _partial_vjp(dmid, shape, dtype)
