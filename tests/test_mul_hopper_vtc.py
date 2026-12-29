@@ -20,6 +20,7 @@ import flag_gems
         ("dense", (True, True)),
         ("dense", (True, False)),
         ("dense", (False, True)),
+        ("scalar", (True, False)),
     ],
 )
 def test_mul_vtc_hopper(kind, needs):
@@ -32,6 +33,18 @@ def test_mul_vtc_hopper(kind, needs):
     def rand(*shape):
         return torch.randn(shape, device=flag_gems.device)
 
+    if kind == "scalar":
+        x = rand(1031)
+        y = module.mul(x, -0.625)
+        g = rand(*x.shape)
+        a = x.cpu().double().requires_grad_()
+        ref = a * (-0.625)
+        torch.testing.assert_close(y.cpu(), ref.float())
+        (dx,) = torch.autograd.grad(ref, a, g.cpu().double())
+        torch.testing.assert_close(
+            module.hopper_scalar_vjp(g, x, -0.625).cpu(), dx.float()
+        )
+        return
     if kind == "dense":
         x, w = rand(67, 73), rand(67, 73)
     else:

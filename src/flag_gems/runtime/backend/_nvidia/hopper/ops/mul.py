@@ -8,6 +8,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.ops.mul import MulFunction, _contiguous_configs, _dtype_name
 from flag_gems.ops.mul import _launch_2d_broadcast as _launch_runtime_2d_broadcast
@@ -699,3 +700,29 @@ def try_train_head_mul(x, w):
     ):
         return None
     return _Heads.apply(x, w)
+
+
+def hopper_scalar_vjp(grad_output, x, scalar):
+    if (
+        not x.is_contiguous()
+        or x.shape != grad_output.shape
+        or x.dtype != grad_output.dtype
+    ):
+        raise ValueError("Expected a contiguous tensor and matching cotangent")
+    n = x.numel()
+    dx = torch.zeros_like(x)
+    with torch_device_fn.device(x.device):
+        if n:
+            fn = mul_scalar_kernel.jit_function
+            reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("x_ptr",))
+            reverse[(triton.cdiv(n, 256),)](
+                vtc.Duplicated(x.resolve_neg(), dx),
+                vtc.DuplicatedNoNeed.from_seed(grad_output.resolve_neg().contiguous()),
+                scalar,
+                n,
+                dtype=_dtype_name(x.dtype),
+                BLOCK_SIZE=256,
+                IS_BOOL=False,
+                EVEN_SIZE=n % 256 == 0,
+            )
+    return dx
