@@ -20,12 +20,13 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.exp import exp
+from flag_gems.ops.exp import exp, exp_func
 from flag_gems.ops.matrix_exp_backward import _extract_kernel
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -365,13 +366,7 @@ def _matrix_exp_square_kernel(
 class LinalgMatrixExpFunction(torch.autograd.Function):
     """Autograd wrapper for ``torch.linalg.matrix_exp``.
 
-    ATen has no ``linalg_matrix_exp_backward`` operator: the native derivative
-    is the C++ helper ``linalg_matrix_exp_differential``, which exponentiates
-    the block matrix ``[[A^T, G], [0, A^T]]`` and returns the top-right block.
-    :func:`linalg_matrix_exp_backward` reproduces that differential with
-    Triton kernels, so it is carried on the Python entry point and ``forward``
-    keeps the existing Triton matrix exponential.
-
+    Use a VTC pullback of the selected primal and retain only its input.
     The backward is first-order and does not build a graph for a further
     derivative with respect to the incoming gradient.
     """
@@ -643,13 +638,7 @@ def _linalg_matrix_exp_impl(A):
 
 
 def linalg_matrix_exp_backward(A, grad):
-    """Adjoint of the matrix exponential (the Frechet derivative).
-
-    Mirrors ATen's ``linalg_matrix_exp_differential``: exponentiate
-    ``[[A^T, G], [0, A^T]]`` with the same Triton scaling-and-squaring path as
-    the forward and keep the top-right block. The block assembly and extraction
-    are Triton kernels; the exponential itself is :func:`_linalg_matrix_exp_impl`.
-    """
+    """First-order VJP at A, using the same matrix size as the primal."""
     orig_shape = A.shape
     n = orig_shape[-1]
     if n == 0:
@@ -661,6 +650,9 @@ def linalg_matrix_exp_backward(A, grad):
     batch_count = a_flat.shape[0]
     if batch_count == 0:
         return grad.clone()
+
+    if n == 1:
+        return pointwise_vjp(exp_func, grad, A)[0]
 
     dtype = A.dtype
     device = A.device

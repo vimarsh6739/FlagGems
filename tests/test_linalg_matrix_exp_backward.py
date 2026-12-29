@@ -137,3 +137,36 @@ def test_linalg_matrix_exp_backward_no_grad_input(dtype):
     out_grad = torch.randn((2, 3, 3), dtype=dtype, device=flag_gems.device)
     res_grad, ref_grad = _grad_pair(inp, out_grad)
     utils.gems_assert_close(res_grad, ref_grad, dtype, reduce_dim=3)
+
+
+@pytest.mark.linalg_matrix_exp_backward
+@pytest.mark.parametrize("dtype", MATRIX_EXP_BACKWARD_DTYPES)
+@pytest.mark.parametrize("batch,n", [(3, 1)])
+def test_vtc_matrix_exp(batch, n, dtype):
+    torch.manual_seed(42)
+    x = _scaled_randn((batch, n, n), dtype).transpose(-2, -1)
+    x[0].zero_()
+    x[1].mul_(2.0)
+    x.requires_grad_()
+    point = x.detach().cpu().double().requires_grad_()
+    original = x.detach().clone()
+    y = flag_gems.linalg_matrix_exp(x)
+    ref = torch.linalg.matrix_exp(point)
+    tol = 3e-6 if dtype == torch.float32 else 1e-11
+
+    def check(a, b):
+        err = a.detach().cpu().double() - b.detach()
+        assert err.norm() <= tol * b.norm()
+        assert err.abs().max() <= 3 * tol * b.abs().max()
+
+    check(y, ref)
+    g = torch.randn_like(y.transpose(-2, -1)).transpose(-2, -1)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        (dx,) = torch.autograd.grad(y, x, seed, retain_graph=True)
+        (expect,) = torch.autograd.grad(
+            ref, point, seed.cpu().double(), retain_graph=True
+        )
+        check(dx, expect)
+        assert torch.equal(x, original)
+        assert torch.equal(seed, old)
