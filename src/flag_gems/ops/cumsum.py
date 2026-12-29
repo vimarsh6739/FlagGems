@@ -1172,3 +1172,22 @@ def cumsum_rows_vjp(grad, x):
         block,
         num_warps=8 if block > 2048 else 4,
     )
+
+
+def cumsum_flat_vjp(grad, x):
+    """The one-part column scan does not require a carry tensor."""
+    n = x.numel()
+    if n > 4096:
+        raise NotImplementedError("Expected a single scan partition")
+    if grad.shape != x.shape:
+        raise ValueError("Wrong cumsum seed shape")
+    return linear_vjp(
+        scan_part_sum_kernel.jit_function,
+        (1,),
+        grad,
+        x.contiguous(),
+        None,
+        n,
+        1,
+        triton.next_power_of_2(max(1, n)),
+    )
