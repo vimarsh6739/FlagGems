@@ -278,7 +278,7 @@ def test_smooth_l1_loss_backward_negative_beta():
 
 
 @pytest.mark.smooth_l1_loss_backward
-@pytest.mark.parametrize("mode", ["none"])
+@pytest.mark.parametrize("mode", ["none", "mean", "sum"])
 def test_smooth_l1_loss_vjp(mode):
     x = torch.randn(13, 79, device=flag_gems.device)
     target = torch.randn_like(x)

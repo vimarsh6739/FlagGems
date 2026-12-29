@@ -57,6 +57,7 @@ def _smooth_l1_loss_partial_sum_kernel(
     beta: tl.constexpr,
     reduction: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    DIVISOR: tl.constexpr = None,
 ):
     pid = tl.program_id(0)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -72,7 +73,7 @@ def _smooth_l1_loss_partial_sum_kernel(
     loss = tl.where(mask, loss, 0.0)
     acc = tl.sum(loss, axis=0)
     if reduction == 1:
-        acc = acc / n_elements
+        acc = acc / (n_elements if DIVISOR is None else DIVISOR)
     tl.store(mid + pid, acc)
 
 
@@ -86,7 +87,7 @@ def _smooth_l1_loss_sum_kernel(mid, out, mid_size, BLOCK_MID: tl.constexpr):
 
 
 @triton.jit
-def _smooth_l1_loss_backward_kernel(
+def _cuda_l1_backward_kernel(
     grad_output,
     inp,
     target,
@@ -106,10 +107,7 @@ def _smooth_l1_loss_backward_kernel(
     target_val = tl.load(target + offsets, mask=mask, other=0.0).to(tl.float32)
     diff = inp_val - target_val
 
-    if beta == 0.0:
-        grad = tl.where(diff == 0.0, float("nan"), tl.where(diff > 0.0, 1.0, -1.0))
-    else:
-        grad = tl.where(diff < -beta, -1.0, tl.where(diff > beta, 1.0, diff / beta))
+    grad = tl.where(diff == 0.0, float("nan"), tl.where(diff > 0.0, 1.0, -1.0))
 
     if GRAD_OUTPUT_SCALAR:
         grad_out = tl.load(grad_output).to(tl.float32)
@@ -279,7 +277,7 @@ def smooth_l1_loss_backward(
 ) -> torch.Tensor:
     logger.debug("GEMS SMOOTH_L1_LOSS_BACKWARD")
     reduction = _normalize_reduction(reduction)
-    if beta > 0 and reduction == 0:
+    if beta > 0:
         return smooth_l1_primal_vjp(grad_output, input, target, reduction, beta)
 
     # The independent CUDA L1 schema at beta=0 prescribes NaN for equal
@@ -294,7 +292,7 @@ def smooth_l1_loss_backward(
 
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     with torch_device_fn.device(input.device):
-        _smooth_l1_loss_backward_kernel[grid](
+        _cuda_l1_backward_kernel[grid](
             grad_output,
             input,
             target,
@@ -321,4 +319,16 @@ def smooth_l1_primal_vjp(grad_output, input, target, reduction, beta):
         return loss_vjp(
             _smooth_l1_loss_kernel, grad_output, input, target, 1024, beta=float(beta)
         )
-    raise ValueError("Expected an unreduced smooth L1 loss")
+    # The standalone mean callback uses the prediction extent before
+    # any expansion, even when the labels change the broadcast shape.
+    return loss_vjp(
+        _smooth_l1_loss_partial_sum_kernel,
+        grad_output,
+        input,
+        target,
+        1024,
+        terminal=_smooth_l1_loss_sum_kernel,
+        beta=float(beta),
+        reduction=reduction,
+        DIVISOR=reduction_elements,
+    )
