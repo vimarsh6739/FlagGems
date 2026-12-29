@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -53,19 +54,41 @@ def lerp_scalar_kernel_tail(input, end, weight):
     return end - (end - input) * (1 - weight)
 
 
-def lerp_backward(grad_output, input, end, weight):
-    """Backward of ``lerp``.
+def _lerp_vjp(fn, g, x, y, w, needs):
+    active = tuple(i for i, needed in enumerate(needs) if needed)
+    if not active:
+        return None, None, None
+    # Reuse the original node's operands. Separate aliased read-only
+    # points so each role has an independent input shadow.
+    seen = set()
 
-    ``d/input = grad * (1 - weight)``, ``d/end = grad * weight`` and, for a
-    tensor weight, ``d/weight = grad * (end - input)``. A scalar weight has no
-    gradient.
-    """
+    def bind(t):
+        if not torch.is_tensor(t):
+            return t
+        t = t.resolve_neg()
+        addr = t.untyped_storage().data_ptr()
+        if addr in seen:
+            t = t.clone()
+        seen.add(addr)
+        return t
+
+    g = bind(g)
+    args = tuple(bind(t) for t in (x, y, w))
+    grads = pointwise_vjp(fn, g, *args, active=active)
+    result = dict(zip(active, grads))
+    return tuple(result.get(i) for i in range(3))
+
+
+def lerp_backward(grad_output, input, end, weight):
+    """Return elementwise gradients. A scalar weight is passive."""
     logger.debug("GEMS LERP_BACKWARD")
+    if torch.is_tensor(weight):
+        return _lerp_vjp(
+            lerp_tensor_kernel, grad_output, input, end, weight, (True, True, True)
+        )
+
     grad_input = grad_output * (1 - weight)
     grad_end = grad_output * weight
-    if torch.is_tensor(weight):
-        grad_weight = grad_output * (end - input)
-        return grad_input, grad_end, grad_weight
     return grad_input, grad_end, None
 
 
@@ -78,7 +101,9 @@ class LerpTensorOpFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         input, end, weight = ctx.saved_tensors
-        return lerp_backward(grad_output, input, end, weight)
+        return _lerp_vjp(
+            lerp_tensor_kernel, grad_output, input, end, weight, ctx.needs_input_grad
+        )
 
 
 class LerpScalarOpFunction(torch.autograd.Function):

@@ -190,3 +190,57 @@ def test_lerp_scalar_backward(shape, dtype):
     assert res_direct[2] is None
     utils.gems_assert_close(res_direct[0], ref_grads[0], dtype)
     utils.gems_assert_close(res_direct[1], ref_grads[1], dtype)
+
+
+@pytest.mark.lerp_backward
+@pytest.mark.parametrize("mode", ["tensor"])
+@pytest.mark.parametrize("active", ["all", "input", "end"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_lerp(mode, active, dtype):
+    torch.manual_seed(411)
+
+    def rand(*shape):
+        return torch.randn(shape, device=flag_gems.device, dtype=dtype)
+
+    x, y = rand(45, 1), rand(1, 59)
+    if mode == "tensor":
+        w = rand(45, 59)
+        w[:2].fill_(0.5)
+        args = [x, y, w]
+        fn = flag_gems.lerp_tensor
+        oracle = torch.lerp
+    else:
+        w = -0.875 if mode == "head" else 0.5
+        args = [x, y]
+        fn = lambda a, b: flag_gems.lerp_scalar(a, b, w)
+        oracle = lambda a, b: torch.lerp(a, b, w)
+    ids = list(range(len(args))) if active == "all" else [int(active == "end")]
+    for i in ids:
+        args[i].requires_grad_()
+    ref = [x.detach().cpu().double().requires_grad_() for x in args]
+    g = rand(59, 45).t()
+    before = [v.detach().clone() for v in (*args, g)]
+    target = oracle(*ref)
+    out = fn(*args)
+
+    def check(got, want):
+        err = (got.detach().cpu().double() - want.detach()).abs()
+        l2, peak = {
+            torch.float32: (3e-6, 1e-5),
+            torch.float16: (0.002, 0.005),
+            torch.bfloat16: (0.008, 0.016),
+        }[dtype]
+        assert err.norm() <= l2 * want.norm()
+        assert err.max() <= peak * want.abs().max()
+
+    check(out, target)
+    for seed in (g, torch.zeros_like(g), g):
+        actual = torch.autograd.grad(
+            out, [args[i] for i in ids], seed, retain_graph=True
+        )
+        expected = torch.autograd.grad(
+            target, [ref[i] for i in ids], seed.cpu().double(), retain_graph=True
+        )
+        for got, want in zip(actual, expected):
+            check(got, want)
+    assert all(torch.equal(v, w) for v, w in zip((*args, g), before))
