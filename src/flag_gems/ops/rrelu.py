@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +30,8 @@ logger = logging.getLogger(__name__)
 @triton.jit
 def rrelu_forward(x, slope):
     xf = x.to(tl.float32)
-    return tl.where(xf >= 0, xf, xf * slope).to(x.dtype)
+    # ATen takes the negative branch at exactly zero in reverse.
+    return tl.where(xf > 0, xf, xf * slope).to(x.dtype)
 
 
 @pointwise_dynamic(is_tensor=[True, True], promotion_methods=[(0, 1, "DEFAULT")])
@@ -38,6 +40,19 @@ def rrelu_with_noise_forward(x, noise):
     xf = x.to(tl.float32)
     nf = noise.to(tl.float32)
     return tl.where(xf >= 0, xf, xf * nf).to(x.dtype)
+
+
+class _Rrelu(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, slope):
+        ctx.slope = slope
+        ctx.save_for_backward(x)
+        return rrelu_forward(x, slope)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (x,) = ctx.saved_tensors
+        return pointwise_vjp(rrelu_forward, grad.resolve_neg(), x, ctx.slope)[0], None
 
 
 def _check_args(lower, upper, generator):
@@ -58,6 +73,8 @@ def rrelu(self, lower=0.125, upper=0.33333333333333331, training=False, generato
         return rrelu_with_noise_forward(self, noise)
     else:
         slope = (lower + upper) * 0.5
+        if self.requires_grad and torch.is_grad_enabled():
+            return _Rrelu.apply(self, slope)
         return rrelu_forward(self, slope)
 
 

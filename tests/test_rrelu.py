@@ -46,3 +46,27 @@ def test_rrelu_(shape, dtype):
     res_out = flag_gems.rrelu_(inp, training=False)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.rrelu
+@pytest.mark.parametrize("training", [False])
+def test_vtc_rrelu(training):
+    x = torch.linspace(-1.0, 1.0, 257, device=flag_gems.device, requires_grad=True)
+    original = x.detach().clone()
+    with torch.random.fork_rng(devices=[x.device]):
+        torch.manual_seed(124)
+        noise = torch.rand_like(x) * 0.25 + 0.125
+        torch.manual_seed(124)
+        y = flag_gems.rrelu(x, 0.125, 0.375, training=training)
+    r = x.detach().cpu().double().requires_grad_()
+    slope = noise.cpu().double() if training else 0.25
+    z = torch.where(r > 0.0, r, r * slope)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=3e-6, atol=2e-6)
+    seed = torch.cos(x.detach() * 6.0) + 0.375
+    for g in (seed, torch.zeros_like(seed), -seed, seed):
+        saved = g.clone()
+        (actual,) = torch.autograd.grad(y, x, g, retain_graph=True)
+        (want,) = torch.autograd.grad(z, r, g.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(actual.cpu(), want.float(), rtol=3e-6, atol=2e-6)
+        assert torch.equal(saved, g)
+        assert torch.equal(x, original)
