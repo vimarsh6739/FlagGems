@@ -18,9 +18,9 @@ import logging
 
 import torch
 import triton
-import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.vtc import pointwise_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -53,29 +53,20 @@ def _check_alpha(alpha, integral: bool):
         raise RuntimeError(_ALPHA_MUST_NOT_BE_FLOAT)
 
 
-@pointwise_dynamic(
-    is_tensor=[True, False],
-    num_outputs=2,
-    promotion_methods=[(0, 1, "DEFAULT"), (0, 1, "DEFAULT")],
-)
-@triton.jit
-def rsub_backward_kernel(grad_output, alpha):
-    grad = grad_output
-    if grad.dtype != tl.float64:
-        grad = grad.to(tl.float32)
-    return -grad * alpha, grad
+def _rsub_vjp(grad_output, alpha, active, types):
+    a = grad_output.new_zeros(grad_output.shape)
+    b = grad_output.new_zeros(grad_output.shape)
+    grads = [None, None]
+    for i, g in zip(
+        active, pointwise_vjp(rsub_func, grad_output, a, b, alpha, active=active)
+    ):
+        grads[i] = g.to(types[i]) if types[i] is not None else g
+    return tuple(grads)
 
 
 def rsub_backward(grad_output, alpha=1, *, self_dtype=None, other_dtype=None):
-    """Return both rsub tensor gradients from one fused Triton launch."""
-    logger.debug("GEMS RSUB_BACKWARD")
-    # Explicit destinations fold mixed-dtype casts into the kernel stores.
-    outputs = {}
-    if self_dtype is not None and self_dtype != grad_output.dtype:
-        outputs["out0"] = torch.empty_like(grad_output, dtype=self_dtype)
-    if other_dtype is not None and other_dtype != grad_output.dtype:
-        outputs["out1"] = torch.empty_like(grad_output, dtype=other_dtype)
-    return rsub_backward_kernel(grad_output, alpha, **outputs)
+    """Compute both tensor gradients from the affine primal at zero."""
+    return _rsub_vjp(grad_output, alpha, (0, 1), (self_dtype, other_dtype))
 
 
 class RsubTensorAutogradFunction(torch.autograd.Function):
@@ -94,11 +85,9 @@ class RsubTensorAutogradFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        grad_self, grad_other = rsub_backward(
-            grad_output,
-            ctx.alpha,
-            self_dtype=ctx.self_dtype,
-            other_dtype=ctx.other_dtype,
+        active = tuple(i for i in (0, 1) if ctx.needs_input_grad[i])
+        grad_self, grad_other = _rsub_vjp(
+            grad_output, ctx.alpha, active, (ctx.self_dtype, ctx.other_dtype)
         )
         return grad_self, grad_other, None
 

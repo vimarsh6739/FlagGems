@@ -217,6 +217,7 @@ def test_rsub_backward_single_kernel(dtypes):
         torch.rsub(*ref_inputs, alpha=0.5), ref_inputs, to_reference(grad)
     )
 
+    torch.autograd.grad(out, inputs, grad, retain_graph=True)
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         results = torch.autograd.grad(out, inputs, grad)
         flag_gems.runtime.torch_device_fn.synchronize()
@@ -230,7 +231,7 @@ def test_rsub_backward_single_kernel(dtypes):
         for event in prof.key_averages()
         if event.device_time_total > 0
     ]
-    kernels = [item for item in launches if "rsub_backward" in item[0].lower()]
+    kernels = [item for item in launches if "revdiffersub_func" in item[0].lower()]
     assert len(kernels) == 1 and kernels[0][1] == 1, launches
 
 
@@ -251,3 +252,25 @@ def test_rsub_backward_mixed_dtype_broadcast(values):
     actual = torch.autograd.grad(flag_gems.rsub_tensor(*inputs), inputs, grad)
     for actual_grad, expected_grad in zip(actual, expected):
         gems_assert_equal(actual_grad, to_reference(expected_grad))
+
+
+@pytest.mark.rsub_backward
+@pytest.mark.parametrize("active", [(0,), (1,), (0, 1)])
+def test_rsub_tensor_vtc_activity(active):
+    xs = [torch.randn((17, 33), device=flag_gems.device) for _ in range(2)]
+    for i in active:
+        xs[i].requires_grad_()
+    points = [x.detach().cpu().double().requires_grad_(x.requires_grad) for x in xs]
+    out = flag_gems.rsub_tensor(*xs, alpha=-0.75)
+    gold = torch.rsub(*points, alpha=-0.75)
+    torch.testing.assert_close(out.cpu(), gold.float())
+    seed = torch.randn_like(out)
+    before = seed.clone()
+    for dy in (seed, torch.zeros_like(seed), seed):
+        grads = torch.autograd.grad(out, [xs[i] for i in active], dy, retain_graph=True)
+        refs = torch.autograd.grad(
+            gold, [points[i] for i in active], dy.cpu().double(), retain_graph=True
+        )
+        for a, b in zip(grads, refs):
+            torch.testing.assert_close(a.cpu(), b.float())
+        assert torch.equal(before, seed)
