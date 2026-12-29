@@ -398,7 +398,7 @@ def scan_part_max_abc_kernel(
         else:
             inp_vals = inp_vals.to(tl.float32)
         if tl.constexpr(USE_OUT_INDICES):
-            in_indices_vals = tl.load(out_indices + safe_off)
+            in_indices_vals = tl.load(in_indices + safe_off)
             in_indices_vals = tl.where(mask, in_indices_vals, -1)
         else:
             in_indices_vals = b_idx
@@ -428,6 +428,7 @@ def add_base_max_abc_kernel(
     C,
     part_num,
     BLOCK_SIZE: tl.constexpr,
+    REUSE_POSITIONS: tl.constexpr = False,
 ):
     pid_a = ext.program_id(0)
     pid_b = ext.program_id(1)
@@ -454,33 +455,24 @@ def add_base_max_abc_kernel(
         partial_max_index_ptrs = partial_max_indices + last_part_offset
         last_part_max_index_via_max = tl.load(partial_max_index_ptrs)
 
-        if tl.constexpr(out_vals.dtype.is_floating()):
-            # NaN is the maximum in torch's cummax, and tl.maximum drops it
-            # on some backends, so handle it explicitly: any NaN wins, and
-            # the local (later) index wins when both sides are NaN.
+        if REUSE_POSITIONS:
+            take_out = out_indices >= pid_b * BLOCK_SIZE
+        elif tl.constexpr(out_vals.dtype.is_floating()):
+            # The local (rightmost) sample wins a tie, including
+            # when both inputs are NaN. Use that same predicate
+            # for the selected value and the index.
             out_nan = out_vals != out_vals
             last_nan = last_part_max_via_max != last_part_max_via_max
-            # Nested selects, not `~scalar_bool`: the backend miscompiles a
-            # negated 0-d boolean (it broadcasts as true).
             take_out = tl.where(
                 last_nan, out_nan, out_nan | (out_vals >= last_part_max_via_max)
             )
-            nan_value = tl.full((), float("nan"), out_vals.dtype)
-            final_vals = tl.where(
-                out_nan,
-                nan_value,
-                tl.where(
-                    last_nan,
-                    nan_value,
-                    tl.maximum(out_vals, last_part_max_via_max),
-                ),
-            )
         else:
             take_out = out_vals >= last_part_max_via_max
-            final_vals = tl.maximum(out_vals, last_part_max_via_max)
-        final_indices = tl.where(take_out, out_indices, last_part_max_index_via_max)
+        final_vals = tl.where(take_out, out_vals, last_part_max_via_max)
         tl.store(out_ptrs, final_vals.to(out_vals.dtype), mask=mask)
-        tl.store(out_indices_ptrs, final_indices, mask=mask)
+        if not REUSE_POSITIONS:
+            final_indices = tl.where(take_out, out_indices, last_part_max_index_via_max)
+            tl.store(out_indices_ptrs, final_indices, mask=mask)
 
 
 def scan_then_fan(inp, out, out_indices, A, B, C, dtype, use_out_indices=False):
@@ -648,5 +640,9 @@ def cummax_staged_backward_vtc(grad_output, input, indices, dim):
     if input.numel() == input.shape[dim]:
         entries = (part_max_kernel, scan_part_max_kernel, add_base_max_kernel)
     else:
-        raise NotImplementedError("Expected a single contiguous scan")
+        entries = (
+            part_max_abc_kernel,
+            scan_part_max_abc_kernel,
+            add_base_max_abc_kernel,
+        )
     return staged_scan_vjp(grad_output, input, indices, dim, entries)

@@ -173,7 +173,9 @@ def test_vtc_cummax_partial(abc):
 
 
 @pytest.mark.cummax
-@pytest.mark.parametrize("shape,dim", [((2048,), 0), ((2099,), 0)])
+@pytest.mark.parametrize(
+    "shape,dim", [((2048,), 0), ((2099,), 0), ((3, 1024, 5), 1), ((3, 1097, 5), 1)]
+)
 def test_vtc_cummax_staged(shape, dim):
     from flag_gems.ops.cummax import cummax_staged_backward_vtc
 
