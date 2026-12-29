@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.clone import clone
+from flag_gems.ops.sum_to_size import sum_to_size
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, pointwise_dynamic
 from flag_gems.utils.vtc import pointwise_vjp
@@ -316,7 +317,15 @@ def masked_fill_vjp(grad, inp, mask, value, *, value_grad=False):
     if not inp.is_floating_point():
         raise TypeError("Expected floating inputs")
     if isinstance(value, torch.Tensor):
-        raise NotImplementedError("Expected a host scalar")
+        if value.dtype != inp.dtype or value.device != inp.device or value.ndim != 0:
+            raise TypeError("Expected a matching device scalar")
+        needs = (0, 2) if value_grad else (0,)
+        outputs = pointwise_vjp(
+            masked_fill_tensor_kernel, grad, point, mask, value, active=needs
+        )
+        if value_grad:
+            return outputs[0], sum_to_size(outputs[1], ())
+        return outputs[0]
     if value_grad:
         raise TypeError("A host scalar has no tensor gradient")
     payload, bits = _scalar_payload(value, inp.dtype)
