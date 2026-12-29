@@ -367,13 +367,25 @@ def _decompose(offs, shp_ptr, xst_ptr, ost_ptr, ndim):
 
 
 @triton.jit
-def _psi_strided32(x_ptr, o_ptr, n, shp_ptr, xst_ptr, ost_ptr, BLOCK: tl.constexpr):
+def _psi_strided32(
+    x_ptr,
+    o_ptr,
+    n,
+    shp_ptr,
+    xst_ptr,
+    ost_ptr,
+    BLOCK: tl.constexpr,
+    PORTABLE: tl.constexpr = False,
+    NDIM: tl.constexpr = 0,
+):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
-    xo, oo = _decompose(offs, shp_ptr, xst_ptr, ost_ptr, tl.num_programs(1))
+    xo, oo = _decompose(
+        offs, shp_ptr, xst_ptr, ost_ptr, NDIM if PORTABLE else tl.num_programs(1)
+    )
     x = tl.load(x_ptr + xo, mask=mask, other=1.0).to(tl.float32)
-    r = _body32(x)
+    r = _body32(x, PORTABLE)
     tl.store(o_ptr + oo, r.to(o_ptr.dtype.element_ty), mask=mask)
 
 
@@ -535,6 +547,8 @@ class _PsiFunction(torch.autograd.Function):
             return _reverse_psi(_psi_flat32, x, g, False)
         if x.is_contiguous() and x.dtype == torch.float64:
             return _reverse_psi(_psi_flat64, x, g, False)
+        if not x.is_contiguous() and x.dtype != torch.float64:
+            return _reverse_psi(_psi_strided32, x, g, True)
         out = torch.empty(g.shape, dtype=g.dtype, device=g.device)
         if out.numel():
             _trig_launch(x, g, out)
