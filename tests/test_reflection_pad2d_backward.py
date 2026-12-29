@@ -251,3 +251,22 @@ def test_reflection_pad2d_backward_ascend_cancellation(shape, padding):
         grad.to(flag_gems.device), inp.to(flag_gems.device), padding
     )
     utils.gems_assert_close(result, expected, inp.dtype)
+
+
+def test_vtc_reflection_pad2d_copy():
+    torch.manual_seed(41)
+    x = torch.randn(3, 17, 21, device=flag_gems.device)
+    before = x.clone()
+    pad = (0, 0, 0, 0)
+    y = flag_gems.reflection_pad2d(x, pad)
+    seed = torch.randn(*x.shape, 2, device=x.device)[..., 0]
+    old = seed.clone()
+    a = x.cpu().double().requires_grad_()
+    z = torch.nn.functional.pad(a, pad, "reflect")
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=0, atol=0)
+    for g in (seed, torch.zeros_like(seed), seed):
+        d = flag_gems.reflection_pad2d_backward(g, x, pad)
+        ref = torch.autograd.grad(z, a, g.cpu().double(), retain_graph=True)[0]
+        torch.testing.assert_close(d.cpu(), ref.float(), rtol=0, atol=0)
+    assert torch.equal(seed, old)
+    assert torch.equal(x, before)

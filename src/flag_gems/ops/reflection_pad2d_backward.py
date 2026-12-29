@@ -20,8 +20,9 @@ import triton
 import vtc
 
 from flag_gems import runtime
-from flag_gems.ops.reflection_pad2d import reflection_pad2d_kernel
+from flag_gems.ops.reflection_pad2d import copy_tensor_kernel, reflection_pad2d_kernel
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vtc_linear import linear_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +92,19 @@ def reflection_pad2d_backward(grad_output, self, padding):
     out_h, out_w = in_h + pad_top + pad_bottom, in_w + pad_left + pad_right
     if tuple(grad_output.shape) != (*self.shape[:-2], out_h, out_w):
         raise ValueError("grad_output shape does not match reflection_pad2d")
+    if not any(padding) and grad_output.numel():
+        rows = self.numel() // (in_h * in_w)
+        return linear_vjp(
+            copy_tensor_kernel,
+            (rows, triton.cdiv(in_h * in_w, 256)),
+            grad_output,
+            self.contiguous(),
+            rows,
+            in_h,
+            in_w,
+            BLOCK_HW=256,
+        )
+
     # Overlapping reflection indices must accumulate before rounding.
     dtype = (
         torch.float32 if self.dtype in (torch.float16, torch.bfloat16) else self.dtype
