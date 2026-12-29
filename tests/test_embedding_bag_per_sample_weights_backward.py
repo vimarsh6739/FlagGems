@@ -238,3 +238,30 @@ def test_embedding_bag_per_sample_weights_backward_negative_views(negative):
     assert versions == [arg._version for arg in args]
     utils.gems_assert_equal(out, expected)
     assert not torch.signbit(out.cpu()[1])
+
+
+@pytest.mark.embedding_bag_per_sample_weights_backward
+@pytest.mark.parametrize("mapping_only", [False, True])
+def test_vtc_sample_padding(mapping_only):
+    torch.manual_seed(42)
+    dev = flag_gems.device
+    i = torch.tensor([1, 2, 0, 2, 1, 3, 0], device=dev)
+    o = torch.tensor([0, 4, 4, 7], device=dev)
+    owner = torch.tensor([0, 0, 0, 0, 2, 2, 2], device=dev)
+    g = torch.randn(3, 71, device=dev)
+    w = torch.randn(5, 71, device=dev)
+    sample = torch.randn(i.numel(), dtype=torch.float64, requires_grad=True)
+    y = torch.nn.functional.embedding_bag(
+        i.cpu(),
+        w.cpu().double(),
+        o.cpu(),
+        mode="sum",
+        per_sample_weights=sample,
+        padding_idx=0,
+        include_last_offset=True,
+    )
+    (ref,) = torch.autograd.grad(y, sample, g.cpu().double())
+    dx = flag_gems._embedding_bag_per_sample_weights_backward(
+        g, w, i, o[:0] if mapping_only else o, owner, 0, 0
+    )
+    assert (dx.cpu().double() - ref).norm() <= 3e-6 * ref.norm()

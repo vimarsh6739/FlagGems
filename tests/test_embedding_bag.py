@@ -875,3 +875,72 @@ def test_embedding_bag_iluvatar_masked_indices(dtype_name, index_dtype, mode, pa
         for got, ref in zip(actual, expected):
             torch.testing.assert_close(got, ref)
     flag_gems.runtime.torch_device_fn.synchronize()
+
+
+@pytest.mark.underscore_embedding_bag
+@pytest.mark.parametrize("mode", [0, 1, 2])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+def test_vtc_ragged_bag(mode, dtype):
+    torch.manual_seed(17)
+    indices = [2, 1, 0, 2, 3, 0, 2, 1] * 5
+    offsets = [0, 7, 7, 8, 39, 40]
+    device = flag_gems.device
+    w = torch.randn(73, 17, dtype=dtype, device=device).t()
+    w[2, 2] = w[1, 2] = 5
+    i = torch.tensor(indices, device=device)
+    o = torch.tensor(offsets, device=device)
+    p = (
+        torch.randn(2 * len(indices), dtype=dtype, device=device)[::2]
+        if mode == 0
+        else None
+    )
+    args = [w, p] if mode == 0 else [w]
+    points = [x.cpu().double().requires_grad_() for x in args]
+    reference = torch.nn.functional.embedding_bag(
+        i.cpu(),
+        points[0],
+        o.cpu(),
+        mode=("sum", "mean", "max")[mode],
+        per_sample_weights=points[1] if p is not None else None,
+        include_last_offset=True,
+        padding_idx=0,
+    )
+    tol = {
+        torch.float32: 3e-6,
+        torch.float64: 1e-11,
+        torch.float16: 0.002,
+        torch.bfloat16: 0.008,
+    }[dtype]
+
+    def check(x, y):
+        error = x.detach().cpu().double() - y.detach()
+        assert error.norm() <= tol * y.norm()
+        assert error.abs().max() <= 2 * tol * y.abs().max()
+
+    for use in ([(0,), (1,), (0, 1)] if p is not None else [(0,)]):
+        for j, x in enumerate(args):
+            x.requires_grad_(j in use)
+        y, *aux = _embedding_bag(w, i, o, False, mode, False, p, True, 0)
+        check(y, reference)
+        g = torch.randn(73, len(offsets) - 1, device=device, dtype=dtype).t()
+        snapshot = [x.clone() for x in aux]
+        for seed in (g, torch.zeros_like(g), -g, g):
+            original_seed = seed.clone()
+            actual = torch.autograd.grad(
+                y, [args[j] for j in use], seed, retain_graph=True
+            )
+            want = torch.autograd.grad(
+                reference,
+                [points[j] for j in use],
+                seed.cpu().double(),
+                retain_graph=True,
+            )
+            for got, ref in zip(actual, want):
+                check(got, ref)
+            assert torch.equal(seed, original_seed)
+            for a, b in zip(args, points):
+                assert torch.equal(a.cpu().double(), b)
+            for a, b in zip(aux, snapshot):
+                assert torch.equal(a, b)

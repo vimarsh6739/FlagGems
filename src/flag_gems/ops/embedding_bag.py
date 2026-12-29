@@ -20,6 +20,7 @@ import threading
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
@@ -148,6 +149,7 @@ def _embedding_bag_forward_kernel(
     validation_block_size: tl.constexpr = 0,
     regular_tile: tl.constexpr = False,
     external_validation: tl.constexpr = False,
+    one_tile: tl.constexpr = False,
 ):
     pid = tle.program_id(0)
     if validation_blocks:
@@ -255,7 +257,9 @@ def _embedding_bag_forward_kernel(
                         result = result / denominator
             tl.store(output + bag * embedding_dim + dim, result, dim < embedding_dim)
             return
-    if tiled:
+    if one_tile:
+        tile_count = 1
+    elif tiled:
         tile_count = (pid >= 0).to(tl.int32) if validation_blocks else 1
     else:
         tile_count = tl.cdiv(total_work - pid, programs)
@@ -372,7 +376,9 @@ def _embedding_bag_forward_kernel(
             else:
                 acc = tl.zeros((block_l, block_d), acc_dtype)
             if num_indices > 0:
-                for base in range(begin, end, block_l):
+                length = tl.minimum(end - begin, num_indices)
+                for delta in range(0, length, block_l):
+                    base = begin + delta
                     pos = base + rows
                     active = pos < end
                     idx = tl.load(indices + pos * stride_i, active, other=0)
@@ -817,6 +823,133 @@ def _embedding_bag_impl(
     return out, offset2bag, bag_size, max_indices
 
 
+def embedding_bag_primal_vjp(
+    weight, indices, offsets, per_sample_weights, grad, mode, padding_idx, needs
+):
+    """Dense VJP with the same ragged boundaries as the original launch.
+
+    Frequency-scaled and sparse derivatives have a different contract.
+    Gradients for samples are available only with a weighted sum.
+    """
+    v, d = weight.shape
+    n, o = indices.numel(), offsets.numel()
+    bags = grad.shape[0]
+    if o not in (bags, bags + 1) or grad.shape != (bags, d):
+        raise ValueError("Expected offsets and a seed matching the bag outputs")
+    if needs[1] and (mode != 0 or per_sample_weights is None):
+        raise ValueError("A sample gradient requires a weighted sum")
+    if padding_idx < -1:
+        padding_idx += v
+    dtype = torch.float64 if weight.dtype == torch.float64 else torch.float32
+
+    def operand(t):
+        return t.resolve_neg().to(dtype).contiguous() if t is not None else None
+
+    w = operand(weight)
+    p = operand(per_sample_weights)
+    if (
+        p is not None
+        and w.untyped_storage().data_ptr() == p.untyped_storage().data_ptr()
+    ):
+        p = p.clone()
+    dw = torch.zeros_like(w) if needs[0] else None
+    dp = torch.zeros_like(p) if needs[1] else None
+    if n and d and bags and any(needs):
+        idx = indices.resolve_neg().contiguous()
+        off = offsets.resolve_neg().contiguous()
+        g = operand(grad)
+        if any(
+            x is not None
+            and x.untyped_storage().data_ptr() == g.untyped_storage().data_ptr()
+            for x in (w, p)
+        ):
+            g = g.clone()
+        active = tuple(
+            name for name, use in zip(("weight", "per_sample_weights"), needs) if use
+        )
+        rev = vtc.autodiff(
+            _embedding_bag_forward_kernel.jit_function,
+            fast_math=True,
+            zeroed_grad_args=active,
+        )
+        bdim = min(64, triton.next_power_of_2(d))
+        length = 16 if n <= bags * 16 else 32
+        grid = (bags * triton.cdiv(d, bdim),)
+        with torch_device_fn.device(w.device):
+            rev[grid](
+                vtc.Duplicated(w, dw) if needs[0] else vtc.Const(w),
+                vtc.Const(idx),
+                vtc.Const(off),
+                (
+                    vtc.Duplicated(p, dp)
+                    if needs[1]
+                    else (vtc.Const(p) if p is not None else None)
+                ),
+                vtc.DuplicatedNoNeed.from_seed(g),
+                vtc.Const(torch.empty_like(idx)),
+                vtc.Const(torch.empty_like(off)),
+                vtc.Const(off.new_empty((bags, d))) if mode == 2 else None,
+                None,
+                n,
+                o,
+                bags,
+                d,
+                v,
+                d,
+                1,
+                1,
+                1,
+                int(p is not None),
+                padding_idx,
+                mode,
+                p is not None,
+                length,
+                bdim,
+                external_validation=True,
+                one_tile=True,
+                search_steps=bags.bit_length() if bags > 1 else 0,
+                num_warps=4,
+            )
+    return (
+        dw.to(weight.dtype) if dw is not None else None,
+        dp.to(per_sample_weights.dtype) if dp is not None else None,
+    )
+
+
+class _Bag(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx, weight, indices, offsets, sample, mode, include_last_offset, padding_idx
+    ):
+        ctx.save_for_backward(weight, indices, offsets, sample)
+        ctx.mode, ctx.padding_idx = mode, padding_idx
+        result = _embedding_bag_impl(
+            weight,
+            indices,
+            offsets,
+            False,
+            mode,
+            False,
+            sample,
+            include_last_offset,
+            padding_idx,
+        )
+        ctx.mark_non_differentiable(*result[1:])
+        ctx.set_materialize_grads(False)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad, *unused):
+        dw, dp = embedding_bag_primal_vjp(
+            *ctx.saved_tensors,
+            grad,
+            ctx.mode,
+            ctx.padding_idx,
+            (ctx.needs_input_grad[0], ctx.needs_input_grad[3]),
+        )
+        return dw, None, None, dp, None, None, None
+
+
 def _embedding_bag(
     weight,
     indices,
@@ -829,6 +962,24 @@ def _embedding_bag(
     padding_idx=-1,
 ):
     logger.debug("GEMS _EMBEDDING_BAG")
+    if (
+        not sparse
+        and not scale_grad_by_freq
+        and torch.is_grad_enabled()
+        and (
+            weight.requires_grad
+            or (per_sample_weights is not None and per_sample_weights.requires_grad)
+        )
+    ):
+        return _Bag.apply(
+            weight,
+            indices,
+            offsets,
+            per_sample_weights,
+            mode,
+            include_last_offset,
+            padding_idx,
+        )
     return _embedding_bag_impl(
         weight,
         indices,
