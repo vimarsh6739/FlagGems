@@ -114,3 +114,12 @@ def test_vtc_selu():
     assert m.selu(x.new_tensor([float("nan")])).item() == 0.0
     y = m.selu(x)
     check((x,), y, torch.nn.functional.selu, lambda g: m.primal_vjp(g, x))
+
+
+@pytest.mark.selu_
+def test_vtc_selu_inplace():
+    m = import_module("flag_gems.ops.selu_")
+    x = sample(23, 53)
+    x[1, :2] = x.new_tensor([-102.0, 105.0])
+    y = m.selu_(x.clone())
+    check((x,), y, torch.nn.functional.selu, lambda g: m.primal_vjp(g, x))

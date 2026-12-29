@@ -72,3 +72,9 @@ def selu_(*args, **kwargs):
     with torch_device_fn.device(x.device):
         selu_kernel_[grid](x, n_elements, BLOCK_SIZE=BLOCK_SIZE)
     return x
+
+
+def primal_vjp(grad, x):
+    from flag_gems.utils.vtc_experimental import overwrite_vjp
+
+    return overwrite_vjp(selu_kernel_, grad, x)
