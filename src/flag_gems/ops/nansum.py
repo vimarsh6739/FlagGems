@@ -220,7 +220,7 @@ def nansum_kernel_1(
 def nansum_kernel_2(
     mid,
     out,
-    mid_size,
+    mid_size: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     cdtype: tl.constexpr = _nansum_acc_type(mid.dtype.element_ty)
@@ -254,7 +254,7 @@ def _nansum_global(inp, *, dtype=None, _ctx=None):
     if M <= 32768:
         out = torch.zeros([], dtype=dtype, device=inp.device)
         with torch_device_fn.device(inp.device):
-            nansum_kernel_2[(1,)](inp, out, M)
+            launch_reduction(_ctx, nansum_kernel_2, (1,), inp, out, M)
         return out
 
     if _is_integral(inp.dtype):
