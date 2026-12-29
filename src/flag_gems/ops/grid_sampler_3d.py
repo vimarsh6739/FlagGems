@@ -47,7 +47,7 @@ def grid_sampler_3d_kernel(
     grid_ptr,
     output_ptr,
     n,
-    c,
+    c: tl.constexpr,
     in_d,
     in_h,
     in_w,
@@ -130,17 +130,17 @@ def grid_sampler_3d_kernel(
         z_pad = tl.maximum(tl.minimum(z, tl.cast(in_d - 1, tl.float32)), 0.0)
     else:  # REFLECTION - triangle wave reflection in grid space
         x_shifted = gx + 1.0
-        x_mod = x_shifted % 4.0
+        x_mod = x_shifted - 4.0 * tl.floor(x_shifted * 0.25)
         x_mod = tl.where(x_mod < 0, x_mod + 4.0, x_mod)
         gx_refl = tl.where(x_mod <= 2.0, x_mod, 4.0 - x_mod) - 1.0
 
         y_shifted = gy + 1.0
-        y_mod = y_shifted % 4.0
+        y_mod = y_shifted - 4.0 * tl.floor(y_shifted * 0.25)
         y_mod = tl.where(y_mod < 0, y_mod + 4.0, y_mod)
         gy_refl = tl.where(y_mod <= 2.0, y_mod, 4.0 - y_mod) - 1.0
 
         z_shifted = gz + 1.0
-        z_mod = z_shifted % 4.0
+        z_mod = z_shifted - 4.0 * tl.floor(z_shifted * 0.25)
         z_mod = tl.where(z_mod < 0, z_mod + 4.0, z_mod)
         gz_refl = tl.where(z_mod <= 2.0, z_mod, 4.0 - z_mod) - 1.0
 
@@ -153,6 +153,18 @@ def grid_sampler_3d_kernel(
             x_pad = (gx_refl + 1.0) * tl.cast(in_w, tl.float32) * 0.5 - 0.5
             y_pad = (gy_refl + 1.0) * tl.cast(in_h, tl.float32) * 0.5 - 0.5
             z_pad = (gz_refl + 1.0) * tl.cast(in_d, tl.float32) * 0.5 - 0.5
+
+    if padding_mode != 0 and interpolation_mode == 0:
+        # A clipped endpoint belongs to the constant region.
+        x_pad = tl.where(
+            x_pad <= 0.0, 0.0, tl.where(x_pad >= in_w - 1, in_w - 1.0, x_pad)
+        )
+        y_pad = tl.where(
+            y_pad <= 0.0, 0.0, tl.where(y_pad >= in_h - 1, in_h - 1.0, y_pad)
+        )
+        z_pad = tl.where(
+            z_pad <= 0.0, 0.0, tl.where(z_pad >= in_d - 1, in_d - 1.0, z_pad)
+        )
 
     # NEAREST: round half to even (banker's rounding), matching PyTorch.
     if interpolation_mode == 1:  # NEAREST

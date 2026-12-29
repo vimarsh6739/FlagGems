@@ -209,3 +209,38 @@ def test_grid_sampler_3d_backward_interleaved_channels(step):
     actual = flag_gems.grid_sampler_3d_backward(grad, x, grid, *params)
     for value, expected in zip(actual, reference):
         utils.gems_assert_close(value, expected.float(), x.dtype)
+
+
+@pytest.mark.parametrize("mask", [(True, True), (False, True), (True, False)])
+@pytest.mark.parametrize("mode,padding", [(0, 0), (0, 1), (0, 2), (1, 0)])
+def test_vtc_sample_3(mask, mode, padding):
+    torch.manual_seed(452)
+    x = torch.randn(2, 3, *(4, 7, 9), device=flag_gems.device)
+    grid = (torch.rand(2, *(3, 5, 11), 3, device=x.device) - 0.5) * 3.0
+    # Include exact clipping endpoints and interior coordinates.
+    grid[:, 0, 0] = 1.0
+    grid[:, 0, 1] = -1.0
+    a, b = [v.cpu().double().requires_grad_() for v in (x, grid)]
+    z = torch.nn.functional.grid_sample(
+        a,
+        b,
+        mode=("bilinear", "nearest")[mode],
+        padding_mode=("zeros", "border", "reflection")[padding],
+        align_corners=True,
+    )
+    y = flag_gems.grid_sampler_3d(x, grid, mode, padding, True)
+    torch.testing.assert_close(y.cpu(), z.float(), rtol=4e-6, atol=4e-6)
+    seed = torch.randn(*y.shape, 2, device=x.device)[..., 1]
+    old = [v.clone() for v in (x, grid, seed)]
+    for g in (seed, torch.zeros_like(seed), seed):
+        grads = flag_gems.grid_sampler_3d_backward(
+            g, x, grid, mode, padding, True, mask
+        )
+        want = torch.autograd.grad(z, (a, b), g.cpu().double(), retain_graph=True)
+        for active, got, ref in zip(mask, grads, want):
+            if active:
+                torch.testing.assert_close(got.cpu(), ref.float(), rtol=1e-5, atol=2e-5)
+            else:
+                assert torch.count_nonzero(got) == 0
+    for v, v0 in zip((x, grid, seed), old):
+        assert torch.equal(v, v0)
