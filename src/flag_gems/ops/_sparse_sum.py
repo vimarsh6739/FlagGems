@@ -214,6 +214,7 @@ def _ssum_emit(
     KEEP_MASK: tl.constexpr,
     SPARSE_DIM: tl.constexpr,
     BLOCK: tl.constexpr,
+    MAPPED: tl.constexpr = False,
 ):
     # Emit the surviving coordinates in ascending key order.  The key is
     # decoded with the same strides used to build it, so the output indices
@@ -221,20 +222,29 @@ def _ssum_emit(
     pid = ext.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < key_space
-    flag = tl.load(flag_ptr + offs, mask=mask, other=0)
-    rank = tl.cumsum(flag, axis=0) - 1
-    pos = tl.load(base_ptr + pid) + rank
-    active = mask & (flag != 0)
-    remain = offs.to(tl.int64)
-    row = 0
-    for d in tl.static_range(SPARSE_DIM):
-        if (KEEP_MASK >> d) & 1:
-            stride = tl.load(stride_ptr + d).to(tl.int64)
-            coord = remain // stride
-            tl.store(out_idx_ptr + row * out_nnz + pos, coord, mask=active)
-            remain = remain % stride
-            row += 1
-    for j in tl.static_range(DENSE_NUM):
+    if MAPPED:
+        # The coalesced seed already has a key-to-row map. Use it
+        # in place of running the compaction scan again and ignore
+        # keys outside the seed support.
+        pos = tl.load(flag_ptr + offs, mask=mask, other=-1)
+        active = mask & (pos >= 0)
+    else:
+        flag = tl.load(flag_ptr + offs, mask=mask, other=0)
+        rank = tl.cumsum(flag, axis=0) - 1
+        pos = tl.load(base_ptr + pid) + rank
+        active = mask & (flag != 0)
+        remain = offs.to(tl.int64)
+        row = 0
+        for d in tl.static_range(SPARSE_DIM):
+            if (KEEP_MASK >> d) & 1:
+                stride = tl.load(stride_ptr + d).to(tl.int64)
+                coord = remain // stride
+                tl.store(out_idx_ptr + row * out_nnz + pos, coord, mask=active)
+                remain = remain % stride
+                row += 1
+    # Spread the payload over a second grid dimension in reverse.
+    for col in tl.static_range(1 if MAPPED else DENSE_NUM):
+        j = tl.program_id(1) if MAPPED else col
         val = tl.load(acc_ptr + offs * DENSE_NUM + j, mask=active, other=0)
         tl.store(out_val_ptr + pos * DENSE_NUM + j, val, mask=active)
 
@@ -734,3 +744,30 @@ def _total_vjp(seed, shape, dtype):
         MODE=mode,
     )
     return _partial_vjp(dmid, shape, dtype)
+
+
+def _emit_vjp(seed, positions, dtype):
+    nkeys = positions.numel()
+    width = _numel(seed.shape[1:])
+    _, acc = _acc_mode(dtype)
+    dx = torch.zeros(nkeys, width, device=seed.device, dtype=acc)
+    if dx.numel() and seed.numel():
+        reverse = vtc.autodiff(
+            _ssum_emit.jit_function, fast_math=True, zeroed_grad_args=("acc_ptr",)
+        )
+        reverse[(triton.cdiv(nkeys, 1024), width)](
+            vtc.Const(positions),
+            vtc.Duplicated(torch.zeros_like(dx), dx),
+            None,
+            vtc.DuplicatedNoNeed.from_seed(_acc_seed(seed, acc)),
+            None,
+            nkeys,
+            seed.shape[0],
+            None,
+            DENSE_NUM=width,
+            KEEP_MASK=0,
+            SPARSE_DIM=0,
+            BLOCK=1024,
+            MAPPED=True,
+        )
+    return dx

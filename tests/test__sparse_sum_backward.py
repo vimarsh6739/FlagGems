@@ -1003,3 +1003,44 @@ def test_vtc_sparse_sum_axes(dense, dims, dtype):
         assert torch.equal(got.indices(), ids)
         assert torch.equal(seed, old)
         assert torch.equal(values, before)
+
+
+@pytest.mark.sparse_sum_backward
+def test_vtc_sparse_sum_emit():
+    from flag_gems.ops._sparse_sum import _emit_vjp, _ssum_emit
+
+    device = flag_gems.device
+    values = torch.randn(1271, 3, device=device)
+    pos = torch.arange(0, values.shape[0], 3, device=device)
+    flag = torch.zeros(len(values), device=device, dtype=torch.int32)
+    flag[pos] = 1
+    mapping = torch.full_like(flag, -1, dtype=torch.long)
+    mapping[pos] = torch.arange(len(pos), device=device)
+    out = values.new_empty(len(pos), 3)
+    idx = pos.new_empty(len(pos))
+    bases = torch.tensor([0, 342], device=device, dtype=torch.int32)
+    _ssum_emit[(2,)](
+        flag,
+        values,
+        idx,
+        out,
+        bases,
+        len(values),
+        len(pos),
+        pos.new_ones(1),
+        DENSE_NUM=3,
+        KEEP_MASK=1,
+        SPARSE_DIM=1,
+        BLOCK=1024,
+    )
+    assert torch.equal(idx, pos)
+    x = values.cpu().double().requires_grad_()
+    ref = x[pos.cpu()]
+    torch.testing.assert_close(out.cpu().double(), ref, rtol=0, atol=0)
+    g = torch.randn_like(out)
+    for seed in (g, torch.zeros_like(g), -g, g):
+        old = seed.clone()
+        got = _emit_vjp(seed, mapping, values.dtype)
+        (want,) = torch.autograd.grad(ref, x, seed.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(got.cpu().double(), want, rtol=0, atol=0)
+        assert torch.equal(seed, old)
