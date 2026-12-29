@@ -71,3 +71,11 @@ def square_vjp(grad, x):
     if _kernel_for(x.dtype) is not square_func:
         raise TypeError("Mismatched square specialization")
     return pointwise_vjp(square_func, grad, x)[0]
+
+
+def square_half_vjp(grad, x):
+    from flag_gems.utils.vtc import pointwise_vjp
+
+    if _kernel_for(x.dtype) is not square_func_hp:
+        raise TypeError("Mismatched square specialization")
+    return pointwise_vjp(square_func_hp, grad, x)[0]

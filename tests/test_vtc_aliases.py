@@ -171,3 +171,12 @@ def test_vtc_square():
     x = sample(23, 53)
     y = m.square(x)
     check((x,), y, torch.square, lambda g: m.square_vjp(g, x))
+
+
+@pytest.mark.square
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_vtc_square_half(dtype):
+    m = import_module("flag_gems.ops.square")
+    x = sample(23, 53, dtype=dtype)
+    y = m.square(x)
+    check((x,), y, torch.square, lambda g: m.square_half_vjp(g, x))
