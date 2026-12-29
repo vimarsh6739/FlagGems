@@ -62,10 +62,15 @@ def xlog1py_func(x, y, raw: tl.constexpr):
     return _xlog1py_compute(x, y, raw)
 
 
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
+@_public
+@pointwise_dynamic(
+    is_tensor=[True, False, False],
+    dtypes=[None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "INT_TO_FLOAT")],
+)
 @triton.jit
-def xlog1py_tensor_scalar_func(x, y):
-    return _xlog1py_compute(x, y)
+def xlog1py_tensor_scalar_func(x, y, raw: tl.constexpr):
+    return _xlog1py_compute(x, y, raw)
 
 
 @pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
@@ -105,6 +110,9 @@ class _SpecialXlog1Py(torch.autograd.Function):
         fn = None
         if ctx.A_is_tensor and ctx.B_is_tensor:
             fn = xlog1py_func
+
+        elif ctx.A_is_tensor:
+            fn = xlog1py_tensor_scalar_func
         if fn is not None:
             active = tuple(i for i, use in enumerate(ctx.needs_input_grad) if use)
             partials = pointwise_vjp(fn, grad_output, A, B, True, active=active)

@@ -138,7 +138,7 @@ def test_special_xlog1py_backward_needs_input_grad(dtype=torch.float32):
 
 
 @pytest.mark.special_xlog1py_backward
-@pytest.mark.parametrize("kind", ["tt"])
+@pytest.mark.parametrize("kind", ["tt", "ts"])
 @pytest.mark.parametrize("activity", ["all", "last"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_xlog1py(kind, activity, dtype):
