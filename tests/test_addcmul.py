@@ -356,3 +356,28 @@ def test_addcmul_backward_fused_kernel_count():
     fills = [n for key, n in launches if "FillFunctor" in key or "Memset" in key]
     assert sum(fills) == 4, launches
     assert sum(count for _, count in launches) == 5, launches
+
+
+@pytest.mark.addcmul_backward
+@pytest.mark.parametrize(
+    "active", [(True, False, False), (False, True, True), (True, True, True)]
+)
+def test_addcmul_dense_activity(active):
+    xs = tuple(
+        torch.randn((67, 73), device=flag_gems.device, requires_grad=need)
+        for need in active
+    )
+    dy = torch.randn_like(xs[0])
+    ref = tuple(
+        x.detach().cpu().double().requires_grad_(need) for x, need in zip(xs, active)
+    )
+    expected = torch.autograd.grad(
+        torch.addcmul(*ref, value=-0.75),
+        [x for x in ref if x.requires_grad],
+        dy.cpu().double(),
+    )
+    got = torch.autograd.grad(
+        flag_gems.addcmul(*xs, value=-0.75), [x for x in xs if x.requires_grad], dy
+    )
+    for grad, oracle in zip(got, expected):
+        torch.testing.assert_close(grad.cpu(), oracle.float(), rtol=1e-6, atol=1e-7)

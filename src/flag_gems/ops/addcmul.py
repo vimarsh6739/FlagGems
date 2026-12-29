@@ -20,6 +20,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -57,11 +58,19 @@ class AddcmulFunction(torch.autograd.Function):
     def forward(ctx, inp, tensor1, tensor2, value):
         ctx.save_for_backward(tensor1, tensor2)
         ctx.value = value
+        ctx.dense = _use_dense(inp, tensor1, tensor2, value)
         return _addcmul_impl(inp, tensor1, tensor2, value=value)
 
     @staticmethod
     def backward(ctx, grad_output):
         tensor1, tensor2 = ctx.saved_tensors
+        if ctx.dense:
+            return (
+                *_dense_vjp(
+                    grad_output, tensor1, tensor2, ctx.value, ctx.needs_input_grad[:3]
+                ),
+                None,
+            )
         grad_self, grad_tensor1, grad_tensor2 = addcmul_backward(
             grad_output, tensor1, tensor2, value=ctx.value
         )
@@ -90,8 +99,37 @@ def _addcmul_dense(X, A, B, Out, COUNT, VALUE, WIDE: tl.constexpr, BLOCK: tl.con
     tl.store(Out + pos, x + (VALUE * a) * b, mask)
 
 
-def _addcmul_impl(inp, tensor1, tensor2, value=1.0):
-    if (
+def _dense_vjp(dy, a, b, value, active):
+    seed = dy.contiguous()
+    primals = (torch.zeros_like(seed), a, b)
+    grads = tuple(
+        torch.zeros_like(x) if need else None for need, x in zip(active, primals)
+    )
+    n = dy.numel()
+    if n:
+        names = tuple(name for name, need in zip(("X", "A", "B"), active) if need)
+        reverse = vtc.autodiff(_addcmul_dense, fast_math=True, zeroed_grad_args=names)
+        block = 256 if n < 65536 else 1024
+        args = tuple(
+            vtc.Duplicated(x, dx) if dx is not None else vtc.Const(x)
+            for x, dx in zip(primals, grads)
+        )
+        with torch_device_fn.device(dy.device):
+            reverse[(triton.cdiv(n, block),)](
+                *args,
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                n,
+                float(value),
+                n >= 2**31,
+                block,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+    return grads
+
+
+def _use_dense(inp, tensor1, tensor2, value):
+    return (
         runtime.device.vendor_name == "nvidia"
         and type(value) in (float, int)
         and inp.dtype == tensor1.dtype == tensor2.dtype
@@ -102,7 +140,11 @@ def _addcmul_impl(inp, tensor1, tensor2, value=1.0):
         and tensor1.is_contiguous()
         and tensor2.is_contiguous()
         and not (inp.is_neg() or tensor1.is_neg() or tensor2.is_neg())
-    ):
+    )
+
+
+def _addcmul_impl(inp, tensor1, tensor2, value=1.0):
+    if _use_dense(inp, tensor1, tensor2, value):
         out = torch.empty_like(inp)
         count = inp.numel()
         if count:
