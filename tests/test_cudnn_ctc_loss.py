@@ -1215,3 +1215,35 @@ def test_cudnn_ctc_loss_kl3_buffer_limits(steps, classes, count, error, monkeypa
     monkeypatch.setattr(x, "new_empty", unexpected_allocation)
     with pytest.raises(RuntimeError, match=error):
         flag_gems.cudnn_ctc_loss(x, labels, [steps], [count])
+
+
+@pytest.mark.cudnn_ctc_loss
+@pytest.mark.parametrize("s", [1, 4, 9])
+def test_cudnn_ctc_loss_vtc_logits(s):
+    from flag_gems.ops.cudnn_ctc_loss import cudnn_ctc_loss_from_logits
+
+    t, b, c = 3 * s, 3, 12
+    rng = torch.Generator().manual_seed(420)
+    x = torch.randn(t, b, c, generator=rng).to(flag_gems.device)
+    before = x.clone()
+    il = [t, t - 1, t]
+    tl = [s, max(1, s - 1), s]
+    y = torch.randint(1, c, (sum(tl),), dtype=torch.int32, generator=rng)
+    ref = x.cpu().double().requires_grad_()
+    expected = torch.nn.functional.ctc_loss(
+        ref.log_softmax(-1), y, il, tl, reduction="none"
+    )
+    for seed in (None, torch.zeros(b), torch.randn(b, generator=rng)):
+        grad = None if seed is None else seed.to(x.device)
+        loss, dx = cudnn_ctc_loss_from_logits(x, y, il, tl, grad)
+        dy = torch.ones(b) if seed is None else seed
+        want = torch.autograd.grad(expected, ref, dy.double(), retain_graph=True)[0]
+        torch.testing.assert_close(
+            loss.cpu().double(), expected, rtol=3e-6, atol=3.0e-6
+        )
+        torch.testing.assert_close(dx.cpu().double(), want, rtol=3e-6, atol=3.0e-6)
+        assert torch.equal(x, before)
+        if seed is not None:
+            assert torch.equal(seed, grad.cpu())
+    with pytest.raises(ValueError, match="nonempty"):
+        cudnn_ctc_loss_from_logits(x, y[s:], il, [0, *tl[1:]])

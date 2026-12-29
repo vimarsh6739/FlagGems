@@ -20,6 +20,7 @@ from typing import NamedTuple
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -81,6 +82,7 @@ def cudnn_ctc_loss_forward_kernel(
     BLANK: tl.constexpr,
     BLOCK_S: tl.constexpr,
     NUM_STAGES: tl.constexpr,
+    STATIC_T: tl.constexpr = None,
 ):
     batch = tl.program_id(0)
     states = tl.arange(0, BLOCK_S)
@@ -147,7 +149,10 @@ def cudnn_ctc_loss_forward_kernel(
     # forward kernel at `NUM_STAGES=4`; the results are unchanged (`log_alpha`
     # matches bit for bit), since only the load scheduling moves, not the order
     # the recurrence is evaluated in.
-    for t in tl.range(1, T, num_stages=NUM_STAGES):
+    # Only joint reverse requires an explicit scratch-space bound.
+    # Keep ordinary forward launches polymorphic in T.
+    end = T if STATIC_T is None else STATIC_T
+    for t in tl.range(1, end, num_stages=NUM_STAGES):
         prev1 = tl.where(states > 0, tl.gather(alpha, shift1, 0), -float("inf"))
         prev2 = tl.where(states > 1, tl.gather(alpha, shift2, 0), -float("inf"))
 
@@ -1061,3 +1066,74 @@ def cudnn_ctc_loss(
         deterministic,
         zero_infinity,
     )
+
+
+def _joint_from_logits(
+    logits, targets, input_lengths, target_lengths, target_offsets, state_count, seed
+):
+    from flag_gems.ops.log_softmax import log_softmax, log_softmax_inner_vjp
+
+    t, b, c = logits.shape
+    scores = log_softmax(logits, -1)
+    block = triton.next_power_of_2(state_count)
+    dscores = torch.zeros_like(scores)
+    loss = scores.new_empty(b)
+    work = scores.new_empty((b, t, block))
+    # The raw API returns both loss and its gradient. Compute both
+    # together. A regular output store consumes its cotangent.
+    with torch_device_fn.device(scores.device):
+        vtc.autodiff(
+            cudnn_ctc_loss_forward_kernel.jit_function,
+            fast_math=True,
+            strong_zero=True,
+            zeroed_grad_args=("log_probs",),
+        )[(b,)](
+            vtc.Duplicated(scores, dscores),
+            vtc.Const(targets),
+            vtc.Const(input_lengths),
+            vtc.Const(target_lengths),
+            vtc.Const(target_offsets),
+            vtc.Duplicated(loss, seed.contiguous().clone()),
+            vtc.Duplicated(work, torch.zeros_like(work)),
+            t,
+            b,
+            c,
+            state_count,
+            0,
+            block,
+            1,
+            STATIC_T=t,
+            num_stages=1,
+            **_launch_params(block),
+        )
+    return loss, log_softmax_inner_vjp(dscores, logits, scores)
+
+
+def cudnn_ctc_loss_from_logits(
+    logits, targets, input_lengths, target_lengths, grad_output=None
+):
+    """Return per-example loss and a seeded VJP at the actual logits.
+
+    This projected derivative requires a nonempty target. The separate
+    cuDNN callback assigns nonzero probability mass to a constant loss
+    for empty targets, which is not its mathematical derivative.
+    """
+    _check_log_probs(logits, 0)
+    t, b, c = logits.shape
+    args, stats = _prepare_inputs(
+        targets, input_lengths, target_lengths, logits.device, b
+    )
+    size = _check_lengths(stats, args[0].numel(), c, t)
+    if stats.target_min == 0:
+        raise ValueError("The logits comparison requires nonempty targets")
+    if grad_output is None:
+        grad_output = logits.new_ones(b)
+    if (
+        grad_output.shape != (b,)
+        or grad_output.dtype != logits.dtype
+        or grad_output.device != logits.device
+    ):
+        raise ValueError(
+            "Expected one cotangent per batch entry with the logits dtype and device"
+        )
+    return _joint_from_logits(logits, *args, 2 * size + 1, grad_output)
