@@ -216,3 +216,28 @@ def test_max_pool2d_with_indices_backward(
     )
 
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.max_pool2d_with_indices_backward
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_vtc_window_2d(dtype):
+    torch.manual_seed(14)
+    x = torch.randn((2, 3, 9, 13), device=flag_gems.device, dtype=dtype).transpose(
+        -1, -2
+    )
+    x[..., 1:3, 1:3] = 8
+    point = x.cpu().double().requires_grad_()
+    args = ((3,) * 2, (2,) * 2, (1,) * 2, (1,) * 2, True)
+    value, index = flag_gems.max_pool2d_with_indices(x, *args)
+    gold, idx = torch.nn.functional.max_pool2d(point, *args, return_indices=True)
+    assert torch.equal(index.cpu(), idx)
+    assert torch.equal(value.cpu(), gold.to(dtype))
+    seed = torch.randn_like(value)
+    original_seed = seed.clone()
+    for g in (seed, torch.zeros_like(seed), seed):
+        result = flag_gems.max_pool2d_with_indices_backward(g, x, *args, index)
+        (want,) = torch.autograd.grad(gold, point, g.cpu().double(), retain_graph=True)
+        torch.testing.assert_close(result.cpu(), want.to(dtype))
+        assert torch.equal(idx, index.cpu())
+    assert torch.equal(seed, original_seed)
+    assert torch.equal(point.to(dtype), x.cpu())

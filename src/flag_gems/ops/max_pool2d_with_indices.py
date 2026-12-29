@@ -20,6 +20,7 @@ import triton.language as tl
 
 from flag_gems.utils import libentry
 from flag_gems.utils.limits import get_dtype_min
+from flag_gems.utils.vtc_pool_indices import pool_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +92,7 @@ def max_pool2d_forward_kernel(
     # Meta-parameters for tiling
     BLOCK_H: tl.constexpr,
     BLOCK_W: tl.constexpr,
+    REUSE_INDEX: tl.constexpr = False,
 ):
     pid_nc = tl.program_id(0)
     pid_hw = tl.program_id(1)
@@ -137,98 +139,15 @@ def max_pool2d_forward_kernel(
     )
 
     out_mask = (out_h_offsets[:, None] < out_h) & (out_w_offsets[None, :] < out_w)
-    tl.store(output_block_ptr, max_val_acc, mask=out_mask)
-    tl.store(indices_block_ptr, max_idx_acc, mask=out_mask)
-
-
-@libentry()
-@triton.autotune(
-    configs=[
-        triton.Config({"BLOCK_IN_H": 16, "BLOCK_IN_W": 16}, num_warps=4),
-        triton.Config({"BLOCK_IN_H": 32, "BLOCK_IN_W": 8}, num_warps=4),
-        triton.Config({"BLOCK_IN_H": 8, "BLOCK_IN_W": 32}, num_warps=4),
-        triton.Config({"BLOCK_IN_H": 32, "BLOCK_IN_W": 32}, num_warps=8),
-        triton.Config({"BLOCK_IN_H": 16, "BLOCK_IN_W": 64}, num_warps=8),
-        triton.Config({"BLOCK_IN_H": 64, "BLOCK_IN_W": 16}, num_warps=8),
-    ],
-    key=["in_h", "in_w", "kernel_h", "kernel_w", "stride_h", "stride_w"],
-)
-@triton.jit
-def max_pool2d_backward_kernel(
-    grad_output_ptr,
-    indices_ptr,
-    grad_input_ptr,
-    # Shape info
-    in_h,
-    in_w,
-    out_h,
-    out_w,
-    # Strides for grad_output/indices
-    out_stride_nc,
-    out_stride_h,
-    out_stride_w,
-    # Pooling parameters
-    kernel_h: tl.constexpr,
-    kernel_w: tl.constexpr,
-    stride_h: tl.constexpr,
-    stride_w: tl.constexpr,
-    padding_h: tl.constexpr,
-    padding_w: tl.constexpr,
-    dilation_h: tl.constexpr,
-    dilation_w: tl.constexpr,
-    # Tiling parameters
-    BLOCK_IN_H: tl.constexpr,
-    BLOCK_IN_W: tl.constexpr,
-):
-    nc_idx = tl.program_id(0)
-    pid_hw = tl.program_id(1)
-
-    num_w_blocks = tl.cdiv(in_w, BLOCK_IN_W)
-    h_block_idx = pid_hw // num_w_blocks
-    w_block_idx = pid_hw % num_w_blocks
-
-    h_in_offsets = h_block_idx * BLOCK_IN_H + tl.arange(0, BLOCK_IN_H)
-    w_in_offsets = w_block_idx * BLOCK_IN_W + tl.arange(0, BLOCK_IN_W)
-
-    current_input_flat_idx = h_in_offsets[:, None] * in_w + w_in_offsets[None, :]
-    grad_acc = tl.zeros((BLOCK_IN_H, BLOCK_IN_W), dtype=tl.float32)
-
-    indices_base_ptr = indices_ptr + nc_idx * out_stride_nc
-    grad_output_base_ptr = grad_output_ptr + nc_idx * out_stride_nc
-
-    for kh in tl.static_range(0, kernel_h):
-        for kw in tl.static_range(0, kernel_w):
-            numerator_h = h_in_offsets[:, None] + padding_h - kh * dilation_h
-            numerator_w = w_in_offsets[None, :] + padding_w - kw * dilation_w
-
-            valid_map_mask = (numerator_h % stride_h == 0) & (
-                numerator_w % stride_w == 0
-            )
-            h_out = numerator_h // stride_h
-            w_out = numerator_w // stride_w
-            out_bounds_mask = (
-                (h_out >= 0) & (h_out < out_h) & (w_out >= 0) & (w_out < out_w)
-            )
-            load_mask = valid_map_mask & out_bounds_mask
-
-            safe_h_out = tl.where(load_mask, h_out, 0)
-            safe_w_out = tl.where(load_mask, w_out, 0)
-            out_offsets = safe_h_out * out_stride_h + safe_w_out
-
-            indices_block = tl.load(
-                indices_base_ptr + out_offsets, mask=load_mask, other=-1
-            )
-            match_mask = indices_block == current_input_flat_idx
-
-            grad_block = tl.load(
-                grad_output_base_ptr + out_offsets, mask=match_mask, other=0.0
-            )
-            grad_acc += grad_block
-
-    grad_input_base_ptr = grad_input_ptr + nc_idx * in_h * in_w
-    grad_input_offsets = h_in_offsets[:, None] * in_w + w_in_offsets[None, :]
-    store_mask = (h_in_offsets[:, None] < in_h) & (w_in_offsets[None, :] < in_w)
-    tl.store(grad_input_base_ptr + grad_input_offsets, grad_acc, mask=store_mask)
+    if REUSE_INDEX:
+        max_idx_acc = tl.load(indices_block_ptr, out_mask, other=-1)
+    else:
+        tl.store(indices_block_ptr, max_idx_acc, mask=out_mask)
+    # Spatial positions address the contiguous channel. A window with
+    # no valid winner keeps the original minimum sentinel.
+    valid = out_mask & (max_idx_acc >= 0) & (max_idx_acc < in_h * in_w)
+    selected = tl.load(input_base_ptr + max_idx_acc, valid, other=min_val)
+    tl.store(output_block_ptr, selected, mask=out_mask)
 
 
 def _parse_pool_params(kernel_size, stride, padding, dilation):
@@ -354,60 +273,8 @@ def max_pool2d_backward(
     ceil_mode,
 ):
     logger.debug("GEMS MAX_POOL2D_BACKWARD")
-    grad_output = grad_output.contiguous()
-    indices = indices.contiguous()
-
     params = _parse_pool_params(kernel_size, stride, padding, dilation)
-    (
-        kernel_h,
-        kernel_w,
-        stride_h,
-        stride_w,
-        padding_h,
-        padding_w,
-        dilation_h,
-        dilation_w,
-    ) = params
-
-    in_n, in_c, in_h, in_w = input.shape
-    out_h, out_w = grad_output.shape[2], grad_output.shape[3]
-
-    grad_input = torch.zeros_like(input, dtype=torch.float32)
-
-    if grad_input.numel() == 0:
-        return grad_input.to(grad_output.dtype)
-
-    grid = lambda meta: (
-        in_n * in_c,
-        triton.cdiv(in_h, meta["BLOCK_IN_H"]) * triton.cdiv(in_w, meta["BLOCK_IN_W"]),
-    )
-
-    out_stride_nc = out_h * out_w
-    out_stride_h = out_w
-    out_stride_w = 1
-
-    max_pool2d_backward_kernel[grid](
-        grad_output,
-        indices,
-        grad_input,
-        in_h,
-        in_w,
-        out_h,
-        out_w,
-        out_stride_nc,
-        out_stride_h,
-        out_stride_w,
-        kernel_h,
-        kernel_w,
-        stride_h,
-        stride_w,
-        padding_h,
-        padding_w,
-        dilation_h,
-        dilation_w,
-    )
-
-    return grad_input.to(grad_output.dtype)
+    return pool_vjp(max_pool2d_forward_kernel, input, indices, grad_output, params)
 
 
 def max_pool2d_with_indices_backward(
