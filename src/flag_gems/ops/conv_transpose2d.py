@@ -1274,21 +1274,22 @@ def _conv_transpose2d_scatter_no_overlap(
 
     init_block = 1024
     bias_pointer = bias if bias is not None else input
-    if plan is not None:
-        raise NotImplementedError(
-            "Missing VTC derivative for _conv_transpose2d_scatter_init_kernel"
+    if plan is not None and bias is not None:
+        raise NotImplementedError("Biased scatter needs the initialization pullback")
+    if plan is None:
+        _conv_transpose2d_scatter_init_kernel[
+            (triton.cdiv(total_elements, init_block),)
+        ](
+            bias_pointer,
+            output,
+            total_elements,
+            output_channels,
+            output_height,
+            output_width,
+            bias is not None,
+            BLOCK_SIZE=init_block,
+            num_warps=4,
         )
-    _conv_transpose2d_scatter_init_kernel[(triton.cdiv(total_elements, init_block),)](
-        bias_pointer,
-        output,
-        total_elements,
-        output_channels,
-        output_height,
-        output_width,
-        bias is not None,
-        BLOCK_SIZE=init_block,
-        num_warps=4,
-    )
 
     input_channels_per_group = input_channels // groups
     if input_channels_per_group <= 16:
@@ -1308,11 +1309,10 @@ def _conv_transpose2d_scatter_no_overlap(
         triton.cdiv(output_channels_per_group, block_co),
         groups * weight_height * weight_width,
     )
-    if plan is not None:
-        raise NotImplementedError(
-            "Missing VTC derivative for _conv_transpose2d_scatter_no_overlap_kernel"
-        )
-    _conv_transpose2d_scatter_no_overlap_kernel[grid](
+    deconv_launch(
+        plan,
+        _conv_transpose2d_scatter_no_overlap_kernel,
+        grid,
         input,
         weight,
         bias_pointer,
