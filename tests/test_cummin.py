@@ -110,14 +110,15 @@ def test_vtc_cummin(shape, dim):
     expected, order = ref.cummin(dim)
     assert torch.equal(y.cpu(), expected.float())
     assert torch.equal(i.cpu(), order)
-    g = torch.randn_like(y)
+    # Keep even >1000 atomic contributions exact and require equality.
+    g = torch.randint(-128, 129, y.shape, device=y.device).float() / 64
     for seed in (g, torch.zeros_like(g), -g, g):
         before = seed.clone()
         actual = cummin_backward_vtc(seed, x, i, dim)
         (want,) = torch.autograd.grad(
             expected, ref, seed.cpu().double(), retain_graph=True
         )
-        torch.testing.assert_close(actual.cpu(), want.float(), atol=3e-6, rtol=3e-6)
+        assert torch.equal(actual.cpu(), want.float())
         assert torch.equal(seed, before)
         assert torch.equal(i.cpu(), order)
 
@@ -152,3 +153,30 @@ def test_vtc_cummin_partial(abc):
         )
         assert torch.equal(dx.cpu(), want.float())
         assert torch.equal(idx.cpu(), order)
+
+
+@pytest.mark.cummin
+@pytest.mark.parametrize("shape,dim", [((2048,), 0), ((2099,), 0)])
+def test_vtc_cummin_staged(shape, dim):
+    from flag_gems.ops.cummin import cummin_staged_backward_vtc
+
+    x = torch.randn(shape, device=flag_gems.device).round()
+    # Hold a winner across a block boundary, then replace it on a tie.
+    x.select(dim, 17).fill_(-10.0)
+    x.select(dim, shape[dim] - 11).fill_(-10.0)
+    y, i = flag_gems.cummin(x, dim)
+    r = x.cpu().double().requires_grad_()
+    val, ind = torch.cummin(r, dim)
+    assert torch.equal(i.cpu(), ind)
+    assert torch.equal(y.cpu(), val.float())
+    # Thousands of contributions can share a winner. Signed eighths keep
+    # their FP32 sum exact regardless of the atomic order.
+    seed = torch.randint(-64, 65, shape, device=x.device).float() / 8
+    for g in (seed, torch.zeros_like(seed), -seed, seed):
+        before = g.clone()
+        dx = cummin_staged_backward_vtc(g, x, i, dim)
+        (ref,) = torch.autograd.grad(val, r, g.cpu().double(), retain_graph=True)
+        assert torch.equal(dx.cpu(), ref.float())
+        assert torch.equal(before, g)
+        assert torch.equal(y.cpu(), val.float())
+        assert torch.equal(i.cpu(), ind)

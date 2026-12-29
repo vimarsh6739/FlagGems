@@ -24,7 +24,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.limits import get_dtype_max
-from flag_gems.utils.vtc_cumulative import selected_scan_vjp
+from flag_gems.utils.vtc_cumulative import selected_scan_vjp, staged_scan_vjp
 
 Tensor = torch.Tensor
 
@@ -189,6 +189,7 @@ def add_base_min_kernel(
     partial_min_indices,
     n_elements,
     BLOCK_SIZE: tl.constexpr,
+    REUSE_POSITIONS: tl.constexpr = False,
 ):
     pid = ext.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -205,33 +206,24 @@ def add_base_min_kernel(
         partial_min_indices_ptrs = partial_min_indices + pid - 1
         last_part_min_index_via_min = tl.load(partial_min_indices_ptrs)
 
-        if tl.constexpr(out_vals.dtype.is_floating()):
-            # NaN is the minimum in torch's cummin, and tl.minimum drops it
-            # on some backends, so handle it explicitly: any NaN wins, and
-            # the local (later) index wins when both sides are NaN.
+        if REUSE_POSITIONS:
+            take_out = out_indices >= pid * BLOCK_SIZE
+        elif tl.constexpr(out_vals.dtype.is_floating()):
+            # The local (rightmost) sample wins a tie, including
+            # when both inputs are NaN. Use that same predicate
+            # for the selected value and the index.
             out_nan = out_vals != out_vals
             last_nan = last_part_min_via_min != last_part_min_via_min
-            # Nested selects, not `~scalar_bool`: the backend miscompiles a
-            # negated 0-d boolean (it broadcasts as true).
             take_out = tl.where(
                 last_nan, out_nan, out_nan | (out_vals <= last_part_min_via_min)
             )
-            nan_value = tl.full((), float("nan"), out_vals.dtype)
-            final_vals = tl.where(
-                out_nan,
-                nan_value,
-                tl.where(
-                    last_nan,
-                    nan_value,
-                    tl.minimum(out_vals, last_part_min_via_min),
-                ),
-            )
         else:
             take_out = out_vals <= last_part_min_via_min
-            final_vals = tl.minimum(out_vals, last_part_min_via_min)
-        final_indices = tl.where(take_out, out_indices, last_part_min_index_via_min)
+        final_vals = tl.where(take_out, out_vals, last_part_min_via_min)
         tl.store(out_ptrs, final_vals.to(out_vals.dtype), mask=mask)
-        tl.store(out_indices_ptrs, final_indices, mask=mask)
+        if not REUSE_POSITIONS:
+            final_indices = tl.where(take_out, out_indices, last_part_min_index_via_min)
+            tl.store(out_indices_ptrs, final_indices, mask=mask)
 
 
 @libentry()
@@ -268,7 +260,7 @@ def scan_part_min_kernel(
         else:
             inp_vals = inp_vals.to(tl.float32)
         if tl.constexpr(USE_OUT_INDICES):
-            in_indices_ptrs = out_indices + offset
+            in_indices_ptrs = in_indices + offset
             in_indices_vals = tl.load(in_indices_ptrs, mask=mask)
         else:
             in_indices_vals = offset
@@ -628,3 +620,12 @@ def cummin_backward_vtc(grad_output, input, indices, dim):
     return selected_scan_vjp(
         grad_output, indices, dim, scan_part_min_kernel, scan_part_min_abc_kernel
     )
+
+
+def cummin_staged_backward_vtc(grad_output, input, indices, dim):
+    dim %= input.ndim
+    if input.numel() == input.shape[dim]:
+        entries = (part_min_kernel, scan_part_min_kernel, add_base_min_kernel)
+    else:
+        raise NotImplementedError("Expected a single contiguous scan")
+    return staged_scan_vjp(grad_output, input, indices, dim, entries)
