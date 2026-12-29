@@ -742,8 +742,13 @@ def test_vtc_sparse_softmax_singletons():
 
 
 @pytest.mark.sparse_softmax
-def test_vtc_sparse_softmax_weight():
-    from flag_gems.ops._sparse_softmax import _normalize1_kernel, _weight_vjp
+@pytest.mark.parametrize("single", [True, False])
+def test_vtc_sparse_softmax_weight(single):
+    from flag_gems.ops._sparse_softmax import (
+        _normalize1_kernel,
+        _normalize_kernel,
+        _weight_vjp,
+    )
 
     n = 1079
     ids = torch.arange(n, device=flag_gems.device) % 13
@@ -755,7 +760,9 @@ def test_vtc_sparse_softmax_weight():
     y = rw / rs[ids.cpu()]
     for seed in (g, torch.zeros_like(g), -g, g):
         old = seed.clone()
-        ds, dw = _weight_vjp(_normalize1_kernel, ids, s, w.clone(), seed)
+        ds, dw = _weight_vjp(
+            _normalize1_kernel if single else _normalize_kernel, ids, s, w.clone(), seed
+        )
         want = torch.autograd.grad(y, (rs, rw), seed.cpu().double(), retain_graph=True)
         for got, r in zip((ds, dw), want):
             torch.testing.assert_close(got.cpu().double(), r, atol=1e-5, rtol=3e-6)

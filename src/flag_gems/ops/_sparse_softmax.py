@@ -757,11 +757,8 @@ def _scatter_backward(cfg, grad_out, dv, values):
     mx = values.new_full((cfg["G"],), float("-inf"))
     sums = torch.zeros_like(mx)
     weights = torch.empty_like(values)
-    maximum, exponential, normalize = (
-        _scatter_max1_kernel,
-        _scatter_sum1_kernel,
-        _normalize1_kernel,
-    )
+    maximum, exponential = _scatter_max1_kernel, _scatter_sum1_kernel
+    normalize = _normalize1_kernel if cfg["m"] == 1 else _normalize_kernel
     maximum[grid](slots, values, mx, total, **opts)
     exponential[grid](slots, values, mx, sums, weights, total, **opts)
     dsums, dweights = _weight_vjp(normalize, slots, sums, weights, grad_out)
