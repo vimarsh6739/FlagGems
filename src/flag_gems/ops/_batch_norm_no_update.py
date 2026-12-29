@@ -23,6 +23,7 @@ from torch import Tensor
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
+from flag_gems.utils.vtc_batch import BatchNormVTC
 
 logger = logging.getLogger(__name__)
 rsqrt = tl_extra_shim.rsqrt
@@ -61,8 +62,8 @@ def batch_norm_no_update_kernel(
     output_pointer,
     running_mean_pointer,
     running_var_pointer,
-    batch_dim,
-    spatial_dim,
+    batch_dim: tl.constexpr,
+    spatial_dim: tl.constexpr,
     input_batch_stride,
     input_feat_stride,
     input_spatial_stride,
@@ -133,6 +134,47 @@ def _batch_norm_no_update(
     momentum=0.1,
     eps=1e-05,
 ):
+    return _batch_norm_no_update_primal(
+        input, weight, bias, running_mean, running_var, momentum, eps
+    )
+
+
+def _batch_norm_no_update_vtc(
+    input: Tensor,
+    weight=None,
+    bias=None,
+    running_mean=None,
+    running_var=None,
+    momentum=0.1,
+    eps=1e-05,
+):
+    """Use the original forward and a VTC pullback of its selected tile."""
+    if running_mean is None or running_var is None:
+        raise ValueError("Evaluation requires both running estimates")
+    return BatchNormVTC.apply(
+        _batch_norm_no_update_primal,
+        batch_norm_no_update_kernel,
+        input,
+        weight,
+        bias,
+        running_mean,
+        running_var,
+        momentum,
+        eps,
+    )
+
+
+def _batch_norm_no_update_primal(
+    input: Tensor,
+    weight=None,
+    bias=None,
+    running_mean=None,
+    running_var=None,
+    momentum=0.1,
+    eps=1e-05,
+    *,
+    _vtc=None,
+):
     logger.debug("GEMS _BATCH_NORM_NO_UPDATE")
 
     input_3d = make_3d_for_bn(input)
@@ -156,7 +198,7 @@ def _batch_norm_no_update(
 
     # Launches 1D grid where each program operates over one feature.
     with torch_device_fn.device(input.device):
-        batch_norm_no_update_kernel[(feat_dim,)](
+        _, context_meta = batch_norm_no_update_kernel[(feat_dim,)](
             input_3d,
             weight,
             bias,
@@ -169,6 +211,8 @@ def _batch_norm_no_update(
             *output.stride(),
             eps,
         )
+        if _vtc is not None:
+            _vtc.meta = context_meta
 
     # Return 4 tensors to match aten schema: (output, save_mean, save_var, reserved)
     # save_mean and save_var are empty tensors as we don't compute batch statistics
