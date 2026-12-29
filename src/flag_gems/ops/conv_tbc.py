@@ -68,6 +68,7 @@ def _conv_tbc_interior(
     BLOCK_K: tl.constexpr,
     MASK_K: tl.constexpr,
     MASK_N: tl.constexpr,
+    TRIPS: tl.constexpr = None,
 ):
     """Rows whose whole tap window and full column block are in range."""
     pid_m = tl.program_id(0)
@@ -78,7 +79,8 @@ def _conv_tbc_interior(
     n_k = tl.cdiv(CIN, BLOCK_K)
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for kk in range(0, K * n_k):
+    count = K * n_k if TRIPS is None else TRIPS
+    for kk in range(0, count):
         k = kk // n_k
         ki = kk - k * n_k
         ck = ki * BLOCK_K + rk
@@ -288,8 +290,7 @@ def conv_tbc_vjp(grad_output, input, weight, bias, pad, *, needs=(True, True, Tr
         num_warps=8 if bm == 128 else 4,
         num_stages=1,
     )
-    # The masked kernel is valid on every output block.
-    lo, hi = 0, 0
+    lo, hi = _interior(pad, B, K, M, rows, bm)
     n_boundary = lo + nm - hi
     with torch_device_fn.device(input.device):
         if n_boundary > 0:
@@ -307,6 +308,24 @@ def conv_tbc_vjp(grad_output, input, weight, bias, pad, *, needs=(True, True, Tr
                 pad,
                 lo,
                 hi,
+                **meta,
+            )
+        if hi > lo:
+            # Boundary programs can already have contributed to all
+            # three shadows, including windows reaching interior rows.
+            vtc.autodiff(
+                _conv_tbc_interior,
+                fast_math=True,
+                zeroed_grad_args=() if n_boundary else active,
+            )[(hi - lo, nn)](
+                *bound,
+                vtc.DuplicatedNoNeed.from_seed(g),
+                Cout,
+                Cin,
+                K,
+                B,
+                pad,
+                lo * bm,
                 **meta,
             )
     return conv_results(grads, dtype)

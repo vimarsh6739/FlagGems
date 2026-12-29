@@ -55,6 +55,9 @@ def test_conv_tbc_backward(shape, dtype):
     [
         ((17, 3, 7, 9, 3, 1), (True, True, True)),
         ((13, 3, 13, 7, 5, 2), (False, True, False)),
+        ((66, 2, 11, 13, 3, 0), (True, True, True)),
+        ((131, 2, 7, 19, 3, 1), (True, True, True)),
+        ((134, 2, 9, 7, 1, 0), (True, False, True)),
     ],
 )
 def test_vtc_conv_tbc(shape, needs):
