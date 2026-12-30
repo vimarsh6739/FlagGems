@@ -258,7 +258,12 @@ class _CartesianProd(torch.autograd.Function):
                     reverse = vtc.autodiff(
                         fn, fast_math=True, zeroed_grad_args=("packed_ptr",)
                     )
-                    reverse[(triton.cdiv(m, _BLOCK_ROWS_BWD),)](
+                    # Each gathered column produces its own scatter. One
+                    # warp per tile keeps their local sums within the warp.
+                    block, warps = _BLOCK_ROWS_BWD, _NUM_WARPS
+                    if grad_out.is_cuda and m <= 32 * (2**31 - 1):
+                        block, warps = 32, 1
+                    reverse[(triton.cdiv(m, block),)](
                         vtc.DuplicatedNoNeed.from_seed(seed),
                         m,
                         vtc.Duplicated(torch.zeros_like(buf), buf),
@@ -267,8 +272,8 @@ class _CartesianProd(torch.autograd.Function):
                         PRS=tuple(_suffix_products(sizes)),
                         N=n,
                         WIDE=m * n > _INT32_SAFE,
-                        BLOCK_ROWS=_BLOCK_ROWS_BWD,
-                        num_warps=_NUM_WARPS,
+                        BLOCK_ROWS=block,
+                        num_warps=warps,
                     )
             grads = buf.to(grad_out.dtype).split(sizes)
             return (None, None) + tuple(
