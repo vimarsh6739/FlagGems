@@ -380,6 +380,10 @@ def _reverse_psi(kernel, x, g, strided):
     dx = torch.zeros_like(x)
     if not count:
         return dx
+    # Keep one series evaluation per lane in the reverse. The larger
+    # forward tiles spill the FP64 recurrence, especially for strided x.
+    warps = 1 if x.dtype == torch.float64 else 2
+    opts = dict(BLOCK=32 * warps, num_warps=warps)
     params = ()
     if strided:
         # Keep the exact layout on dense transposes. For an expanded
@@ -390,10 +394,7 @@ def _reverse_psi(kernel, x, g, strided):
         params = (vtc.Const(shp), vtc.Const(xs), vtc.Const(os_))
         # The forward uses grid.y only as a way to carry the rank.
         # Give every reverse tile a unique owner.
-        opts = dict(BLOCK=_BLOCK, num_warps=_NUM_WARPS, NDIM=ndim)
-    else:
-        block, nw = _flat_cfg(count)
-        opts = dict(BLOCK=block, num_warps=nw)
+        opts["NDIM"] = ndim
     rev = vtc.autodiff(
         kernel, fast_math=True, strong_zero=True, zeroed_grad_args=("x_ptr",)
     )

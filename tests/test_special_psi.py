@@ -468,12 +468,17 @@ def test_special_psi_out_rejects_incompatible_dtype():
 @pytest.mark.parametrize(
     "dtype,strided", [(32, False), (64, False), (32, True), (64, True)]
 )
-def test_vtc_psi(dtype, strided):
-    x = torch.tensor(
-        [-0.25, -1.5, -3.625, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 8.0, 10.0, 12.0],
-        dtype=torch.float64 if dtype == 64 else torch.float32,
-        device=flag_gems.device,
-    ).reshape(4, 3)
+@pytest.mark.parametrize("repeats", [1, 17])
+def test_vtc_psi(dtype, strided, repeats):
+    x = (
+        torch.tensor(
+            [-0.25, -1.5, -3.625, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 8.0, 10.0, 12.0],
+            dtype=torch.float64 if dtype == 64 else torch.float32,
+            device=flag_gems.device,
+        )
+        .reshape(4, 3)
+        .repeat(repeats, 1)
+    )
     if strided:
         x = x.t()
     x.requires_grad_()
