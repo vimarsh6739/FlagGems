@@ -430,7 +430,9 @@ def _vjp(spec, grad, x):
     if g.data_ptr() & 15:
         g = copy_tensor(g)
     if meta is None:
-        return pointwise_vjp(kernel, g, x, *params, strong_zero=True)[0]
+        # The higher-order zeta series keeps a reverse loop cache.
+        tile = (32, 1) if kernel is polygamma_zeta_func else None
+        return pointwise_vjp(kernel, g, x, *params, strong_zero=True, tile=tile)[0]
     dx = x.new_zeros(x.shape)
     count = x.numel()
     if count:
