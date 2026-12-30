@@ -350,6 +350,7 @@ def _scatter_sum_kernel(
     total,
     BLOCK: tl.constexpr,
     ACC64: tl.constexpr,
+    SEM: tl.constexpr = "acq_rel",
 ):
     pid = tl.program_id(0)
     e = pid * BLOCK + tl.arange(0, BLOCK)
@@ -364,7 +365,7 @@ def _scatter_sum_kernel(
         ev = tl.exp2((vf - mx) * LOG2E)
     ev = tl.where(msk, ev, 0.0)
     tl.store(o_ptr + e, ev, mask=msk)
-    tl.atomic_add(sm_ptr + s, ev, mask=msk)
+    tl.atomic_add(sm_ptr + s, ev, mask=msk, sem=SEM)
 
 
 @triton.jit
@@ -723,12 +724,19 @@ def _scatter_backward(cfg, grad_out, dv, values):
     maximum[grid](slots, values, mx, total, **opts)
     exponential[grid](slots, values, mx, sums, weights, total, **opts)
     dsums, dweights = _weight_vjp(normalize, slots, sums, weights, grad_out)
+    if cfg["m"] == 1:
+        summed = vtc.Duplicated(torch.zeros_like(sums), dsums)
+    else:
+        # Only the destination seeds are needed. No thread publishes
+        # other data or consumes the previous value through the sum.
+        summed = vtc.DuplicatedNoNeed.from_seed(dsums)
+        opts["SEM"] = "relaxed"
     reverse = vtc.autodiff(exponential, fast_math=True, zeroed_grad_args=("v_ptr",))
     reverse[grid](
         vtc.Const(slots),
         vtc.Duplicated(values, dv),
         vtc.Const(mx),
-        vtc.Duplicated(torch.zeros_like(sums), dsums),
+        summed,
         vtc.DuplicatedNoNeed.from_seed(dweights),
         total,
         **opts,

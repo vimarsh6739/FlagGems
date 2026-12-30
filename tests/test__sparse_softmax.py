@@ -770,7 +770,7 @@ def test_vtc_sparse_softmax_weight(single):
 
 
 @pytest.mark.sparse_softmax
-@pytest.mark.parametrize("dense", [(), (3, 2)])
+@pytest.mark.parametrize("dense", [(), (3, 2), (7,)])
 def test_vtc_sparse_softmax_scatter(dense):
     from flag_gems.ops._sparse_softmax import _plan, _SparseSoftmax
 
