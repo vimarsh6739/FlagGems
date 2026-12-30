@@ -1226,12 +1226,18 @@ def cumsum_strided_vjp(grad, x, dim):
     n, rows = x.shape[d], x.shape[1 - d]
     if n > 4096 or x.dtype != torch.float32:
         raise NotImplementedError("Expected a single wide FP32 scan tile")
-    # Use matching compact input and adjoint strides even for a sliced view.
-    dx = torch.zeros_like(x)
     if not x.numel():
-        return dx
-    point = x if x.stride() == dx.stride() else x.contiguous()
+        return torch.zeros_like(x)
     seed = grad.resolve_neg().contiguous()
+    # The scan is linear. Its pullback is independent of the point.
+    # Bind the existing row-major seed as the unused point so both
+    # shadow accesses coalesce, even when x is a transposed view.
+    if d == 1 and seed.dtype == x.dtype:
+        point = seed
+        dx = torch.zeros_like(point)
+    else:
+        dx = torch.zeros_like(x)
+        point = x if x.stride() == dx.stride() else x.contiguous()
     tile = triton.next_power_of_2(n)
     fn = _scan_strided_2d.jit_function
     reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("inp",))

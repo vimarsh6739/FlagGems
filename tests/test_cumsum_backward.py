@@ -302,18 +302,19 @@ def test_vtc_cumsum_axis():
         assert torch.equal(seed, old) and torch.equal(before, x)
 
 
-def test_vtc_cumsum_strided():
+@pytest.mark.parametrize("shape,dim", [((37, 7), 1), ((512, 67), -1), ((23, 17), 0)])
+def test_vtc_cumsum_strided(shape, dim):
     import importlib
 
     mod = importlib.import_module("flag_gems.ops.cumsum")
     torch.manual_seed(639)
-    x = torch.randn((37, 7), device=flag_gems.device).t()
+    x = torch.randn(shape, device=flag_gems.device).t()
 
     before = x.clone()
     y = torch.empty(x.shape, device=x.device, dtype=x.dtype)
-    y = mod.cumsum_wrapper(x, 1)
+    y = mod.cumsum_wrapper(x, dim)
     a = x.detach().cpu().double().requires_grad_()
-    ref = a.cumsum(1)
+    ref = a.cumsum(dim)
     torch.testing.assert_close(y.cpu(), ref.float(), rtol=5e-6, atol=3e-6)
     seed = torch.randn_like(y)
     old = seed.clone()
@@ -323,7 +324,7 @@ def test_vtc_cumsum_strided():
         (torch.zeros_like(seed), torch.zeros_like(expected)),
         (seed, expected),
     ):
-        got = mod.cumsum_strided_vjp(g, x, 1)
+        got = mod.cumsum_strided_vjp(g, x, dim)
         torch.testing.assert_close(got.cpu(), want, rtol=6e-6, atol=3e-6)
         assert torch.equal(seed, old) and torch.equal(before, x)
 
