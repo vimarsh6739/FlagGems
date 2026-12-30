@@ -264,6 +264,42 @@ def test_vtc_special_gammainc(capped, monkeypatch):
     )
 
 
+@pytest.mark.special_gammainc
+@pytest.mark.parametrize("seed", [42, 45])
+def test_vtc_special_gammainc_converged_fraction(seed):
+    # A single point exposes accumulated error after convergence, which
+    # the relative norm of a large batch can hide.
+    gen = torch.Generator().manual_seed(seed)
+    x = 0.375 + 5 * torch.randn(1, generator=gen).abs().tanh()
+    a = 0.5 + 3 * torch.randn(1, generator=gen).abs().tanh()
+    g = torch.randn(1, generator=gen)
+    point = x.double().requires_grad_()
+    y = torch.special.gammainc(a.double(), point)
+    (expected,) = torch.autograd.grad(y, point, g.double())
+    m = import_module("flag_gems.ops.special_gammainc")
+    dx = m.primal_vjp(*(v.to(flag_gems.device) for v in (g, a, x)))
+    torch.testing.assert_close(dx.cpu().double(), expected, rtol=3e-6, atol=0)
+
+
+@pytest.mark.special_gammainc
+def test_vtc_special_gammainc_strided_seed():
+    m = import_module("flag_gems.ops.special_gammainc")
+    x = (sample(23, 19).abs().tanh() * 5 + 0.375).t()
+    a = (sample(23, 19).abs().tanh() * 3 + 0.5).t()
+    g = sample(23, 19).t()
+    g[::3] = 0
+    before = x.clone(), a.clone(), g.clone()
+    point = x.cpu().double().requires_grad_()
+    y = torch.special.gammainc(a.cpu().double(), point)
+    (expected,) = torch.autograd.grad(y, point, g.cpu().double())
+    dx = m.primal_vjp(g, a, x)
+    torch.testing.assert_close(dx.cpu(), expected.float(), rtol=3e-6, atol=2e-6)
+    assert not torch.count_nonzero(dx[::3])
+    assert not torch.count_nonzero(m.primal_vjp(torch.zeros_like(g), a, x))
+    for value, original in zip((x, a, g), before):
+        assert torch.equal(value, original)
+
+
 @pytest.mark.special_gammaln
 def test_vtc_special_gammaln():
     m = import_module("flag_gems.ops.special_gammaln")

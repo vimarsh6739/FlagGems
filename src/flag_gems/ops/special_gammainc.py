@@ -24,9 +24,13 @@ from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], num_inputs=2)
+@pointwise_dynamic(
+    promotion_methods=[(0, 1, "DEFAULT")],
+    is_tensor=[True, True, False],
+    dtypes=[None, None, tl.constexpr],
+)
 @triton.jit
-def special_gammainc_func(a, x):
+def special_gammainc_func(a, x, CENTER_RATIO: tl.constexpr):
     a_f32 = a.to(tl.float32)
     x_f32 = x.to(tl.float32)
 
@@ -79,8 +83,15 @@ def special_gammainc_func(a, x):
         C_val = bn + an / C_val
         C_val = tl.where(tl.abs(C_val) < tiny, tiny, C_val)
 
-        D_val = 1.0 / D_val
-        delta = C_val * D_val
+        denominator = D_val
+        D_val = 1.0 / denominator
+        if CENTER_RATIO:
+            # C and the denominator converge to the same value. Evaluating
+            # their ratio around one avoids multiplying a reciprocal error
+            # into the state hundreds of times after convergence.
+            delta = 1.0 + (C_val - denominator) * D_val
+        else:
+            delta = C_val * D_val
         f_val = f_val * delta
 
     log_gamma_a = tl_extra_shim.lgamma(a_f32)
@@ -101,17 +112,53 @@ def special_gammainc_func(a, x):
 def special_gammainc(a: torch.Tensor, x: torch.Tensor, *, out: torch.Tensor = None):
     logger.debug("GEMS SPECIAL_GAMMAINC")
     if out is None:
-        return special_gammainc_func(a, x)
-    special_gammainc_func(a, x, out0=out)
+        return special_gammainc_func(a, x, False)
+    special_gammainc_func(a, x, False, out0=out)
     return out
 
 
 def primal_vjp(grad, a, x):
     """Pull back positive arguments with passive shape, like igamma_backward."""
-    from flag_gems.utils.vtc import pointwise_vjp
+    import vtc
+
+    from flag_gems.utils.vtc import _BoundEntry, pointwise_vjp
 
     if a.shape != x.shape or grad.shape != x.shape:
         raise ValueError("Expected matching shape, argument and seed")
+    if a.dtype == x.dtype == grad.dtype == torch.float32:
+        # Only x is active and each output reads its own x. The Jacobian
+        # is diagonal, so its product with grad is also its transpose
+        # product. Forward AD avoids saving 199 series iterations and
+        # three values per continued-fraction step for a reverse sweep.
+        dx = torch.empty_like(x, memory_format=torch.contiguous_format)
+        if not x.numel():
+            return dx
+        primal = special_gammainc_func.materialize(1)
+        jvp = vtc.fwddiff(primal.jit_function, fast_math=True, strong_zero=True)
+        arg = a.resolve_neg().contiguous().view(-1)
+        point = x.resolve_neg().contiguous().view(-1)
+        seed = grad.resolve_neg().contiguous().view(-1)
+        out = torch.empty_like(point)
+        bindings = [
+            vtc.Const(arg),
+            vtc.Duplicated(point, seed),
+            vtc.Const(True),
+            vtc.Duplicated(out, dx.view(-1)),
+        ]
+        minimum = triton.cdiv(x.numel(), primal.max_grid_size[0])
+        block = max(64, triton.next_power_of_2(minimum))
+        tile = block, min(block // 32, 8), triton.cdiv(x.numel(), block)
+        primal.wrapper(
+            arg, point, True, out0=out, _entry=_BoundEntry(jvp, bindings, tile)
+        )
+        return dx
     return pointwise_vjp(
-        special_gammainc_func, grad, a, x, active=(1,), strong_zero=True, tile=(32, 1)
+        special_gammainc_func,
+        grad,
+        a,
+        x,
+        False,
+        active=(1,),
+        strong_zero=True,
+        tile=(32, 1),
     )[0]
