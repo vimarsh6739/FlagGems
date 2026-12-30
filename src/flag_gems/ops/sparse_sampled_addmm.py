@@ -485,9 +485,9 @@ def _sampled_vjp(grad, input, mat1, mat2, beta, alpha, needs):
         ):
             seed = seed.clone()
         manual = acc == torch.float64 and runtime_device.vendor_name == "metax"
-        # A joint 64x64 FP64 reverse requires 112 KiB shared memory.
-        # Keep the original forward tiles and bound just this launch.
-        side = 32 if acc == torch.float64 else 64
+        # Bound both live dot results and the sparse scatter in a
+        # product VJP. A bias-only launch does not build either dot.
+        side = 16 if product else (32 if acc == torch.float64 else 64)
         bm, bn, bk = (
             _dot_block(i, 16 if manual else maximum)
             for i, maximum in ((rows, side), (cols, side), (k, 32))
@@ -519,6 +519,7 @@ def _sampled_vjp(grad, input, mat1, mat2, beta, alpha, needs):
             DENSE_OUT=vtc.DuplicatedNoNeed.from_seed(seed),
             PRODUCT=product,
             num_warps=4,
+            num_stages=1,
         )
     db, dl, dr = shadows
     if db is not None:
