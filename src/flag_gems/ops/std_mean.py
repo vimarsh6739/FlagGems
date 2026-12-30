@@ -2357,11 +2357,7 @@ def _reverse_moments(x, dims, n, denom, saved):
             )
             tile = min(triton.next_power_of_2(k), _NON_INNER_BLOCK_SIZE)
             launch = {}
-            if (
-                not complex_input
-                and runtime_device.vendor_name == "nvidia"
-                and point.dtype == torch.float32
-            ):
+            if runtime_device.vendor_name == "nvidia" and point.dtype == torch.float32:
                 # Each column follows its own sequential reduction. Spread
                 # the independent columns without changing the row order.
                 tile = min(tile, 32)
