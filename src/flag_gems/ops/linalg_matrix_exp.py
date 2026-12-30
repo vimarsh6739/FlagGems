@@ -639,7 +639,12 @@ class _MatrixStage(torch.autograd.Function):
             )
             grads.append(dx)
         bound.insert(slot, vtc.DuplicatedNoNeed.from_seed(seed.contiguous()))
-        if meta.get("BLOCK_K") == 64:
+        if "BLOCK_K" in meta and seed.dtype == torch.float64:
+            # Keep the replay's K partition. Split the independent output
+            # axes of each FP64 product to bound both live adjoints.
+            grid = (seed.shape[0] * triton.cdiv(seed.shape[-1], 16) ** 2,)
+            meta = dict(meta, BLOCK_M=16, BLOCK_N=16, num_warps=8, num_stages=1)
+        elif meta.get("BLOCK_K") == 64:
             # Avoid over-allocating shared memory in the reversed K loop.
             meta = dict(meta, num_stages=1)
         reverse[grid](*bound, *sizes, **meta)
