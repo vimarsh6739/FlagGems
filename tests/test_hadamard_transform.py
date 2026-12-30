@@ -241,6 +241,9 @@ def test_hadamard_transform_mn_leading_dims(shape, dtype):
         (7, 512, torch.float16),
         (7, 1024, torch.float16),
         (5, 137, torch.float32),
+        (7, 137, torch.bfloat16),
+        (5, 1024, torch.bfloat16),
+        (3, 2048, torch.float32),
     ],
 )
 def test_vtc_hadamard_transform(rows, width, dtype):
@@ -262,6 +265,8 @@ def test_vtc_hadamard_transform(rows, width, dtype):
         error = v.detach().cpu().double() - w
         if dtype == torch.float32:
             relative, peak = 3e-6, 1e-5
+        elif dtype == torch.bfloat16:
+            relative, peak = 8e-3, 1.6e-2
         else:
             relative, peak = 2e-3, 5e-3
         assert error.norm() <= relative * w.norm()
