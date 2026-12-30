@@ -2358,9 +2358,9 @@ def _reverse_moments(x, dims, n, denom, saved):
             tile = min(triton.next_power_of_2(k), _NON_INNER_BLOCK_SIZE)
             launch = {}
             if runtime_device.vendor_name == "nvidia" and point.dtype == torch.float32:
-                # Each column follows its own sequential reduction. Spread
-                # the independent columns without changing the row order.
-                tile = min(tile, 32)
+                # Give the reverse enough independent CTAs. A warp can
+                # reduce up to 64 rows of eight columns in registers.
+                tile = min(tile, 8 if 8 <= n <= 64 else 32)
                 launch["num_warps"] = 1
             outer = m // k
             return _moment_reverse(
