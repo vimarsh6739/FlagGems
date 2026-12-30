@@ -94,7 +94,12 @@ def test_slow_conv_transpose2d_backward(
 @pytest.mark.slow_conv_transpose2d_backward
 @pytest.mark.parametrize(
     "dtype,ci,co",
-    [(torch.float32, 3, 7), (torch.float64, 5, 3), (torch.float32, 17, 19)],
+    [
+        (torch.float32, 3, 7),
+        (torch.float64, 5, 3),
+        (torch.float64, 8, 8),
+        (torch.float32, 17, 19),
+    ],
 )
 @pytest.mark.parametrize("active", [(0,), (1,), (2,), (0, 1), (0, 1, 2)])
 def test_vtc_slow_transpose(dtype, ci, co, active):

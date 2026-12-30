@@ -332,7 +332,10 @@ def _forward(
         or cout < 16
         or hout * wout < 16
     ):
-        block = 128
+        # A weight pullback visits several taps for each input channel.
+        # Short tiles avoid cross-warp reductions and expose more CTAs.
+        compact = needs is not None and needs[1] and device.vendor_name == "nvidia"
+        block = 16 if compact else 128
         grid = (triton.cdiv(cout * hout * wout, block), n)
         return conv_launch(
             _sct2d_fma,
@@ -372,7 +375,7 @@ def _forward(
             KH=kh,
             KW=kw,
             ACC64=(x.dtype == torch.float64),
-            num_warps=4,
+            num_warps=1 if compact else 4,
         )
 
     # fp32 runs the dot with "tf32x3": three tf32 passes give tensor-core
