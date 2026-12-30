@@ -785,7 +785,24 @@ class _NansumVTC(torch.autograd.Function):
                 fn[grid](x, mid, *sizes, **opts)
             dmid = reduction_vjp_at(ctx.launch, seed, mid)
             return reduction_vjp_at(ctx.first, dmid, x), None, None, None
-        return compressed_vjp(ctx.launch, seed, x, ctx.order), None, None, None
+        launch = ctx.launch
+        fn, _, sizes, options = launch
+        if (
+            fn is nansum_dim_kernel.jit_function
+            and runtime.device.vendor_name == "nvidia"
+        ):
+            # The forward tunes a sum, but its pullback only needs the
+            # per-element NaN test. A whole row avoids saving chunk masks.
+            rows, cols = sizes
+            if 0 < cols <= 4096:
+                meta = dict(
+                    options,
+                    BLOCK_M=1,
+                    BLOCK_N=triton.next_power_of_2(cols),
+                    num_warps=4,
+                )
+                launch = (fn, (rows,), sizes, meta)
+        return compressed_vjp(launch, seed, x, ctx.order), None, None, None
 
 
 def nansum_vtc(inp, dim=None, keepdim=False, *, dtype=None):
