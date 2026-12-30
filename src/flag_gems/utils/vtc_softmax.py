@@ -20,7 +20,7 @@ import torch
 import triton
 import vtc
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 
 
 @lru_cache(None)
@@ -44,7 +44,11 @@ def softmax_vjp(primal, dy, x, y, dim, *, inner):
         return torch.empty_like(x)
     dim %= x.ndim
     point = x.contiguous()
-    dx = torch.zeros_like(point)
+    # The online kernel reads each input in two different loops.
+    # Sum both contributions before rounding to the storage dtype.
+    log_rows = inner and not hasattr(primal.fn, "values")
+    wide = log_rows and x.dtype in (torch.float16, torch.bfloat16)
+    dx = torch.zeros_like(point, dtype=torch.float32 if wide else x.dtype)
     n, k = x.shape[dim], point.stride(dim)
     m = x.numel() // (n * k)
     if (k == 1) != inner:
@@ -60,6 +64,11 @@ def softmax_vjp(primal, dy, x, y, dim, *, inner):
             for key, rule in primal.fn.values.items():
                 bindings[key] = meta[key] = rule(bindings)
             grid = (m, triton.cdiv(k, meta.get("TILE_K", 1)), 1)
+        elif device.vendor_name == "nvidia" and n <= 4096:
+            # One CTA per row keeps both walks of the online normalizer
+            # within a single tile, so reverse needs no per-chunk tape.
+            meta = dict(BLOCK_M=1, BLOCK_N=triton.next_power_of_2(n), num_warps=4)
+            grid = (m, k)
         else:
             # The log-softmax inner kernel has fixed default block sizes.
             meta = dict(BLOCK_M=8, BLOCK_N=256, num_warps=8)
@@ -70,4 +79,4 @@ def softmax_vjp(primal, dy, x, y, dim, *, inner):
             *dims,
             **meta,
         )
-    return dx
+    return dx.to(x.dtype)

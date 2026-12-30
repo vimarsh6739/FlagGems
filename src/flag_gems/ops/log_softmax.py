@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -111,7 +112,9 @@ def log_softmax_kernel(
         mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
         input_ptrs = input_ptr + offset
         inp = tl.load(input_ptrs, mask=mask, other=-float("inf")).to(tl.float32)
-        m_new = tl.maximum(inp, m)
+        # A common shift cancels from log-softmax. Differentiating
+        # the running stabilizer adds a rounding residual at each max.
+        m_new = vtc.stop_gradient(tl.maximum(inp, m))
         all_neg_inf = m_new == float("-inf")
         z = tl.where(all_neg_inf, z, z * tl.exp(m - m_new) + tl.exp(inp - m_new))
         m = m_new

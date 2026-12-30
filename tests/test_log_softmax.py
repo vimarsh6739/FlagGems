@@ -302,10 +302,12 @@ def test_log_softmax_backward_fp64(dim):
 
 @pytest.mark.log_softmax
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-def test_log_softmax_inner_vjp(dtype):
+@pytest.mark.parametrize("width", [73, 1024, 2048, 4095, 4097])
+def test_log_softmax_inner_vjp(dtype, width):
     from flag_gems.ops.log_softmax import log_softmax_inner_vjp
 
-    x = torch.randn((11, 73), dtype=dtype, device=flag_gems.device)
+    torch.manual_seed(581)
+    x = torch.randn((11, width), dtype=dtype, device=flag_gems.device)
     x[0].zero_()
     x[1, 0] = float("-inf")
     y = flag_gems.log_softmax(x, 1)
