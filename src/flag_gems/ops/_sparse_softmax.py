@@ -271,6 +271,7 @@ def _scatter_sum1_kernel(
     total,
     BLOCK: tl.constexpr,
     ACC64: tl.constexpr,
+    SEM: tl.constexpr = "acq_rel",
 ):
     """Case A exponential/sum pass (single dense position), same block-level
     atomic reduction as ``_scatter_max1_kernel``."""
@@ -293,9 +294,9 @@ def _scatter_sum1_kernel(
         tl.where(msk, g, g0), axis=0
     )
     if single:
-        tl.atomic_add(sm_ptr + g0, tl.sum(ev, axis=0))
+        tl.atomic_add(sm_ptr + g0, tl.sum(ev, axis=0), sem=SEM)
     else:
-        tl.atomic_add(sm_ptr + g, ev, mask=msk)
+        tl.atomic_add(sm_ptr + g, ev, mask=msk, sem=SEM)
 
 
 @triton.jit
@@ -724,19 +725,15 @@ def _scatter_backward(cfg, grad_out, dv, values):
     maximum[grid](slots, values, mx, total, **opts)
     exponential[grid](slots, values, mx, sums, weights, total, **opts)
     dsums, dweights = _weight_vjp(normalize, slots, sums, weights, grad_out)
-    if cfg["m"] == 1:
-        summed = vtc.Duplicated(torch.zeros_like(sums), dsums)
-    else:
-        # Only the destination seeds are needed. No thread publishes
-        # other data or consumes the previous value through the sum.
-        summed = vtc.DuplicatedNoNeed.from_seed(dsums)
-        opts["SEM"] = "relaxed"
+    # Only the destination seeds are needed. No thread publishes
+    # other data or consumes the previous value through the sum.
+    opts["SEM"] = "relaxed"
     reverse = vtc.autodiff(exponential, fast_math=True, zeroed_grad_args=("v_ptr",))
     reverse[grid](
         vtc.Const(slots),
         vtc.Duplicated(values, dv),
         vtc.Const(mx),
-        summed,
+        vtc.DuplicatedNoNeed.from_seed(dsums),
         vtc.DuplicatedNoNeed.from_seed(dweights),
         total,
         **opts,
