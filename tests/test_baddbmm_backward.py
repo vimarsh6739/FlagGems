@@ -461,15 +461,16 @@ def _restore_registrar_state():
         (False, False, True),
     ],
 )
-def test_baddbmm_vtc_fp64_reference(needs):
+@pytest.mark.parametrize("m,k,n", [(41, 37, 23), (64, 64, 48)])
+def test_baddbmm_vtc_fp64_reference(needs, m, k, n):
     def operand(shape, need):
         data = torch.randn((*shape, 2), device=flag_gems.device)[..., 1]
         return data.requires_grad_(need)
 
     inputs = (
-        operand((23,), needs[0]),
-        operand((2, 41, 37), needs[-2]),
-        operand((2, 37, 23), needs[-1]),
+        operand((n,), needs[0]),
+        operand((2, m, k), needs[-2]),
+        operand((2, k, n), needs[-1]),
     )
     refs = tuple(
         v.detach().cpu().double().requires_grad_(v.requires_grad) for v in inputs

@@ -380,12 +380,13 @@ def test_zero_inner_dimension_both_overloads(dtype, strided_out):
 
 @pytest.mark.bmm_backward
 @pytest.mark.parametrize("needs", [(True, True), (True, False), (False, True)])
-def test_bmm_vtc_fp64_reference(needs):
+@pytest.mark.parametrize("m,k,n", [(41, 37, 23), (64, 64, 48)])
+def test_bmm_vtc_fp64_reference(needs, m, k, n):
     def operand(shape, need):
         data = torch.randn((*shape, 2), device=flag_gems.device)[..., 1]
         return data.requires_grad_(need)
 
-    inputs = (operand((2, 41, 37), needs[-2]), operand((2, 37, 23), needs[-1]))
+    inputs = (operand((2, m, k), needs[-2]), operand((2, k, n), needs[-1]))
     refs = tuple(
         v.detach().cpu().double().requires_grad_(v.requires_grad) for v in inputs
     )

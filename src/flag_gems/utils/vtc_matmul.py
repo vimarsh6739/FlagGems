@@ -56,7 +56,11 @@ def batch_vjp(fn, seed, a, b, needs, *, bias=None, alpha=1.0, beta=1.0):
             if k
             else vtc.Duplicated(torch.empty_like(seed), seed.clone())
         )
-        tile = 32 if max(m, n, k) <= 64 else 64
+        # Keep the two live reverse dots small. The contraction still
+        # visits the original 32-wide slices, including its masked tail.
+        tile = 16
+        if bias is not None and triton.cdiv(n, tile) > 65535:
+            tile = 64  # preserve the grid.y limit for wide outputs
         blocks = (triton.cdiv(m, tile), triton.cdiv(n, tile))
         meta = dict(
             TILE_M=tile,
@@ -67,8 +71,8 @@ def batch_vjp(fn, seed, a, b, needs, *, bias=None, alpha=1.0, beta=1.0):
             DIVISIBLE_N=n % tile == 0,
             DIVISIBLE_K=k % 32 == 0,
             IS_FP64=dtype == torch.float64,
-            num_warps=4,
-            num_stages=2,
+            num_warps=2 if tile == 16 else 4,
+            num_stages=1,
         )
         with torch_device_fn.device(a.device):
             reverse = _reverse(fn, active)
