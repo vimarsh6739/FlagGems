@@ -818,7 +818,12 @@ def _case_b_forward(cfg, values, out_values):
 
 
 def _case_b_backward(cfg, grad_out, out_values, dv, values):
-    grid = (cfg["nnz"] * cfg["outer"], triton.cdiv(cfg["inner"], cfg["B_I"]))
+    # Each inner position has its own independent softmax. FP64
+    # intermediates spill with all inner positions live. Keep contiguous
+    # loads for FP32 and retain the original grid limit for wide inputs.
+    split = cfg["acc64"] and cfg["inner"] <= 65535
+    inner = 1 if split else cfg["B_I"]
+    grid = (cfg["nnz"] * cfg["outer"], triton.cdiv(cfg["inner"], inner))
     if grid[1] == 0 or not values.numel():
         return
     reverse = vtc.autodiff(
@@ -838,8 +843,10 @@ def _case_b_backward(cfg, grad_out, out_values, dv, values):
         cfg["stride_l"],
         cfg["outer_stride"],
         B_L=cfg["B_L"],
-        B_I=cfg["B_I"],
+        B_I=inner,
         ACC64=cfg["acc64"],
+        num_warps=max(1, cfg["B_L"] // 256) if split else 4,
+        num_stages=1 if split else 3,
     )
 
 
