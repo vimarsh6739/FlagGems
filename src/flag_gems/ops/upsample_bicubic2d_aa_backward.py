@@ -74,13 +74,16 @@ def _upsample_bicubic2d_aa_backward(
             sh,
             sw,
         )
+    # Parallelize the input planes without changing spatial tap order.
+    # Keep the original loop nest for batches beyond the z grid limit.
+    split = NC <= 65535
     return resize_vjp(
         general_interpolate_bicubic2d_aa_kernel,
-        grid,
+        (lambda meta: (*grid(meta), NC)) if split else grid,
         grad_output,
         shape,
-        N,
-        C,
+        1 if split else N,
+        1 if split else C,
         H_out,
         W_out,
         H_in,

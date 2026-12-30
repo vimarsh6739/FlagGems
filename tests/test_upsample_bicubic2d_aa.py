@@ -197,11 +197,13 @@ def test_upsample_bicubic2d_aa_backward(
     utils.gems_assert_close(res_out, ref_out, dtype, atol=atol)
 
 
-@pytest.mark.parametrize("size", [(13, 17), (5, 7)])
+@pytest.mark.parametrize(
+    "batch,size", [((2, 3), (13, 17)), ((2, 3), (5, 7)), ((1, 1), (5, 12))]
+)
 @pytest.mark.parametrize("align", [False, True])
-def test_vtc_resample(size, align):
+def test_vtc_resample(batch, size, align):
     torch.manual_seed(137)
-    x = torch.randn(2, 3, 7, 9, device=flag_gems.device)
+    x = torch.randn(*batch, 7, 9, device=flag_gems.device)
     a = x.cpu().double().requires_grad_()
     z = torch.nn.functional.interpolate(
         a, size=size, mode="bicubic", align_corners=align, antialias=True

@@ -408,6 +408,12 @@ def general_interpolate_bicubic2d_aa_kernel(
     BLOCK_X: tl.constexpr,
     BLOCK_Y: tl.constexpr,
 ):
+    # A single-plane launch may distribute independent images along z.
+    # A two-dimensional forward launch has plane zero, as before.
+    if N == 1 and C == 1:
+        plane = ext.program_id(axis=2).to(tl.int64)
+        ptr_i += plane * IH * IW
+        ptr_o += plane * OH * OW
     pid_x = ext.program_id(axis=0)
     pid_y = ext.program_id(axis=1)
     col_idx = pid_x * BLOCK_X + tl.arange(0, BLOCK_X)
