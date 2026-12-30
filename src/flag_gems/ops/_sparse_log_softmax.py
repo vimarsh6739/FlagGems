@@ -849,6 +849,7 @@ def _value_vjp(oval, dy, dim, sparse_dim, size, dense_shape, ginfo):
         return dx
     nnz, cn = oval.shape
     f64 = oval.dtype == torch.float64
+    launch = {}
     if dim < sparse_dim:
         start, order = ginfo
         kernel = _group_lse
@@ -869,6 +870,13 @@ def _value_vjp(oval, dy, dim, sparse_dim, size, dense_shape, ginfo):
         else:
             oi = inner * outer
             bci = 32 if red > 64 else 64 if red > 32 else _BLOCK_CI
+            # The butterfly carries every reduction value at once.
+            # Distribute independent positions, retaining the original
+            # summation order and the ordered long-axis recurrence.
+            width = 1 if red <= 128 else 16
+            if triton.cdiv(oi, width) <= 65535:
+                bci = width
+                launch = dict(num_warps=1 if width == 1 else 2, num_stages=1)
             kernel = _lse_dense
             grid = (nnz, triton.cdiv(oi, bci))
             args = (red, inner, oi, f64, False, n2, red <= 128, bci)
@@ -881,6 +889,7 @@ def _value_vjp(oval, dy, dim, sparse_dim, size, dense_shape, ginfo):
         *args,
         BOUND=bound,
         STABILIZER=vtc.Const(oval),
+        **launch,
     )
     return dx
 
