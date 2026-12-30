@@ -103,6 +103,22 @@ def conv_results(grads, dtype):
     return tuple(contiguous_cast(t, dtype) if t is not None else None for t in grads)
 
 
+def volume_vjp_tile(tile, needs, channels):
+    """Split the autotuned volume tile along independent output axes."""
+    if not any(needs[:2]):
+        return tile
+    # A 3D joint reverse holds both dot products across the depth loop.
+    # Keep the selected contraction tile and fit a small output per CTA.
+    cols = 16 if triton.cdiv(channels, 16) <= 65535 else tile["BLOCK_CO"]
+    return dict(
+        tile,
+        BLOCK_NI_DO_HO_WO=16,
+        BLOCK_CO=cols,
+        num_warps=2,
+        num_stages=1,
+    )
+
+
 def im2col_vjp(
     fn,
     seed,

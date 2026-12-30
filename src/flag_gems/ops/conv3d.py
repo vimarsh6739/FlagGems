@@ -22,7 +22,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.ops.conv2d import conv2d_output_size
 from flag_gems.utils import libentry
-from flag_gems.utils.vtc_conv import im2col_vjp
+from flag_gems.utils.vtc_conv import im2col_vjp, volume_vjp_tile
 
 logger = logging.getLogger(__name__)
 
@@ -469,12 +469,14 @@ class _Conv3d(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, seed):
+        needs = ctx.needs_input_grad[:3]
+        channels = seed.shape[1] // ctx.params[-1]
         dx, dw, db = im2col_vjp(
             conv3d_forward_kernel,
             seed,
             *ctx.saved_tensors,
             *ctx.params,
-            ctx.needs_input_grad[:3],
-            **ctx.tile,
+            needs,
+            **volume_vjp_tile(ctx.tile, needs, channels),
         )
         return dx, dw, db, None, None, None, None
