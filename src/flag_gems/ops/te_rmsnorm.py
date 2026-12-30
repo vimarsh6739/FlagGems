@@ -678,6 +678,16 @@ def te_rmsnorm_bwd_vtc(
         saved_output_args=("rsigma_ptr",) if reuse else (),
     )
     stat = rsigma.contiguous() if reuse else torch.empty_like(rsigma)
+    launch = {}
+    if (
+        kernel is rmsnorm_fwd_loop_kernel
+        and runtime.device.vendor_name == "nvidia"
+        and reuse
+        and x.dtype == torch.float32
+    ):
+        # The loop has one CTA per row. Give each element of the 1024-wide
+        # tile its own lane when the forward statistic is already available.
+        launch["num_warps"] = 32
     with torch_device_fn.device(x.device):
         reverse[(rows,)](
             vtc.DuplicatedNoNeed.from_seed(seed),
@@ -685,5 +695,6 @@ def te_rmsnorm_bwd_vtc(
             vtc.Duplicated(point, dx),
             vtc.Duplicated(scale, dw),
             *args,
+            **launch,
         )
     return dx.to(x.dtype).view_as(x), dw.to(gamma.dtype)

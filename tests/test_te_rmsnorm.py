@@ -362,7 +362,7 @@ def test_te_rmsnorm_bwd_vs_te(shape, dtype, zero_centered_gamma):
     utils.gems_assert_close(res_dgamma, te_dgamma, dtype)
 
 
-@pytest.mark.parametrize("shape", [(2, 3, 97), (3, 32771)])
+@pytest.mark.parametrize("shape", [(2, 3, 97), (3, 32771), (4, 65536)])
 @pytest.mark.parametrize("centered", [False, True])
 def test_vtc_te_rmsnorm(shape, centered):
     from flag_gems.ops.te_rmsnorm import te_rmsnorm_bwd_vtc, te_rmsnorm_fwd
