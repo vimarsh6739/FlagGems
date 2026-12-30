@@ -538,7 +538,9 @@ def test_vtc_cudnn_batch_norm(shape, training, dtype, layout):
 
 # NVIDIA generated tests
 @pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="NVIDIA dispatch")
-@pytest.mark.parametrize("shape", [(3, 5, 1027), (3, 5, 4099), (9, 5, 4099)])
+@pytest.mark.parametrize(
+    "shape", [(3, 5, 1027), (3, 5, 4099), (8, 8, 2048), (4, 5, 4097), (9, 5, 4099)]
+)
 @pytest.mark.parametrize("affine_only", [False, True])
 def test_vtc_nvidia_norm(shape, affine_only):
     from flag_gems.runtime.backend._nvidia.ops.cudnn_batch_norm import (

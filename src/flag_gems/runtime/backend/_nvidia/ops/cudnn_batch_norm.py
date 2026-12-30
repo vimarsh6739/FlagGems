@@ -353,6 +353,9 @@ class _NvidiaNormVTC(_CudnnBatchNorm):
         sizes = (m, c, s, False, 0.0, ctx.epsilon)
         with torch_device_fn.device(x.device):
             if m <= 32768:
+                # Keep medium channels in a single reverse tile. Use
+                # twice as many warps to hold the wider moment vectors.
+                wide = 8192 < m <= 16384
                 reverse = vtc.autodiff(
                     _train_fused.jit_function, fast_math=True, zeroed_grad_args=names
                 )
@@ -361,9 +364,9 @@ class _NvidiaNormVTC(_CudnnBatchNorm):
                     bind(torch.empty_like(mean)),
                     bind(torch.empty_like(stat)),
                     *sizes,
-                    min(triton.next_power_of_2(m), 8192),
+                    16384 if wide else min(triton.next_power_of_2(m), 8192),
                     bind(mean),
-                    num_warps=8,
+                    num_warps=16 if wide else 8,
                 )
             else:
                 block = 2048
