@@ -24,6 +24,7 @@ import vtc
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.vtc import tuned_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -193,27 +194,12 @@ def upsample_bilinear2d(
     return output
 
 
-class _BilinearReverse:
-    fn = upsample_bilinear2d_kernel.fn
-    arg_names = ["seed", "point", "dx", *fn.arg_names[2:]]
-    reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("ptr_i",))
-
-    def run(self, seed, point, dx, *sizes, grid, warmup, **meta):
-        return self.reverse.run(
-            vtc.DuplicatedNoNeed.from_seed(seed),
-            vtc.Duplicated(point, dx),
-            *sizes,
-            grid=grid,
-            warmup=warmup,
-            **meta,
-        )
-
-
-_reverse = triton.autotune(
-    configs=runtime.get_tuned_config("upsample_bilinear2d"),
-    key=["N", "C", "OH", "OW"],
-    reset_to_zero=["dx"],
-)(_BilinearReverse())
+_reverse = tuned_vjp(
+    upsample_bilinear2d_kernel.fn,
+    upsample_bilinear2d_kernel.configs,
+    upsample_bilinear2d_kernel.keys,
+    zeroed_grad_args=("ptr_i",),
+)
 
 
 def upsample_bilinear2d_vjp(
@@ -242,9 +228,8 @@ def upsample_bilinear2d_vjp(
         )
         with torch_device_fn.device(point.device):
             _reverse[grid](
-                grad_output.contiguous().float(),
-                point,
-                dx,
+                vtc.DuplicatedNoNeed.from_seed(grad_output.contiguous().float()),
+                vtc.Duplicated(point, dx),
                 n,
                 c,
                 oh,
