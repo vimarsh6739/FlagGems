@@ -34,7 +34,12 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.utils.vtc_conv import conv_launch, conv_operand, conv_results
+from flag_gems.utils.vtc_conv import (
+    conv_launch,
+    conv_operand,
+    conv_results,
+    fma_vjp_tile,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -437,7 +442,11 @@ def _launch_forward(x, weight, bias, out, dims, needs=None):
     # tl.dot forward kernels (dot/1x1); the broadcast-FMA kernel produces the
     # same fp32-accumulated result without tl.dot.
     if is_f64 or runtime.device.vendor_name == "ascend":
-        grid = (triton.cdiv(m, 16), triton.cdiv(c_out, 16))
+        bm, bn, warps = 16, 16, 4
+        if is_f64 and needs is not None and any(needs[:2]):
+            bm, bn = fma_vjp_tile(needs, c_out, bn)
+            warps = 1
+        grid = (triton.cdiv(m, bm), triton.cdiv(c_out, bn))
         return conv_launch(
             _conv2d_fwd_fma_kernel,
             grid,
@@ -475,9 +484,9 @@ def _launch_forward(x, weight, bias, out, dims, needs=None):
             PW=p_w,
             HAS_BIAS=has_bias,
             IS_F64=is_f64,
-            BLOCK_M=16,
-            BLOCK_N=16,
-            num_warps=4,
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            num_warps=warps,
         )
 
     block_n, block_k = _blocks(c_out, c_in)
