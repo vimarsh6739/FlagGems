@@ -234,9 +234,14 @@ def _lse_dense(
             mx = tl.full([BLOCK_CI], float("-inf"), dtype=tl.float64)
         else:
             mx = tl.full([BLOCK_CI], float("-inf"), dtype=tl.float32)
-        for r in range(0, BOUND if BOUND else R):
-            source = STABILIZER if BOUND else V
-            raw = tl.load(source + base + r * INNER, mask=m, other=float("-inf"))
+        # Pipeline a few ordered iterations in reverse. A detached shift
+        # lets the immutable value load serve all three sweeps without a
+        # second pointer to the same storage.
+        UNROLL: tl.constexpr = 4 if BOUND else 1
+        for r in tl.range(0, BOUND if BOUND else R, loop_unroll_factor=UNROLL):
+            raw = tl.load(V + base + r * INNER, mask=m, other=float("-inf"))
+            if BOUND:
+                raw = vtc.stop_gradient(raw)
             if F64:
                 x = raw.to(tl.float32).to(tl.float64) if VIA32 else raw.to(tl.float64)
             else:
@@ -246,7 +251,7 @@ def _lse_dense(
             s = tl.zeros([BLOCK_CI], dtype=tl.float64)
         else:
             s = tl.zeros([BLOCK_CI], dtype=tl.float32)
-        for r in range(0, BOUND if BOUND else R):
+        for r in tl.range(0, BOUND if BOUND else R, loop_unroll_factor=UNROLL):
             raw = tl.load(V + base + r * INNER, mask=m, other=0.0)
             if F64:
                 x = raw.to(tl.float32).to(tl.float64) if VIA32 else raw.to(tl.float64)
@@ -254,7 +259,7 @@ def _lse_dense(
                 x = raw.to(tl.float32)
             s += _lse_exp(x - mx, BOUND)
         ls = tl.log(s)
-        for r in range(0, BOUND if BOUND else R):
+        for r in tl.range(0, BOUND if BOUND else R, loop_unroll_factor=UNROLL):
             raw = tl.load(V + base + r * INNER, mask=m, other=0.0)
             if F64:
                 x = raw.to(tl.float32).to(tl.float64) if VIA32 else raw.to(tl.float64)
@@ -888,7 +893,7 @@ def _value_vjp(oval, dy, dim, sparse_dim, size, dense_shape, ginfo):
         vtc.DuplicatedNoNeed.from_seed(dy),
         *args,
         BOUND=bound,
-        STABILIZER=vtc.Const(oval),
+        STABILIZER=None if kernel is _lse_dense and bound > 128 else vtc.Const(oval),
         **launch,
     )
     return dx
