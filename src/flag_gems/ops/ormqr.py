@@ -114,6 +114,10 @@ def _reflector_vjp(a, tau, other, grad, left, transpose, needs, selected=False):
     ):
         x = _private(x)
     if selected:
+        # Tile independent vectors in groups of eight. Keeping 128 of
+        # them live spills in the reverse. Retain the original reduction
+        # extent along the reflector for replay and differentiation.
+        vectors = 8
         if m <= 128 and n <= 128 and left:
             fn, grid, opts = (
                 _householder_left_fused_kernel,
@@ -133,14 +137,14 @@ def _reflector_vjp(a, tau, other, grad, left, transpose, needs, selected=False):
         elif left:
             fn, grid, opts = (
                 _householder_apply_left_kernel,
-                (triton.cdiv(n, 128), batch),
-                dict(BLOCK_N=128, BLOCK_M_INNER=128),
+                (triton.cdiv(n, vectors), batch),
+                dict(BLOCK_N=vectors, BLOCK_M_INNER=128),
             )
         else:
             fn, grid, opts = (
                 _householder_apply_right_kernel,
-                (triton.cdiv(m, 128), batch),
-                dict(BLOCK_M=128, BLOCK_N_INNER=128),
+                (triton.cdiv(m, vectors), batch),
+                dict(BLOCK_M=vectors, BLOCK_N_INNER=128),
             )
         return _inplace_vjp(
             fn.jit_function, grid, opts, x, a, tau, bound, g, da, dt, need_c, order
