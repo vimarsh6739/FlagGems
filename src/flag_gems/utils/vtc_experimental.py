@@ -22,7 +22,9 @@ import vtc
 from flag_gems.runtime import torch_device_fn
 
 
-def overwrite_vjp(kernel, grad, x, *params, grid=None, allow_double=False, **options):
+def overwrite_vjp(
+    kernel, grad, x, *params, grid=None, allow_double=False, fp64_tile=None, **options
+):
     """Reverse one vector kernel whose sole data pointer is read/write.
 
     Replay on a fresh copy of the input point. The shadow starts with
@@ -41,14 +43,18 @@ def overwrite_vjp(kernel, grad, x, *params, grid=None, allow_double=False, **opt
     shadow = grad.resolve_neg().clone(memory_format=torch.contiguous_format)
     if x.numel():
         point = x.resolve_neg().clone(memory_format=torch.contiguous_format)
+        block = 1024
+        if x.dtype == torch.float64 and fp64_tile is not None:
+            # The primal replay and pullback both use double precision.
+            block, options["num_warps"] = fp64_tile
         with torch_device_fn.device(x.device):
             vtc.autodiff(kernel, fast_math=True, strong_zero=True)[
-                grid or (triton.cdiv(x.numel(), 1024),)
+                grid or (triton.cdiv(x.numel(), block),)
             ](
                 vtc.Duplicated(point, shadow),
                 x.numel(),
                 *(vtc.Const(v) for v in params),
-                BLOCK_SIZE=1024,
+                BLOCK_SIZE=block,
                 **options,
             )
     return shadow
