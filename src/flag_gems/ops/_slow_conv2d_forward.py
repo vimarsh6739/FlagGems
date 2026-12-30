@@ -550,6 +550,12 @@ def _launch_forward(x, weight, bias, out, dims, needs=None):
         )
 
     block_m, warps, stages = _fwd_tile(m, c_out, is_fp32)
+    if needs is not None and any(needs[:2]):
+        # Distribute the independent output pixels and channels, keeping
+        # the K reduction and transpose conventions of the primal.
+        block_m, warps, stages = 16, 4, 1
+        if triton.cdiv(c_out, 16) <= 65535:
+            block_n = 16
     grid = (triton.cdiv(m, block_m), triton.cdiv(c_out, block_n))
     return conv_launch(
         _conv2d_fwd_dot_kernel,
