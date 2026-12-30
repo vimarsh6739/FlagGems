@@ -576,7 +576,12 @@ def _launch(x, weight, bias, out, dims, needs=None):
 
     if x.dtype == torch.float64:
         block_co = _pow2(c_out, _MIN_TILE, 64)
-        block_m = 128
+        block_m, warps = 128, 4
+        if needs is not None and any(needs[:2]):
+            # Keep a small FP64 accumulator live across the unrolled taps.
+            block_m, warps = 4, 1
+            if triton.cdiv(c_out, 4) <= 65535:
+                block_co = 4
         grid = (triton.cdiv(hw_out, block_m), n, triton.cdiv(c_out, block_co))
         return conv_launch(
             _scd2d_fwd_f64_kernel,
@@ -616,7 +621,7 @@ def _launch(x, weight, bias, out, dims, needs=None):
             HAS_BIAS=has_bias,
             BLOCK_CO=block_co,
             BLOCK_M=block_m,
-            num_warps=4,
+            num_warps=warps,
         )
 
     is_fp32 = x.dtype == torch.float32
