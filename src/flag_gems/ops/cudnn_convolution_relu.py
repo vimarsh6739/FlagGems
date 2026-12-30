@@ -29,7 +29,7 @@ from flag_gems.ops.cudnn_convolution import (
 )
 from flag_gems.utils import libentry, pointwise_dynamic
 from flag_gems.utils.vtc import pointwise_vjp
-from flag_gems.utils.vtc_conv import im2col_vjp
+from flag_gems.utils.vtc_conv import im2col_vjp, volume_vjp_tile
 
 logger = logging.getLogger(__name__)
 
@@ -465,6 +465,9 @@ class _FusedRelu(torch.autograd.Function):
     @staticmethod
     def backward(ctx, g):
         fn, st, pad, dl, groups, tile = ctx.params
+        needs = ctx.needs_input_grad[:3]
+        if g.ndim == 5:
+            tile = volume_vjp_tile(tile, needs, g.shape[1] // groups)
         values = im2col_vjp(
             fn,
             g,
@@ -473,7 +476,7 @@ class _FusedRelu(torch.autograd.Function):
             pad,
             dl,
             groups,
-            ctx.needs_input_grad[:3],
+            needs,
             output_slot=3,
             **tile,
         )
