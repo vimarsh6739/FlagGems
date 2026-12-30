@@ -142,11 +142,13 @@ def test_bce_sum_vjp(dtype):
     y = flag_gems.binary_cross_entropy(x, target, weight, 2)
     torch.testing.assert_close(y.cpu(), gold.to(dtype))
     dy = torch.randn_like(y)
-    for g in (dy, torch.zeros_like(y), dy):
+    original = dy.clone()
+    for g in (dy, torch.zeros_like(y), -dy, dy):
         expected = torch.autograd.grad(
             gold, point, g.cpu().double(), retain_graph=True
         )[0]
         dx = bce_sum_vjp(g, x, target)
+        assert torch.equal(dy, original)
         torch.testing.assert_close(dx.cpu(), expected.to(dtype))
 
 

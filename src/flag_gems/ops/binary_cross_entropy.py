@@ -89,7 +89,12 @@ def _binary_cross_entropy_weighted_elementwise_kernel(
 
 @triton.jit
 def _binary_cross_entropy_sum_kernel(
-    x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr
+    x_ptr,
+    y_ptr,
+    out_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+    SEM: tl.constexpr = "acq_rel",
 ):
     pid = tl.program_id(axis=0)
     block_start = pid * BLOCK_SIZE
@@ -116,7 +121,7 @@ def _binary_cross_entropy_sum_kernel(
     vals = tl.where(mask, vals, 0.0)
 
     acc = tl.sum(vals, axis=0)
-    tl.atomic_add(out_ptr, acc)
+    tl.atomic_add(out_ptr, acc, sem=SEM)
 
 
 @triton.jit
@@ -346,16 +351,20 @@ def _probability_vjp(kernel, grad, x, target, weight=None, *, reduced=False):
                 raise ValueError("Expected scalar or full weight")
             args.append(vtc.Const(w.contiguous()))
         seed = grad.contiguous().float()
-        if reduced:
-            # The primal accumulates into the zero-initialized scalar.
+        # A relaxed sum whose old value is discarded only needs its
+        # scalar cotangent. Keep the public forward ordering intact.
+        meta = {}
+        if reduced and weight is not None:
             args.append(vtc.Duplicated(torch.zeros_like(seed), seed.clone()))
         else:
+            if reduced:
+                meta["SEM"] = "relaxed"
             args.append(vtc.DuplicatedNoNeed.from_seed(seed))
         reverse = vtc.autodiff(
             kernel, fast_math=True, strong_zero=True, zeroed_grad_args=("x_ptr",)
         )
         with torch_device_fn.device(x.device):
-            reverse[(triton.cdiv(n, 1024),)](*args, n, BLOCK_SIZE=1024)
+            reverse[(triton.cdiv(n, 1024),)](*args, n, BLOCK_SIZE=1024, **meta)
     return dx.to(x.dtype)
 
 
