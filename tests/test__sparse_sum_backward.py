@@ -937,6 +937,25 @@ if flag_gems.vendor_name == "enflame":
 
 
 @pytest.mark.sparse_sum_backward
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_vtc_sparse_sum_ragged_rows(dtype):
+    from flag_gems.ops._sparse_sum import _row_vjp
+
+    shape = (131, 3, 89)
+    values = torch.randn(shape, dtype=torch.float64, requires_grad=True)
+    result = values.sum(0)
+    g = torch.randn(3, 178, device=flag_gems.device, dtype=dtype)[:, ::2]
+    for seed in (g, -g, torch.zeros_like(g), g):
+        before = seed.clone()
+        actual = _row_vjp(seed, shape, dtype)
+        (expected,) = torch.autograd.grad(
+            result, values, seed.cpu().double(), retain_graph=True
+        )
+        torch.testing.assert_close(actual.cpu().double(), expected, rtol=0, atol=0)
+        assert torch.equal(seed, before)
+
+
+@pytest.mark.sparse_sum_backward
 def test_vtc_sparse_sum_partials():
     from flag_gems.ops._sparse_sum import ACC_F32, _partial_vjp, _ssum_stage1
 

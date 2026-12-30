@@ -68,6 +68,7 @@ import triton.language as tl
 import vtc
 
 from flag_gems.ops.sparse_coo_tensor import sparse_coo_tensor
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -665,15 +666,20 @@ def _row_vjp(seed, shape, dtype):
         return point
     width = _numel(shape[1:])
     _, acc = _acc_mode(dtype)
+    # Each column has an independent cotangent. The VJP broadcasts the
+    # seed to every nonzero, so the wide forward tile limits parallelism.
+    cols = 4 if dtype == torch.float64 else 8
+    if runtime_device.vendor_name != "nvidia" or triton.cdiv(width, cols) > 2**31 - 1:
+        cols = 256
     return linear_vjp(
         _ssum_reduce_rows.jit_function,
-        (triton.cdiv(width, 256),),
+        (triton.cdiv(width, cols),),
         _acc_seed(seed, acc),
         point,
         nnz,
         width,
         BLOCK_N=64,
-        BLOCK_C=256,
+        BLOCK_C=cols,
     )
 
 
