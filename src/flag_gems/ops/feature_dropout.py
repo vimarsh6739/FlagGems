@@ -232,6 +232,11 @@ def replay_vjp(grad, x, p, seed):
         spatial = n // (x.shape[0] * x.shape[1])
         shift = spatial.bit_length() - 1 if spatial & (spatial - 1) == 0 else -1
         block = 4096 if device.vendor_name in ("ascend", "metax") else _BLOCK
+        # Hashing uses the global channel index, so repartitioning does
+        # not change a single mask bit. Avoid the wide one-warp replay.
+        warps = 4 if device.vendor_name == "metax" else 1
+        if device.vendor_name == "nvidia":
+            block, warps = 1024, 4
         grid = (min(_MAX_GRID, triton.cdiv(n, block)),)
         with torch_device_fn.device(x.device):
             reverse = vtc.autodiff(
@@ -249,6 +254,6 @@ def replay_vjp(grad, x, p, seed):
                 BLOCK=block,
                 EXACT=n % block == 0,
                 MODE=_MODE_MASK,
-                num_warps=4 if device.vendor_name == "metax" else 1,
+                num_warps=warps,
             )
     return dx
