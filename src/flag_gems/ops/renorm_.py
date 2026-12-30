@@ -418,7 +418,9 @@ def inplace_vjp(grad, x, p, dim, maxnorm):
 
         else:
             bq = max(4, min(triton.next_power_of_2(q), 64))
-            bm = max(16, min(triton.next_power_of_2(m), 64))
+            # A single slice keeps the original BQ reduction tree
+            # while bounding the values live in both reverse loops.
+            bm = 1
             reverse = vtc.autodiff(
                 _renorm_tile_kernel, fast_math=True, strong_zero=True
             )
@@ -435,7 +437,7 @@ def inplace_vjp(grad, x, p, dim, maxnorm):
                 AD=True,
                 BQ=bq,
                 BM=bm,
-                num_warps=max(1, min(4, (bq * bm) // 256)),
+                num_warps=1,
                 num_stages=1,
             )
     return dx.to(x.dtype)
