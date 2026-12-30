@@ -62,10 +62,11 @@ def _rand(dtype, *shape):
 
 @pytest.mark.im2col
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-def test_vtc_im2col(dtype):
+@pytest.mark.parametrize("shape", [(2, 9, 17, 21), (3, 4, 16, 32)])
+def test_vtc_im2col(dtype, shape):
     from flag_gems.experimental_ops.im2col import im2col, primal_vjp
 
-    x = _rand(dtype, 2, 9, 17, 21)
+    x = _rand(dtype, *shape)
     params = ((3, 3), (1, 2), (1, 2), (1, 2))
     _check(
         lambda t: im2col(t, *params),

@@ -16,6 +16,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device
 from flag_gems.utils.vtc_experimental import layout_vjp
 
 
@@ -136,6 +137,17 @@ def _launch_im2col_kernel(
 
     BLOCK_M = 64
     BLOCK_N = 128
+    warps, stages = 4, 2
+    if (
+        _entry is not im2col_kernel
+        and device.vendor_name == "nvidia"
+        and N * triton.cdiv(rows_total, 4) < 2**31
+        and triton.cdiv(L, 64) <= 65535
+    ):
+        # The reverse scatters overlapping pixels. Limit the live
+        # addresses per lane and expose more independent row blocks.
+        BLOCK_M, BLOCK_N = 4, 64
+        warps, stages = 1, 1
 
     num_row_tiles = triton.cdiv(rows_total, BLOCK_M)
     num_col_tiles = triton.cdiv(L, BLOCK_N)
@@ -163,8 +175,8 @@ def _launch_im2col_kernel(
         num_row_tiles,
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
-        num_warps=4,
-        num_stages=2,
+        num_warps=warps,
+        num_stages=stages,
     )
 
 
