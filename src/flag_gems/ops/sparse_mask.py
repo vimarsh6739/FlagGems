@@ -299,7 +299,9 @@ def _lookup_vjp(grad_values, hit, keys, indices):
             fast_math=True,
             zeroed_grad_args=("self_vals_ptr",),
         )
-        reverse[(triton.cdiv(count, _BLOCK_I),)](
+        # Bound the live scatter payload, including narrow ragged rows.
+        rows_per_tile = 16
+        reverse[(triton.cdiv(count, rows_per_tile),)](
             vtc.Const(keys),
             vtc.Duplicated(torch.zeros_like(dx), dx),
             vtc.Const(indices),
@@ -311,10 +313,11 @@ def _lookup_vjp(grad_values, hit, keys, indices):
             *_axis_args([]),
             P=indices.shape[0],
             STEPS=0,
-            BLOCK_I=_BLOCK_I,
-            BLOCK_D=_BLOCK_D,
+            BLOCK_I=rows_per_tile,
+            BLOCK_D=min(triton.next_power_of_2(block), 32),
             WIDTH=block,
-            num_warps=_NUM_WARPS,
+            num_warps=1,
+            num_stages=1,
         )
     return dx
 
