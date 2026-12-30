@@ -30,6 +30,12 @@ def transpose_vjp(seed, x, w, b, needs, fn, tile, stride, pad, dilation, groups)
     if b is None:
         b = x.new_zeros(co)
     line = x.ndim == 3
+    if not line and needs[0]:
+        # Bound the input adjoint carried through the kernel-volume loop.
+        # Keep the original grid for a weight-only or bias-only pullback.
+        tile = dict(tile, BLOCK_N_ODHW=16, num_warps=2, num_stages=1)
+        if triton.cdiv(co // groups, 16) <= 65535:
+            tile["BLOCK_OC"] = 16
     size = tile["BLOCK_N_OW" if line else "BLOCK_N_ODHW"]
     grid = (
         triton.cdiv(n * math.prod(g.shape[2:]), size),
