@@ -1591,7 +1591,12 @@ def test_vtc_packed_mha(mode):
 @pytest.mark.flash_attention_forward
 @pytest.mark.parametrize(
     "splits,active",
-    [(1, (True, True, True)), (2, (True, True, True)), (2, (True, False, True))],
+    [
+        (1, (True, True, True)),
+        (2, (True, True, True)),
+        (2, (True, False, True)),
+        (4, (True, True, True)),
+    ],
 )
 def test_vtc_split_partials(splits, active):
     torch.manual_seed(61)

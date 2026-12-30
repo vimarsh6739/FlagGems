@@ -1331,6 +1331,10 @@ def mha_split_vjp(
     # Subdivide within a split. Keep exactly the same keys per split.
     bm, bn = 16, 16
     native = block_n_splitkv_heuristic(d)
+    if d <= 32 and runtime.device.vendor_name == "nvidia":
+        # Short heads can replay one full native key block at a time.
+        # Preserve the partition that produced each incoming cotangent.
+        bn = native
     splits = grad.shape[0]
     blocks = triton.cdiv(triton.cdiv(n, native), splits) * (native // bn)
     grid = (triton.cdiv(m, bm), splits, b * h)
