@@ -30,6 +30,8 @@ _BLOCK = 4096 if device.vendor_name == "metax" else 16384
 _NUM_WARPS = 1
 _MAXD = 8
 _MAX_GRID = 48
+# Keep complete reverse waves inside the signed 32-bit offset range.
+_VJP_MAX_GRID = 32768
 _INT32_LIMIT = 2**31 - 1
 
 try:  # low-overhead launch path (see below)
@@ -507,9 +509,11 @@ def _overwrite(kernel, grad, x, y, needs, *, generic=False, scalar=False):
             ).zero_()
     n = x.numel()
     if n and any(needs):
-        blk = _blk_for(n)
-        g = _grid_for(n, blk)
-        opts = dict(num_warps=_NUM_WARPS, BLOCK=blk)
+        # The persistent forward tile spills the reverse's live operands.
+        # Give each warp four elements per lane and distribute the work.
+        blk = 128
+        g = (min(triton.cdiv(n, blk), _VJP_MAX_GRID),)
+        opts = dict(num_warps=1, BLOCK=blk)
         if not generic:
             opts["EVEN"] = n % blk == 0
         if not scalar:

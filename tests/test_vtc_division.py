@@ -46,11 +46,13 @@ def _check(module, specialization, dtype, monkeypatch, broadcast=False):
     elif specialization == "st":
         x = 1.25
     if module != "div":
-        # Five tiles on two programs. The last iteration of the
+        # Force multiple waves on two programs. The last iteration of the
         # generated reverse is fully masked for one program.
         flat = module == "true_divide" and specialization == "flat"
         monkeypatch.setattr(m, "_FLAT_BLOCK" if flat else "_BLOCK", 1024)
         monkeypatch.setattr(m, "_FLAT_CTAS" if flat else "_MAX_GRID", 2)
+        if module == "true_divide_":
+            monkeypatch.setattr(m, "_VJP_MAX_GRID", 2)
     fn = getattr(m, specialization + "_vjp")
     args = [v for v in (x, y) if isinstance(v, torch.Tensor)]
 
