@@ -19,6 +19,7 @@ import math
 import torch
 import triton
 
+from flag_gems.runtime import device
 from flag_gems.utils.vtc_conv import conv_launch, conv_operand, conv_results
 
 
@@ -36,7 +37,24 @@ def transpose_vjp(seed, x, w, b, needs, fn, tile, stride, pad, dilation, groups)
         tile = dict(tile, BLOCK_N_OW=16, num_warps=8, num_stages=1)
         if triton.cdiv(co // groups, 16) <= 65535:
             tile["BLOCK_OC"] = 16
-    if not line and needs[0]:
+    if (
+        not line
+        and any(needs[:2])
+        and device.vendor_name == "nvidia"
+        and ci // groups <= 16
+        and triton.cdiv(co // groups, 16) <= 65535
+    ):
+        # The entire input group fits in one contraction tile. A weight-only
+        # reverse can sum over more spatial positions before its atomic adds.
+        tile = dict(
+            tile,
+            BLOCK_N_ODHW=16 if needs[0] else 32,
+            BLOCK_IC=16,
+            BLOCK_OC=16,
+            num_warps=4,
+            num_stages=1,
+        )
+    elif not line and needs[0]:
         # Bound the input adjoint carried through the kernel-volume loop.
         # Keep the original grid for a weight-only or bias-only pullback.
         tile = dict(tile, BLOCK_N_ODHW=16, num_warps=2, num_stages=1)

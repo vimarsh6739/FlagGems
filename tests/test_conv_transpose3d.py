@@ -612,16 +612,17 @@ def test_conv_transpose3d_ascend_shared_halo(monkeypatch, depth, width, channels
 
 @pytest.mark.conv_transpose3d
 @pytest.mark.parametrize("active", [(0,), (1,), (2,), (0, 1), (0, 1, 2)])
-def test_vtc_conv_transpose3d(active):
+@pytest.mark.parametrize("channels", [6, 32, 34])
+def test_vtc_conv_transpose3d(active, channels):
     rank = 3
     x = (
-        torch.randn(2, 6, *(7, 5, 6)[:rank], device=flag_gems.device)
+        torch.randn(2, channels, *(7, 5, 6)[:rank], device=flag_gems.device)
         .transpose(-1, -2)
         .contiguous()
         .transpose(-1, -2)
     )
     w = (
-        torch.randn(6, 5, *(3, 2, 2)[:rank], device=x.device)
+        torch.randn(channels, 5, *(3, 2, 2)[:rank], device=x.device)
         .transpose(-1, -2)
         .contiguous()
         .transpose(-1, -2)
