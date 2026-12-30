@@ -366,6 +366,16 @@ def _packed_vjp(params, needs):
     if not params.seqlen_q or not params.seqlen_k or not params.b:
         return grads
     bm = 32 if params.d <= 64 else 16
+    bn = 16
+    if (
+        runtime.device.vendor_name == "nvidia"
+        and params.d <= 32
+        and not (params.is_paged or params.is_dropout or params.is_local)
+    ):
+        # Each segment retains its own key bound and causal mask. Use
+        # fewer key tiles per segment to shorten the online recurrence.
+        bm = 16
+        bn = min(128, max(16, triton.next_power_of_2(params.seqlen_k)))
     grid = (triton.cdiv(params.seqlen_q, bm), params.b, params.h)
     vtc.autodiff(
         flash_varlen_fwd_kernel.jit_function,
@@ -375,7 +385,7 @@ def _packed_vjp(params, needs):
     )[grid](
         *params.args(),
         BLOCK_M=bm,
-        BLOCK_N=16,
+        BLOCK_N=bn,
         BLOCK_K=triton.next_power_of_2(params.d),
         num_warps=4,
         num_stages=1,

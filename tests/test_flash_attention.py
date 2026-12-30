@@ -1458,12 +1458,12 @@ def test_vtc_mha(mode, needs):
 
 @pytest.mark.flash_attention_forward
 @pytest.mark.parametrize(
-    "mode", ["packed", "paged", "truncated", "causal", "window", "dropout"]
+    "mode", ["packed", "paged", "truncated", "causal", "window", "dropout", "long"]
 )
 def test_vtc_packed_mha(mode):
     torch.manual_seed(56)
     qs = (33, 9)
-    ks = (37, 16)
+    ks = (153, 107) if mode == "long" else (37, 16)
     paged = mode == "paged"
     h, hk, d = 2, 1, 32
     dtype = torch.bfloat16 if mode == "window" else torch.float16
