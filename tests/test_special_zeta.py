@@ -319,8 +319,17 @@ def test_special_zeta_x_gradient_is_not_implemented():
 @pytest.mark.special_zeta
 @pytest.mark.parametrize("strided", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_vtc_positive_zeta(strided, dtype):
+@pytest.mark.parametrize("capped", [False, True])
+def test_vtc_positive_zeta(strided, dtype, capped, monkeypatch):
     from flag_gems.ops.special_zeta import positive_zeta_vjp
+
+    if capped:
+        # Exercise a masked last visit of the grid-stride loop.
+        from importlib import import_module
+
+        monkeypatch.setattr(
+            import_module("flag_gems.ops.special_zeta"), "_MAX_FLAT_GRID", 3
+        )
 
     torch.manual_seed(35)
     x = torch.rand(17, 43, dtype=dtype, device=flag_gems.device) * 3 + 1.25

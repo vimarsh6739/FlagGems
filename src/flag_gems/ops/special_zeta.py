@@ -765,7 +765,11 @@ def positive_zeta_vjp(grad, x, q):
         args = (vtc.Const(meta),)
         opts = dict(NDIM=ndim)
 
-    grid = min(triton.cdiv(g.numel(), _FLAT_BLOCK), _MAX_FLAT_GRID)
+    # The FP64 reverse keeps the Euler series and its adjoints live.
+    # Assign one evaluation per lane in either layout.
+    warps = 1 if g.dtype == torch.float64 else 2
+    block = 32 * warps
+    grid = min(triton.cdiv(g.numel(), block), _MAX_FLAT_GRID)
     with runtime.torch_device_fn.device(g.device):
         vtc.autodiff(fn, fast_math=True, strong_zero=True, zeroed_grad_args=("q",))[
             (grid,)
@@ -778,9 +782,9 @@ def positive_zeta_vjp(grad, x, q):
             X_IS_TENSOR=True,
             Q_IS_TENSOR=True,
             FP64=g.dtype == torch.float64,
-            BLOCK=_FLAT_BLOCK,
-            POSITIVE_VISITS=triton.cdiv(g.numel(), grid * _FLAT_BLOCK),
-            num_warps=4,
+            BLOCK=block,
+            POSITIVE_VISITS=triton.cdiv(g.numel(), grid * block),
+            num_warps=warps,
             **opts,
         )
     return dq
