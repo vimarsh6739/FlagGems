@@ -210,6 +210,7 @@ def _renorm_tile_kernel(
     BQ: tl.constexpr,
     BM: tl.constexpr,
     AD: tl.constexpr = False,
+    OUT=None,
 ):
     """Q > 1: each program owns BM slices and walks the whole reduction."""
     pid = tl.program_id(0)
@@ -232,13 +233,20 @@ def _renorm_tile_kernel(
                 acc += tl.sum(_renorm_term(x, P_MODE, p, AD), axis=0)
     norm = _renorm_norm(acc, P_MODE, inv_p, AD)
     scale = tl.where(norm > maxnorm, maxnorm / norm, 1.0)
+    dst = base
+    if OUT is not None:
+        dst = OUT + q.to(tl.int64)[:, None] * sQ + m.to(tl.int64)[None, :] * sM
     for pp in range(0, P):
         poff = pp.to(tl.int64) * sP
         for qq in range(0, Q, BQ):
             mask = ((qq + q) < Q)[:, None] & m_mask
             off = base + poff + qq.to(tl.int64) * sQ
             x = tl.load(off, mask=mask, other=0.0).to(tl.float32)
-            tl.store(off, (x * scale[None, :]).to(x_ptr.dtype.element_ty), mask=mask)
+            tl.store(
+                dst + poff + qq.to(tl.int64) * sQ,
+                (x * scale[None, :]).to(x_ptr.dtype.element_ty),
+                mask=mask,
+            )
 
 
 def _group_stride(sizes, strides):
@@ -372,7 +380,7 @@ def renorm_(x, p, dim, maxnorm):
 
 
 def inplace_vjp(grad, x, p, dim, maxnorm):
-    """Use an omitted result for contiguous slices and private storage otherwise."""
+    """Keep both reads immutable and omit the unused scaled output."""
     if x.shape != grad.shape or x.dtype != grad.dtype or x.device != grad.device:
         raise ValueError("Expected a matching seed")
     if (
@@ -421,17 +429,18 @@ def inplace_vjp(grad, x, p, dim, maxnorm):
             )
 
         else:
-            dx = seed.clone()
-            arg = vtc.Duplicated(point.clone(), dx)
             bq = max(4, min(triton.next_power_of_2(q), 64))
             # A single slice keeps the original BQ reduction tree
             # while bounding the values live in both reverse loops.
             bm = 1
             reverse = vtc.autodiff(
-                _renorm_tile_kernel, fast_math=True, strong_zero=True
+                _renorm_tile_kernel,
+                fast_math=True,
+                strong_zero=True,
+                zeroed_grad_args=("x_ptr",),
             )
             reverse[(triton.cdiv(m, bm),)](
-                arg,
+                vtc.Duplicated(point, dx),
                 m,
                 q,
                 planes,
@@ -441,6 +450,7 @@ def inplace_vjp(grad, x, p, dim, maxnorm):
                 *args,
                 P_MODE=mode,
                 AD=True,
+                OUT=vtc.DuplicatedNoNeed.from_seed(seed),
                 BQ=bq,
                 BM=bm,
                 num_warps=1,

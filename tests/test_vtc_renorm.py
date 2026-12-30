@@ -118,3 +118,5 @@ def test_vtc_renorm_last(dtype, p):
 @pytest.mark.parametrize("p", [1.0, 2.0, 3.0, 3.5])
 def test_vtc_renorm_tile(dtype, p):
     _check("tile", dtype, p)
+    if dtype == torch.float32:
+        _check("tile", dtype, p, (4, 128, 128))
