@@ -946,7 +946,7 @@ def _launch_igammac(out: torch.Tensor, a: torch.Tensor, x: torch.Tensor, ctx=Non
         )
 
         if ctx is not None:
-            # Reuse the forward autotuner's exact launch configuration.
+            # Retain the selected stages and other non-tile launch settings.
             ctx.selected = dict(launch[1])
     if out_was_noncontig:
         out.copy_(out_contig)
@@ -1171,7 +1171,8 @@ class _PositiveVTC(torch.autograd.Function):
                     ASYM_N=_ASYM_N,
                 )
                 meta.update(ctx.selected)
-                meta["REVERSE"] = True
+                # A single element per lane bounds the reverse recurrence cache.
+                meta.update(REVERSE=True, BLOCK_SIZE=32, num_warps=1)
                 reverse[(triton.cdiv(n, meta["BLOCK_SIZE"]),)](
                     vtc.Const(a.contiguous()),
                     vtc.Duplicated(x.contiguous(), dx),
