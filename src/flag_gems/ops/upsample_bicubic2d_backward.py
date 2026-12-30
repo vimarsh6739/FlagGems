@@ -22,29 +22,20 @@ import vtc
 from flag_gems.ops.copy import copy_
 from flag_gems.ops.upsample_bicubic2d import _upsample_bicubic2d_row_kernel
 from flag_gems.runtime import device, torch_device_fn
+from flag_gems.utils.vtc import tuned_vjp
 
 logger = logging.getLogger(__name__)
 
 
-class _CubicVJP:
-    fn = _upsample_bicubic2d_row_kernel.fn
-    arg_names = ["point", "seed", "dx", *fn.arg_names[2:]]
-    reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("in_ptr",))
-
-    def run(self, point, seed, dx, *sizes, grid, warmup, **opts):
-        return self.reverse.run(
-            vtc.Duplicated(point, dx),
-            vtc.DuplicatedNoNeed.from_seed(seed),
-            *sizes,
-            grid=grid,
-            warmup=warmup,
-            **opts,
-        )
-
-
-_tuned = triton.autotune(
-    configs=_upsample_bicubic2d_row_kernel.configs, key=["W_out"], reset_to_zero=["dx"]
-)(_CubicVJP())
+_serial = vtc.autodiff(
+    _upsample_bicubic2d_row_kernel.fn, fast_math=True, zeroed_grad_args=("in_ptr",)
+)
+_tuned = tuned_vjp(
+    _upsample_bicubic2d_row_kernel.fn,
+    _upsample_bicubic2d_row_kernel.configs,
+    _upsample_bicubic2d_row_kernel.keys,
+    zeroed_grad_args=("in_ptr",),
+)
 
 
 def _upsample_bicubic2d_backward_impl(
@@ -132,7 +123,7 @@ def _upsample_bicubic2d_backward_impl(
     identity = (ih, iw) == (oh, ow)
     with torch_device_fn.device(grad_output.device):
         if torch.are_deterministic_algorithms_enabled() and not identity:
-            _CubicVJP.reverse[(n * c,)](
+            _serial[(n * c,)](
                 vtc.Duplicated(point, dx),
                 vtc.DuplicatedNoNeed.from_seed(seed),
                 *args,
@@ -143,7 +134,13 @@ def _upsample_bicubic2d_backward_impl(
             )
         else:
             grid = lambda meta: (triton.cdiv(ow, meta["BLOCK_W"]) * n * c * oh,)
-            _tuned[grid](point, seed, dx, *args, SERIAL=1, COPY=identity)
+            _tuned[grid](
+                vtc.Duplicated(point, dx),
+                vtc.DuplicatedNoNeed.from_seed(seed),
+                *args,
+                SERIAL=1,
+                COPY=identity,
+            )
     return copy_(grad_input, dx) if provided else dx.to(grad_output.dtype)
 
 
