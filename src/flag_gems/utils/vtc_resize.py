@@ -17,36 +17,16 @@
 from functools import lru_cache
 
 import torch
-import triton
 import vtc
 
 from flag_gems.runtime import torch_device_fn
-
-
-class _ResizeVJP:
-    def __init__(self, tuner):
-        self.fn = tuner.fn
-        self.arg_names = ["point", "seed", "dx", *self.fn.arg_names[2:]]
-        self.reverse = vtc.autodiff(
-            self.fn, fast_math=True, zeroed_grad_args=(self.fn.arg_names[1],)
-        )
-
-    def run(self, point, seed, dx, *sizes, grid, warmup, **opts):
-        return self.reverse.run(
-            vtc.DuplicatedNoNeed.from_seed(seed),
-            vtc.Duplicated(point, dx),
-            *sizes,
-            grid=grid,
-            warmup=warmup,
-            **opts,
-        )
+from flag_gems.utils.vtc import tuned_vjp
 
 
 @lru_cache(None)
 def _tuned(tuner):
-    return triton.autotune(configs=tuner.configs, key=tuner.keys, reset_to_zero=["dx"])(
-        _ResizeVJP(tuner)
-    )
+    fn = tuner.fn
+    return tuned_vjp(fn, tuner.configs, tuner.keys, zeroed_grad_args=(fn.arg_names[1],))
 
 
 def resize_vjp(tuner, grid, seed, shape, *args):
@@ -56,5 +36,9 @@ def resize_vjp(tuner, grid, seed, shape, *args):
     dx = torch.zeros_like(point)
     if seed.numel() and dx.numel():
         with torch_device_fn.device(seed.device):
-            _tuned(tuner)[grid](point, seed.contiguous().float(), dx, *args)
+            _tuned(tuner)[grid](
+                vtc.DuplicatedNoNeed.from_seed(seed.contiguous().float()),
+                vtc.Duplicated(point, dx),
+                *args,
+            )
     return dx.to(seed.dtype)
