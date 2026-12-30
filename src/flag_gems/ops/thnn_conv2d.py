@@ -20,7 +20,12 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils.dot_precision import dot_input_precision
-from flag_gems.utils.vtc_conv import conv_launch, conv_operand, conv_results
+from flag_gems.utils.vtc_conv import (
+    conv_launch,
+    conv_operand,
+    conv_results,
+    fma_vjp_tile,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -212,6 +217,12 @@ class _ThnnConv(torch.autograd.Function):
         fn, grid, sizes, meta = ctx.params
         dtype = x.dtype
         points = [conv_operand(t, dtype) for t in (x, w, b, dy)]
+        needs = ctx.needs_input_grad[:3]
+        if fn is _thnn_conv2d_direct64 and any(needs[:2]):
+            rows, cols = fma_vjp_tile(needs, w.shape[0], meta["BLOCK_N"])
+            pixels = dy.shape[0] * dy.shape[-2] * dy.shape[-1]
+            grid = (triton.cdiv(pixels, rows), triton.cdiv(w.shape[0], cols))
+            meta = dict(meta, BLOCK_M=rows, BLOCK_N=cols, num_warps=1)
         if meta.get("MODE") == 0:
             # Reverse uses opmath operands. Avoid a default TF32 dot
             # on data promoted from half or bfloat16.
@@ -221,9 +232,7 @@ class _ThnnConv(torch.autograd.Function):
         # grid and split only the reduction, with no pipelined buffers.
         if meta.get("BLOCK_K", 0) >= 64:
             meta = dict(meta, BLOCK_K=32, num_stages=1)
-        values = conv_launch(
-            fn, grid, ctx.needs_input_grad[:3], *points, *sizes, **meta
-        )
+        values = conv_launch(fn, grid, needs, *points, *sizes, **meta)
         return *conv_results(values, dtype), None, None, None, None, None
 
 

@@ -30,6 +30,20 @@ def conv_operand(x, dtype):
         return contiguous_cast(x.resolve_neg(), accumulation_dtype(dtype))
 
 
+def fma_vjp_tile(needs, channels, forward_cols):
+    """Cover a warp of FP64 products with short row and column reductions."""
+    if needs[0] and needs[1]:
+        rows, cols = 8, 4
+    elif needs[0]:
+        rows, cols = 16, 2
+    else:
+        rows, cols = 2, 16
+    # A narrower tile must still fit the original CUDA grid.y limit.
+    if triton.cdiv(channels, cols) > 65535:
+        cols = forward_cols
+    return rows, cols
+
+
 def conv_launch(
     fn, grid, needs, x, w, b, out, *args, output_slot=3, serial_tiles=False, **meta
 ):
