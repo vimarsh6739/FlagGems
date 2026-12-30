@@ -84,7 +84,7 @@ def test_addmv_out(M, N, scalar, dtype):
 
 
 # The larger tail case covers the narrower reduction tiles with both axes masked.
-ADDMV_BACKWARD_SHAPES = [(17, 31), (64, 64), (65, 129), (513, 769)]
+ADDMV_BACKWARD_SHAPES = [(17, 31), (64, 64), (65, 129), (513, 769), (75, 1025)]
 
 
 @pytest.mark.addmv_backward

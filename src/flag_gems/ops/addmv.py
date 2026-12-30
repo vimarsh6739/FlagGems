@@ -124,7 +124,16 @@ def addmv_backward(grad_output, mat, vec, beta=1.0, alpha=1.0):
     da, db = torch.zeros_like(a), torch.zeros_like(b)
     if m:
         with torch_device_fn.device(mat.device):
-            _reverse[(triton.cdiv(m, BACKWARD_BLOCK_N),)](
+            rows, cols = BACKWARD_BLOCK_N, BACKWARD_BLOCK_M
+            schedule = {}
+            if device.vendor_name == "nvidia" and dtype == torch.float32 and n:
+                # Share a vector tile across a few rows. Wider columns
+                # shorten the reverse recurrence and keep the matrix
+                # gradient contiguous within each warp.
+                rows = 8
+                cols = min(1024, max(128, triton.next_power_of_2(n)))
+                schedule = dict(num_warps=8 if cols == 1024 else 4, num_stages=1)
+            _reverse[(triton.cdiv(m, rows),)](
                 vtc.Duplicated(a, da),
                 vtc.Duplicated(b, db),
                 vtc.Duplicated(
@@ -144,8 +153,9 @@ def addmv_backward(grad_output, mat, vec, beta=1.0, alpha=1.0):
                 b.stride(0),
                 bias.stride(0),
                 seed.stride(0),
-                BLOCK_M=BACKWARD_BLOCK_M,
-                BLOCK_N=BACKWARD_BLOCK_N,
+                BLOCK_M=cols,
+                BLOCK_N=rows,
+                **schedule,
                 OPMATH=tl.float64 if dtype == torch.float64 else tl.float32,
             )
     return dbias.to(grad_output.dtype), da.to(mat.dtype), db.to(vec.dtype)
