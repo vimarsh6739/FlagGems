@@ -452,10 +452,10 @@ def _conv3d_input_vjp(g, x, w, stride, padding, dilation, groups):
         dilation,
         groups,
         (True, False, False),
-        BLOCK_NI_DO_HO_WO=32,
-        BLOCK_CO=32,
+        BLOCK_NI_DO_HO_WO=16,
+        BLOCK_CO=16 if triton.cdiv(w.shape[0] // groups, 16) <= 65535 else 32,
         BLOCK_CI=32,
-        num_warps=4,
+        num_warps=8,
         num_stages=1,
     )[0]
 
