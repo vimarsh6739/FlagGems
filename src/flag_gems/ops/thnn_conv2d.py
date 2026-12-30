@@ -223,13 +223,19 @@ class _ThnnConv(torch.autograd.Function):
             pixels = dy.shape[0] * dy.shape[-2] * dy.shape[-1]
             grid = (triton.cdiv(pixels, rows), triton.cdiv(w.shape[0], cols))
             meta = dict(meta, BLOCK_M=rows, BLOCK_N=cols, num_warps=1)
+        if fn is _thnn_conv2d_igemm and any(needs[:2]):
+            # Bound the two live dot results across channel iterations.
+            cols = 16 if triton.cdiv(w.shape[0], 16) <= 65535 else meta["BLOCK_N"]
+            pixels = dy.shape[0] * dy.shape[-2] * dy.shape[-1]
+            grid = (triton.cdiv(pixels, 16), triton.cdiv(w.shape[0], cols))
+            meta = dict(meta, BLOCK_M=16, BLOCK_N=cols, num_warps=4, num_stages=1)
         if meta.get("MODE") == 0:
             # Reverse uses opmath operands. Avoid a default TF32 dot
             # on data promoted from half or bfloat16.
             meta = dict(meta, MODE=1)
         # A joint reverse with a 64-wide contracting tile requests
-        # 147456 bytes of shared memory on sm_120. Retain the output
-        # grid and split only the reduction, with no pipelined buffers.
+        # 147456 bytes of shared memory on sm_120 with the original
+        # output tile. Keep the existing limit on reverse K.
         if meta.get("BLOCK_K", 0) >= 64:
             meta = dict(meta, BLOCK_K=32, num_stages=1)
         values = conv_launch(fn, grid, needs, *points, *sizes, **meta)
