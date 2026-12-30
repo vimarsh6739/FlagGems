@@ -30,9 +30,17 @@ logger = logging.getLogger(__name__)
 _serial = vtc.autodiff(
     _upsample_bicubic2d_row_kernel.fn, fast_math=True, zeroed_grad_args=("in_ptr",)
 )
+# The reverse scatters sixteen contributions per pixel. Include narrow
+# tiles to avoid launching many inactive lanes for small output widths.
+_reverse_tiles = list(_upsample_bicubic2d_row_kernel.configs)
+if device.vendor_name == "nvidia":
+    _reverse_tiles.extend(
+        triton.Config({"BLOCK_W": width}, num_warps=warps)
+        for width, warps in ((8, 1), (32, 2), (64, 2))
+    )
 _tuned = tuned_vjp(
     _upsample_bicubic2d_row_kernel.fn,
-    _upsample_bicubic2d_row_kernel.configs,
+    _reverse_tiles,
     _upsample_bicubic2d_row_kernel.keys,
     zeroed_grad_args=("in_ptr",),
 )

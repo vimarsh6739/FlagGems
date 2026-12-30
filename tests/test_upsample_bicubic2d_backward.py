@@ -552,7 +552,7 @@ def test_upsample_bicubic2d_backward_bfloat16_scalar_rounding(out_variant):
 
 
 @pytest.mark.parametrize("align", [True, False])
-@pytest.mark.parametrize("size", [(13, 17), (5, 7)])
+@pytest.mark.parametrize("size", [(13, 17), (5, 7), (16, 64), (17, 65)])
 def test_vtc_cubic(size, align):
     torch.manual_seed(103)
     x = torch.randn(2, 3, 7, 9, device=flag_gems.device)
