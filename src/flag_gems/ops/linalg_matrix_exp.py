@@ -755,7 +755,9 @@ def linalg_matrix_exp_backward(A, grad):
                     n,
                     _THETA_18[A.dtype],
                     BLOCK_N=16,
-                    num_warps=1,
+                    # Keep the local square products distributed across
+                    # warps instead of spilling both sides of each dot.
+                    num_warps=8 if A.dtype == torch.float64 else 4,
                 )
         return result.reshape(orig_shape)
 
