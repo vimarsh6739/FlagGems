@@ -30,7 +30,7 @@ def conv_operand(x, dtype):
         return contiguous_cast(x.resolve_neg(), accumulation_dtype(dtype))
 
 
-def fma_vjp_tile(needs, channels, forward_cols, pixels=None):
+def fma_vjp_tile(needs, channels, forward_cols, pixels):
     """Distribute FP64 products with short row and column reductions."""
     if needs[0] and needs[1]:
         rows, cols = 8, 4
@@ -40,12 +40,7 @@ def fma_vjp_tile(needs, channels, forward_cols, pixels=None):
         rows, cols = 2, 16
     # A small weight VJP can run out of independent programs. Shorten
     # the row reduction without changing the channel partition.
-    if (
-        pixels is not None
-        and pixels <= 4096
-        and needs[1]
-        and device.vendor_name == "nvidia"
-    ):
+    if pixels <= 4096 and needs[1] and device.vendor_name == "nvidia":
         rows = 2 if needs[0] else 1
     # A narrower tile must still fit the original CUDA grid.y limit.
     if triton.cdiv(channels, cols) > 65535:

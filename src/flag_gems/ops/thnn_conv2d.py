@@ -219,8 +219,8 @@ class _ThnnConv(torch.autograd.Function):
         points = [conv_operand(t, dtype) for t in (x, w, b, dy)]
         needs = ctx.needs_input_grad[:3]
         if fn is _thnn_conv2d_direct64 and any(needs[:2]):
-            rows, cols = fma_vjp_tile(needs, w.shape[0], meta["BLOCK_N"])
             pixels = dy.shape[0] * dy.shape[-2] * dy.shape[-1]
+            rows, cols = fma_vjp_tile(needs, w.shape[0], meta["BLOCK_N"], pixels)
             grid = (triton.cdiv(pixels, rows), triton.cdiv(w.shape[0], cols))
             meta = dict(meta, BLOCK_M=rows, BLOCK_N=cols, num_warps=1)
         if fn is _thnn_conv2d_igemm and any(needs[:2]):

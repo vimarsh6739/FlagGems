@@ -425,10 +425,13 @@ def test_vtc_thnn_conv2d(dtype, active):
 
 
 @pytest.mark.thnn_conv2d
-def test_vtc_thnn_multi_tile():
-    x = torch.randn(2, 16, 16, 16, device=flag_gems.device, requires_grad=True)
-    w = torch.randn(16, 16, 3, 2, device=x.device, requires_grad=True)
-    b = torch.randn(16, device=x.device, requires_grad=True)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_vtc_thnn_multi_tile(dtype):
+    x = torch.randn(
+        2, 16, 16, 16, device=flag_gems.device, dtype=dtype, requires_grad=True
+    )
+    w = torch.randn(16, 16, 3, 2, device=x.device, dtype=dtype, requires_grad=True)
+    b = torch.randn(16, device=x.device, dtype=dtype, requires_grad=True)
     args = (x, w, b)
     points = [t.detach().cpu().double().requires_grad_() for t in args]
     st, pad = (2, 1), (1, 0)
@@ -439,5 +442,6 @@ def test_vtc_thnn_multi_tile():
     want = torch.autograd.grad(expected, points, g.cpu().double())
     for r, e in zip((actual, *got), (expected, *want)):
         delta = r.cpu().double() - e
-        assert delta.norm() <= 3e-6 * e.norm()
-        assert delta.abs().max() <= 1e-5 * e.abs().max()
+        tol, peak = (3e-6, 1e-5) if dtype == torch.float32 else (1e-11, 3e-11)
+        assert delta.norm() <= tol * e.norm()
+        assert delta.abs().max() <= peak * e.abs().max()
