@@ -179,6 +179,12 @@ class _SpecialLogSoftmax(torch.autograd.Function):
         if not x.numel():
             return torch.empty_like(x), None, None
         fn, grid, dims, meta = ctx.launch
+        if fn is large_n_log_softmax_kernel.jit_function:
+            # Keep the selected reduction width and warp count. Each row
+            # has independent adjoints and its own online reduction cache.
+            rows, _, inner = dims
+            meta = dict(meta, BLOCK_M=1)
+            grid = (rows, inner)
         point = contiguous_cast(x.resolve_neg(), y.dtype)
         seed = g.resolve_neg().contiguous()
         if any(
