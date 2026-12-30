@@ -132,6 +132,7 @@ def _binary_cross_entropy_weighted_sum_kernel(
     out_ptr,
     n_elements,
     BLOCK_SIZE: tl.constexpr,
+    SEM: tl.constexpr = "acq_rel",
 ):
     pid = tl.program_id(axis=0)
     block_start = pid * BLOCK_SIZE
@@ -160,7 +161,7 @@ def _binary_cross_entropy_weighted_sum_kernel(
     vals = tl.where(mask, vals, 0.0)
 
     acc = tl.sum(vals, axis=0)
-    tl.atomic_add(out_ptr, acc)
+    tl.atomic_add(out_ptr, acc, sem=SEM)
 
 
 def _normalize_reduction(reduction):
@@ -353,13 +354,8 @@ def _probability_vjp(kernel, grad, x, target, weight=None, *, reduced=False):
         seed = grad.contiguous().float()
         # A relaxed sum whose old value is discarded only needs its
         # scalar cotangent. Keep the public forward ordering intact.
-        meta = {}
-        if reduced and weight is not None:
-            args.append(vtc.Duplicated(torch.zeros_like(seed), seed.clone()))
-        else:
-            if reduced:
-                meta["SEM"] = "relaxed"
-            args.append(vtc.DuplicatedNoNeed.from_seed(seed))
+        meta = {"SEM": "relaxed"} if reduced else {}
+        args.append(vtc.DuplicatedNoNeed.from_seed(seed))
         reverse = vtc.autodiff(
             kernel, fast_math=True, strong_zero=True, zeroed_grad_args=("x_ptr",)
         )
