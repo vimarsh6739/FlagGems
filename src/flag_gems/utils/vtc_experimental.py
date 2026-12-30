@@ -23,7 +23,15 @@ from flag_gems.runtime import torch_device_fn
 
 
 def overwrite_vjp(
-    kernel, grad, x, *params, grid=None, allow_double=False, fp64_tile=None, **options
+    kernel,
+    grad,
+    x,
+    *params,
+    grid=None,
+    allow_double=False,
+    fp64_tile=None,
+    tile=None,
+    **options,
 ):
     """Reverse one vector kernel whose sole data pointer is read/write.
 
@@ -44,6 +52,8 @@ def overwrite_vjp(
     if x.numel():
         point = x.resolve_neg().clone(memory_format=torch.contiguous_format)
         block = 1024
+        if tile is not None:
+            block, options["num_warps"] = tile
         if x.dtype == torch.float64 and fp64_tile is not None:
             # The primal replay and pullback both use double precision.
             block, options["num_warps"] = fp64_tile

@@ -24,11 +24,11 @@ import torch.nn.functional as F
 import flag_gems
 
 
-def _check(name, dtype, **params):
+def _check(name, dtype, *, count=3241, **params):
     torch.manual_seed(43)
     module = import_module("flag_gems.experimental_ops." + name + "_")
     forward = getattr(module, name + "_")
-    x = torch.randn(3241, dtype=dtype, device=flag_gems.device)
+    x = torch.randn(count, dtype=dtype, device=flag_gems.device)
     x[:7] = x.new_tensor([0.0, -0.0, 0.25, -0.5, 1.0, 2.0, -2.0])
     if name in ("log2", "log10", "rsqrt"):
         x = x.abs() + 0.25
@@ -123,8 +123,9 @@ def test_vtc_rsqrt_inplace(dtype):
 
 @pytest.mark.relu
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-def test_vtc_relu_inplace(dtype):
-    _check("relu", dtype)
+@pytest.mark.parametrize("count", [129, 3241, 16384])
+def test_vtc_relu_inplace(dtype, count):
+    _check("relu", dtype, count=count)
 
 
 @pytest.mark.leaky_relu
