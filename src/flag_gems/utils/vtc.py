@@ -22,16 +22,24 @@ import vtc
 
 
 class _BoundEntry:
-    """Reuse the generated wrapper's partition, strides and launch options."""
+    """Keep the generated strides, optionally retile a rank-one reverse."""
 
-    def __init__(self, kernel, bindings):
+    def __init__(self, kernel, bindings, partition=None):
         self.kernel = kernel
         self.bindings = bindings
+        self.partition = partition
 
     def __getitem__(self, grid):
         def launch(*args, **meta):
             # The remaining parameters are shape, strides and scheduling metadata.
-            return self.kernel[grid](
+            launch_grid = grid
+            if self.partition is not None:
+                block, warps, ctas = self.partition
+                launch_grid = (ctas, 1, 1)
+                # The 1D and ND code generators name their tile differently.
+                meta["tile_size0" if "tile_size0" in meta else "tile_size"] = block
+                meta.update(num_warps=warps, tiles_per_cta=1, one_tile_per_cta=True)
+            return self.kernel[launch_grid](
                 *self.bindings, *args[len(self.bindings) :], **meta
             )
 
@@ -48,12 +56,13 @@ def _reverse(kernel, active, strong_zero):
     )
 
 
-def pointwise_vjp(fn, seed, *inputs, active=(0,), strong_zero=False):
+def pointwise_vjp(fn, seed, *inputs, active=(0,), strong_zero=False, tile=None):
     """Return unreduced, per-element gradients in active argument order.
 
     Use the real generated rank-one primal. Expand broadcast operands to give
     each element its own shadow. As in the handwritten pointwise rules, the
     outer autograd node handles any reduction back to the input shape.
+    For long recurrences, tile=(elements, warps) limits the reverse cache.
     """
     shape = torch.broadcast_shapes(
         seed.shape, *(x.shape for x in inputs if isinstance(x, torch.Tensor))
@@ -73,7 +82,18 @@ def pointwise_vjp(fn, seed, *inputs, active=(0,), strong_zero=False):
             for i, x in enumerate(args)
         ]
         bindings.append(vtc.DuplicatedNoNeed.from_seed(dy))
-        primal.wrapper(*args, out0=dy, _entry=_BoundEntry(reverse, bindings))
+        partition = None
+        if tile is not None:
+            # A dynamic outer loop around a recurrence has no static
+            # reverse cache bound. Grow the tile at the grid limit so
+            # every program still executes the single-tile primal.
+            block, warps = tile
+            minimum = triton.cdiv(dy.numel(), primal.max_grid_size[0])
+            if block < minimum:
+                block = triton.next_power_of_2(minimum)
+                warps = min(block // 32, 8)
+            partition = block, warps, triton.cdiv(dy.numel(), block)
+        primal.wrapper(*args, out0=dy, _entry=_BoundEntry(reverse, bindings, partition))
     return tuple(grads[i].view(shape) for i in active)
 
 

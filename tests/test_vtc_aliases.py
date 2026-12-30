@@ -241,13 +241,21 @@ def test_vtc_prelu_channels(scalar):
 
 
 @pytest.mark.special_gammainc
-def test_vtc_special_gammainc():
+@pytest.mark.parametrize("capped", [False, True])
+def test_vtc_special_gammainc(capped, monkeypatch):
     m = import_module("flag_gems.ops.special_gammainc")
     x = sample(17, 31).abs() + 0.375
     a = torch.rand_like(x) * 3 + 0.5
     a[0, 0:3] = a.new_tensor([2.0, 3.0, 4.0])
     x[0, 0:3] = x.new_tensor([1.0, 2.0, 3.0])
     y = m.special_gammainc(a, x)
+    if capped:
+        # Force a larger reverse tile to stay within the grid limit.
+        from dataclasses import replace
+
+        fn = m.special_gammainc_func
+        entry = replace(fn.materialize(1), max_grid_size=(8, 1, 1))
+        monkeypatch.setattr(fn, "materialize", lambda rank: entry)
     check(
         (x,),
         y,

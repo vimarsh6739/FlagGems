@@ -113,5 +113,5 @@ def primal_vjp(grad, a, x):
     if a.shape != x.shape or grad.shape != x.shape:
         raise ValueError("Expected matching shape, argument and seed")
     return pointwise_vjp(
-        special_gammainc_func, grad, a, x, active=(1,), strong_zero=True
+        special_gammainc_func, grad, a, x, active=(1,), strong_zero=True, tile=(32, 1)
     )[0]
