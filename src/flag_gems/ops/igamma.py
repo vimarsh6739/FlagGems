@@ -339,12 +339,15 @@ class _PositiveVTC(torch.autograd.Function):
                 zeroed_grad_args=("x_ptr",),
             )
             with torch_device_fn.device(x.device):
-                reverse[(triton.cdiv(n, 512),)](
+                # One element per lane limits the reverse loop cache per program.
+                block = 32
+                reverse[(triton.cdiv(n, block),)](
                     vtc.Const(a.contiguous()),
                     vtc.Duplicated(x.contiguous(), dx),
                     vtc.DuplicatedNoNeed.from_seed(grad),
                     n,
-                    BLOCK_SIZE=512,
+                    BLOCK_SIZE=block,
+                    num_warps=1,
                     REVERSE=True,
                 )
         return None, dx
