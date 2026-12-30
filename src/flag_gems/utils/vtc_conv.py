@@ -149,6 +149,13 @@ def im2col_vjp(
     x, w, b, g = (conv_operand(t, dtype) for t in (x, w, b, seed))
     if b is None:
         b = x.new_zeros(co)
+    if x.ndim == 4 and any(needs[:2]):
+        # Keep the selected channel reduction and use independent
+        # spatial tiles for the two live dot adjoints.
+        meta[m_key] = 16
+        if triton.cdiv(co // groups, 16) <= 65535:
+            meta["BLOCK_CO"] = 16
+        meta.update(num_warps=8, num_stages=1)
     grid = (
         triton.cdiv(n * math.prod(seed.shape[2:]), meta[m_key]),
         triton.cdiv(co // groups, meta["BLOCK_CO"]),
