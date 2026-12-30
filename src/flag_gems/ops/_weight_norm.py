@@ -588,7 +588,7 @@ def _split_vjp(inputs, M, K, sP, sN, gs):
     """Replay only the two producers. No partials are saved across calls."""
     v, g, _, grad, x, w = inputs
     bk, bm, chunk, nchunk = _last_split_cfg(M, K)
-    bks, bms = min(_p2(K), 256), min(_p2(M), 512)
+    bks = min(_p2(K), 256)
     part = torch.empty(nchunk * K, device=x.device, dtype=torch.float32)
     scale = torch.empty(K, device=x.device, dtype=torch.float32)
     stat = torch.empty_like(scale)
@@ -605,6 +605,10 @@ def _split_vjp(inputs, M, K, sP, sN, gs):
     dg = torch.zeros_like(w)
     dscale = torch.zeros_like(scale)
     dpart = torch.zeros_like(part)
+    # Only the VJPs need the extra live operands. Preserve replay, chunk
+    # boundaries and the reduction height of the partial-sum kernel.
+    min_cols = _p2(triton.cdiv(K, 65535))
+    bms, bks = 64, max(32, min_cols)
     _scale_vjp[(triton.cdiv(M, bms), triton.cdiv(K, bks))](
         vtc.Duplicated(x, dv),
         vtc.Duplicated(scale, dscale),
@@ -623,7 +627,9 @@ def _split_vjp(inputs, M, K, sP, sN, gs):
         vtc.Const(stat),
         **finish_args,
     )
-    _part_vjp[part_grid](
+    bk = max(16, min_cols)
+    part_args["BLOCK_K"] = bk
+    _part_vjp[(nchunk, triton.cdiv(K, bk))](
         vtc.Duplicated(x, dv), vtc.DuplicatedNoNeed.from_seed(dpart), M, **part_args
     )
     return dv.to(v.dtype), dg.to(g.dtype)
@@ -644,6 +650,8 @@ def _backward(v, g, norm, grad, dim):
         Q = numel // S
         sN, sQ, _ = _layout_first(v0)
         bs, bq, single = _first_cfg(S, Q)
+        # Split independent rows without retuning the reduction axis.
+        bs = min(bs, max(1, 128 // bq))
         return _norm_vjp(
             _wn_fwd_first_kernel,
             (triton.cdiv(S, bs),),
@@ -655,6 +663,7 @@ def _backward(v, g, norm, grad, dim):
             gs0,
             BLOCK_S=bs,
             BLOCK_Q=bq,
+            num_warps=1,
             SINGLE=single,
         )
 
@@ -666,6 +675,7 @@ def _backward(v, g, norm, grad, dim):
             with torch_device_fn.device(v.device):
                 return _split_vjp(inputs, M, K, sP, sN, gs0)
         bm, bk, single = _last_cfg(M, K)
+        bk = min(bk, 8)
         return _norm_vjp(
             _wn_fwd_last_kernel,
             (triton.cdiv(K, bk),),
@@ -678,7 +688,7 @@ def _backward(v, g, norm, grad, dim):
             BLOCK_M=bm,
             BLOCK_K=bk,
             SINGLE=single,
-            num_warps=1 if (single and M <= 2048) else 4,
+            num_warps=1 if single else 2,
         )
 
     P, Q, sP, sN, sQ, _ = _layout_mid(v0, d)
