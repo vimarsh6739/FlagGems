@@ -444,7 +444,7 @@ def _launch_forward(x, weight, bias, out, dims, needs=None):
     if is_f64 or runtime.device.vendor_name == "ascend":
         bm, bn, warps = 16, 16, 4
         if is_f64 and needs is not None and any(needs[:2]):
-            bm, bn = fma_vjp_tile(needs, c_out, bn)
+            bm, bn = fma_vjp_tile(needs, c_out, bn, m)
             warps = 1
         grid = (triton.cdiv(m, bm), triton.cdiv(c_out, bn))
         return conv_launch(

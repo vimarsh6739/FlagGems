@@ -20,7 +20,7 @@ import torch
 import triton
 import vtc
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils.reduction_helpers import accumulation_dtype, contiguous_cast
 
 
@@ -30,14 +30,23 @@ def conv_operand(x, dtype):
         return contiguous_cast(x.resolve_neg(), accumulation_dtype(dtype))
 
 
-def fma_vjp_tile(needs, channels, forward_cols):
-    """Cover a warp of FP64 products with short row and column reductions."""
+def fma_vjp_tile(needs, channels, forward_cols, pixels=None):
+    """Distribute FP64 products with short row and column reductions."""
     if needs[0] and needs[1]:
         rows, cols = 8, 4
     elif needs[0]:
         rows, cols = 16, 2
     else:
         rows, cols = 2, 16
+    # A small weight VJP can run out of independent programs. Shorten
+    # the row reduction without changing the channel partition.
+    if (
+        pixels is not None
+        and pixels <= 4096
+        and needs[1]
+        and device.vendor_name == "nvidia"
+    ):
+        rows = 2 if needs[0] else 1
     # A narrower tile must still fit the original CUDA grid.y limit.
     if triton.cdiv(channels, cols) > 65535:
         cols = forward_cols

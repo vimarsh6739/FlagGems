@@ -132,6 +132,7 @@ def test_slow_conv2d_forward(shape, kernel_size, stride, padding, has_bias, dtyp
         (torch.float32, (1, 1), (1, 1), (0, 0)),
         (torch.float32, (3, 2), (2, 1), (1, 0)),
         (torch.float64, (2, 3), (1, 2), (1, 1)),
+        (torch.float64, (3, 2), (2, 1), (1, 0)),
     ],
 )
 @pytest.mark.parametrize("active", [(0,), (1,), (2,), (0, 1), (1, 2), (0, 1, 2)])
