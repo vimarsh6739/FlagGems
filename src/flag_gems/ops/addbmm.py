@@ -25,6 +25,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.vtc import tuned_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -137,53 +138,15 @@ addbmm_inplace_kernel = libentry()(
 )
 
 
-class _AddbmmVJP:
-    fn = _addbmm_kernel
-
-    def __init__(self, needs):
-        names = self.fn.arg_names
-        self.active = tuple(i for i, enabled in enumerate(needs) if enabled)
-        self.shadows = ["d_" + names[i] for i in self.active]
-        self.arg_names = [*names[:4], *self.shadows, *names[4:]]
-        self.reverse = vtc.autodiff(
-            self.fn,
-            fast_math=True,
-            zeroed_grad_args=tuple(names[i] for i in self.active),
-        )
-
-    def run(self, bias, a, b, seed, *args, grid, warmup, **meta):
-        grads = dict(zip(self.active, args))
-        bindings = [
-            vtc.Duplicated(t, grads[i]) if i in grads else vtc.Const(t)
-            for i, t in enumerate((bias, a, b))
-        ]
-        # Empty products still contribute the bias. No-need bindings
-        # require nonempty storage on every tensor.
-        out = (
-            vtc.DuplicatedNoNeed.from_seed(seed)
-            if a.numel() and b.numel()
-            else vtc.Duplicated(torch.empty_like(seed), seed.clone())
-        )
-        return self.reverse.run(
-            *bindings,
-            out,
-            *args[len(grads) :],
-            grid=grid,
-            warmup=warmup,
-            **meta,
-        )
-
-
 @lru_cache(None)
 def _backward_tuner(needs):
-    adapter = _AddbmmVJP(needs)
-    # Retain the original derivative's full candidate list and keys.
-    # Each trial must begin with zero shadows, including both reductions.
-    return triton.autotune(
-        configs=runtime.get_tuned_config("addmm"),
-        key=["B", "M", "N", "K"],
-        reset_to_zero=adapter.shadows,
-    )(adapter)
+    active = tuple(name for name, use in zip(_addbmm_kernel.arg_names, needs) if use)
+    return tuned_vjp(
+        _addbmm_kernel,
+        addbmm_kernel.fn.configs,
+        ["B", "M", "N", "K"],
+        zeroed_grad_args=active,
+    )
 
 
 def addbmm_backward(
@@ -221,12 +184,20 @@ def addbmm_backward(
             triton.cdiv(N, meta["BLOCK_SIZE_N"]),
         )
         with torch_device_fn.device(grad_output.device):
+            bindings = [
+                vtc.Duplicated(t, g) if g is not None else vtc.Const(t)
+                for t, g in zip((bias, a, b), grads)
+            ]
+            # An empty product still contributes the bias. No-need
+            # bindings require nonempty storage on every tensor.
+            out = (
+                vtc.DuplicatedNoNeed.from_seed(seed)
+                if a.numel() and b.numel()
+                else vtc.Duplicated(torch.empty_like(seed), seed.clone())
+            )
             _backward_tuner(tuple(needs_input_grad))[grid](
-                bias,
-                a,
-                b,
-                seed,
-                *(g for g in grads if g is not None),
+                *bindings,
+                out,
                 alpha,
                 beta,
                 B,
