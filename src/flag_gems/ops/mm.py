@@ -706,8 +706,18 @@ def mm_primal_vjp(grad_output, a, b, needs_input_grad=(True, True)):
     )
     if active and m and n and k:
         fn = mm_kernel_general.jit_function
-        # Use the small-matrix tile of the fused reference backward.
         bm, bn, bk = 64, 32, 32
+        schedule = {}
+        if (
+            runtime.device.vendor_name == "nvidia"
+            and dtype == torch.float32
+            and max(m, n, k) <= 256
+        ):
+            # Both adjoint dots reduce over a visible output axis. Expose
+            # more independent blocks on small products and cover a
+            # longer K slice without buffering successive operand tiles.
+            bm, bn, bk = 16, 16, 64
+            schedule = dict(num_warps=4, num_stages=1)
         grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn),)
         args = [
             vtc.Duplicated(p, g) if g is not None else vtc.Const(p)
@@ -728,6 +738,7 @@ def mm_primal_vjp(grad_output, a, b, needs_input_grad=(True, True)):
                 BLOCK_K=bk,
                 GROUP_M=8,
                 IS_FP64=dtype == torch.float64,
+                **schedule,
             )
     return tuple(
         g.to(p.dtype) if g is not None else None for p, g in zip((a, b), grads)
