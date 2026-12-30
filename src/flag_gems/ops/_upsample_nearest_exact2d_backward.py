@@ -57,7 +57,10 @@ def _upsample_nearest_exact2d_backward(
     dx = torch.zeros_like(point)
     if grad_output.numel() and dx.numel():
         seed = grad_output.contiguous().to(dtype)
-        grid = (triton.cdiv(OH * OW, 256), triton.cdiv(N * C, 4))
+        # One CTA per pixel tile and plane removes the plane loop in
+        # reverse. Keep the original partition for very large batches.
+        planes = 1 if device.vendor_name == "nvidia" and N * C <= 65535 else 4
+        grid = (triton.cdiv(OH * OW, 256), triton.cdiv(N * C, planes))
         with torch_device_fn.device(point.device):
             _reverse[grid](
                 vtc.Duplicated(point, dx),
@@ -74,5 +77,6 @@ def _upsample_nearest_exact2d_backward(
                 scale_h=float(scales_h) if scales_h is not None else OH / IH,
                 scale_w=float(scales_w) if scales_w is not None else OW / IW,
                 BLOCK_SIZE=256,
+                MAX_PLANES=planes,
             )
     return dx.to(grad_output.dtype)
