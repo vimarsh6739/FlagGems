@@ -594,6 +594,7 @@ def test_vtc_multilabel_tiles(classes):
     labels = torch.full_like(x, -1, dtype=torch.int64)
     labels[:2, :4] = torch.tensor([0, 0, 2, 5], device=x.device)
     labels[1, 1] = -1
+    labels[0, 4:37] = torch.arange(4, 37, device=x.device)
     output, mask = flag_gems.multilabel_margin_loss_forward(x, labels, 0)
     original = mask.clone()
     r = x.detach().cpu().double().requires_grad_()

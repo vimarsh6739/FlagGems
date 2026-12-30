@@ -477,7 +477,9 @@ def _class_tiled_loss_kernel(
                 class_values = class_values.to(tl.float32)
             target_length = tl.load(target_lengths_ptr + row)
 
-            limit = tl.minimum(n_classes, CLASS_CAP) if SINGLE_TILE else n_classes
+            # The validated row length bounds every active target.
+            # Skip fully masked tiles when replaying a single class block.
+            limit = tl.minimum(target_length, CLASS_CAP) if SINGLE_TILE else n_classes
             for target_start in range(0, limit, BLOCK_T):
                 target_offsets = target_start + tl.arange(0, BLOCK_T)[:, None]
                 active_target = target_offsets < target_length
