@@ -148,7 +148,7 @@ def _batch_norm_no_update_vtc(
     momentum=0.1,
     eps=1e-05,
 ):
-    """Use the original forward and a VTC pullback of its selected tile."""
+    """Use the original forward and the same reduction tile for its pullback."""
     if running_mean is None or running_var is None:
         raise ValueError("Evaluation requires both running estimates")
     return BatchNormVTC.apply(
@@ -212,7 +212,14 @@ def _batch_norm_no_update_primal(
             eps,
         )
         if _vtc is not None:
-            _vtc.meta = context_meta
+            _vtc.meta = dict(context_meta)
+            # Large pointwise pullbacks can spill with the forward warp
+            # count. Keep the selected tile and its loop partition intact.
+            if (
+                runtime.device.vendor_name == "nvidia"
+                and context_meta["BLOCK_M"] * context_meta["BLOCK_N"] >= 16384
+            ):
+                _vtc.meta["num_warps"] = max(8, context_meta.get("num_warps", 4))
 
     # Return 4 tensors to match aten schema: (output, save_mean, save_var, reserved)
     # save_mean and save_var are empty tensors as we don't compute batch statistics
