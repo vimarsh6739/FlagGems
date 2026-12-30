@@ -197,12 +197,15 @@ def inplace_vjp(grad, a, x):
             zeroed_grad_args=("x_ptr",),
         )
         with torch_device_fn.device(x.device):
-            reverse[(triton.cdiv(n, 1024),)](
+            # One element per lane limits the reverse loop cache per program.
+            block = 32
+            reverse[(triton.cdiv(n, block),)](
                 vtc.Const(a.contiguous()),
                 vtc.Duplicated(x.expand(a.shape).float().contiguous(), dx),
                 vtc.DuplicatedNoNeed.from_seed(grad.contiguous()),
                 n,
-                BLOCK_SIZE=1024,
+                BLOCK_SIZE=block,
+                num_warps=1,
                 AD_RECIPROCAL=True,
             )
 
