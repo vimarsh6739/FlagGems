@@ -2278,7 +2278,7 @@ def std_mean_correction_out(
     )
 
 
-def _moment_reverse(kernel, grid, point, saved, *sizes):
+def _moment_reverse(kernel, grid, point, saved, *sizes, **launch):
     dx = torch.zeros_like(point)
     reverse = vtc.autodiff(
         kernel.jit_function,
@@ -2288,7 +2288,7 @@ def _moment_reverse(kernel, grid, point, saved, *sizes):
         saved_output_args=("out_std", "out_mean"),
     )
     with torch_device_fn.device(point.device):
-        reverse[grid](vtc.Duplicated(point, dx), *saved, *sizes)
+        reverse[grid](vtc.Duplicated(point, dx), *saved, *sizes, **launch)
     return dx
 
 
@@ -2356,6 +2356,16 @@ def _reverse_moments(x, dims, n, denom, saved):
                 else _std_mean_non_inner_kernel
             )
             tile = min(triton.next_power_of_2(k), _NON_INNER_BLOCK_SIZE)
+            launch = {}
+            if (
+                not complex_input
+                and runtime_device.vendor_name == "nvidia"
+                and point.dtype == torch.float32
+            ):
+                # Each column follows its own sequential reduction. Spread
+                # the independent columns without changing the row order.
+                tile = min(tile, 32)
+                launch["num_warps"] = 1
             outer = m // k
             return _moment_reverse(
                 kernel,
@@ -2368,6 +2378,7 @@ def _reverse_moments(x, dims, n, denom, saved):
                 *denom,
                 tile,
                 True,
+                **launch,
             )
     else:
         kernel = (

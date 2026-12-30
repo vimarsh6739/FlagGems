@@ -1045,6 +1045,7 @@ def test_kunlun_std_mean_backward_group_layout_fp64(
     [
         ((5, 73), 1, torch.float32),
         ((32, 64, 128), 1, torch.float32),
+        ((3, 61, 49), 1, torch.float32),
         ((3, 17, 13), (0, 2), torch.float32),
         ((5, 73), 1, torch.complex64),
         ((32, 64, 128), 1, torch.complex64),
