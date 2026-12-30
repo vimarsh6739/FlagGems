@@ -141,14 +141,16 @@ def test_cross_entropy_loss_probabilities(shape, dtype, reduction, label_smoothi
         ("indices_smooth", "sum"),
     ],
 )
-@pytest.mark.parametrize("weighted", [False, True])
-def test_cross_entropy_vtc(kind, reduction, weighted):
-    x = torch.randn((3, 37, 11), device=flag_gems.device, requires_grad=True)
-    weight = torch.rand(37, device=x.device) + 0.25 if weighted else None
+@pytest.mark.parametrize(
+    "weighted,classes,depth", [(False, 37, 11), (True, 37, 11), (True, 1024, 32)]
+)
+def test_cross_entropy_vtc(kind, reduction, weighted, classes, depth):
+    x = torch.randn((3, classes, depth), device=flag_gems.device, requires_grad=True)
+    weight = torch.rand(classes, device=x.device) + 0.25 if weighted else None
     if kind == "probability":
         target = torch.randn_like(x).softmax(1)
     else:
-        target = torch.randint(37, (3, 11), device=x.device)
+        target = torch.randint(classes, (3, depth), device=x.device)
         target[0, 0] = -100
     opts = dict(
         reduction=reduction,

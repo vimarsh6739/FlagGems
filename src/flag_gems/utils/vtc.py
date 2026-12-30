@@ -21,6 +21,25 @@ import triton
 import vtc
 
 
+def tuned_vjp(kernel, configs, key, *, zeroed_grad_args, strong_zero=False):
+    """Let VTC own the derivative buffers and preserve the Triton search."""
+    from flag_gems import runtime
+
+    # Time CUDA replay so Python dispatch cannot hide a spilling tile.
+    timer = (
+        triton.testing.do_bench_cudagraph
+        if runtime.device.vendor_name == "nvidia"
+        else None
+    )
+    tuner = triton.autotune(configs=configs, key=key, do_bench=timer)(kernel)
+    return vtc.autodiff(
+        tuner,
+        fast_math=True,
+        strong_zero=strong_zero,
+        zeroed_grad_args=zeroed_grad_args,
+    )
+
+
 class _BoundEntry:
     """Keep the generated strides, optionally retile a rank-one reverse."""
 

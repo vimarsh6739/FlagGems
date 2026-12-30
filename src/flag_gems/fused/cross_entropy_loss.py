@@ -24,6 +24,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.vtc import tuned_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -281,71 +282,14 @@ def sum_and_scale(
     tl.store(out_ptr, out_val)
 
 
-class _LossReverse:
-    """Expose the original class and spatial tile search to reverse mode."""
-
-    def __init__(self, primal):
-        self.fn = primal.jit_function
-        self.arg_names = [
-            "seed",
-            "inp",
-            "tgt",
-            "weight",
-            "dx",
-            "aux",
-            "ignore",
-            "smoothing",
-            "C",
-            "D",
-        ]
-        self.reverse = vtc.autodiff(
-            self.fn, fast_math=True, strong_zero=True, zeroed_grad_args=("inp_ptr",)
-        )
-
-    def run(
-        self,
-        seed,
-        inp,
-        tgt,
-        weight,
-        dx,
-        aux,
-        ignore,
-        smoothing,
-        C,
-        D,
-        *,
-        grid,
-        warmup,
-        **opts,
-    ):
-        tail = []
-        if "w_tgt_ptr" in self.fn.arg_names:
-            # Only the logit derivative is part of this interface.
-            # Target weights depend on passive arguments alone.
-            tail.extend([vtc.Const(aux), ignore])
-        if "label_smoothing" in self.fn.arg_names:
-            tail.append(smoothing)
-        return self.reverse.run(
-            vtc.Duplicated(inp, dx),
-            vtc.Const(tgt),
-            vtc.Const(weight),
-            vtc.DuplicatedNoNeed.from_seed(seed),
-            *tail,
-            C,
-            D,
-            grid=grid,
-            warmup=warmup,
-            **opts,
-        )
-
-
 def _tuned_reverse(primal):
-    return triton.autotune(
-        configs=runtime.get_tuned_config("cross_entropy_loss"),
-        key=["C", "D"],
-        reset_to_zero=["dx"],
-    )(_LossReverse(primal))
+    return tuned_vjp(
+        primal.jit_function,
+        primal.fn.configs,
+        primal.fn.keys,
+        strong_zero=True,
+        zeroed_grad_args=("inp_ptr",),
+    )
 
 
 _probability_reverse = _tuned_reverse(celoss_probability_kernel)
@@ -358,25 +302,26 @@ def _loss_vjp(ctx, seed, inp, tgt, weight):
     if not inp.numel():
         return dx
     probability = inp.ndim == tgt.ndim
-    auxiliary = None if probability else torch.empty_like(seed)
     grid = lambda meta: (triton.cdiv(ctx.D, meta["BLOCK_D"]), ctx.N)
     if probability:
         pullback = _probability_reverse
-    elif ctx.label_smoothing == 0:
-        pullback = _indices_reverse
+        tail = (ctx.label_smoothing,)
     else:
-        pullback = _indices_smooth_reverse
+        # The target weight output depends only on passive arguments.
+        tail = (vtc.Const(torch.empty_like(seed)), ctx.ignore_index)
+        if ctx.label_smoothing == 0:
+            pullback = _indices_reverse
+        else:
+            pullback = _indices_smooth_reverse
+            tail += (ctx.label_smoothing,)
 
     with torch_device_fn.device(inp.device):
         pullback[grid](
-            seed,
-            inp,
-            tgt,
-            weight,
-            dx,
-            auxiliary,
-            ctx.ignore_index,
-            ctx.label_smoothing,
+            vtc.Duplicated(inp, dx),
+            vtc.Const(tgt),
+            vtc.Const(weight),
+            vtc.DuplicatedNoNeed.from_seed(seed),
+            *tail,
             ctx.C,
             ctx.D,
         )
