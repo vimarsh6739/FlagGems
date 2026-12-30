@@ -388,6 +388,11 @@ def _forward(
         # Reversing both dot operands at 256 x 32 requires 160 KiB
         # of shared memory, beyond the Blackwell client limit.
         bm, bco = min(bm, 64), min(bco, 32)
+        if any(needs[:2]):
+            # The reverse keeps a dot for each active operand at each tap.
+            bm, warps, stages = 16, 4, 1
+            if triton.cdiv(cout, 16) <= 65535:
+                bco = 16
     grid = (triton.cdiv(mtotal, bm), triton.cdiv(cout, bco), n)
     return conv_launch(
         _sct2d_dot,
