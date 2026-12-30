@@ -1350,6 +1350,9 @@ if vendor_name == "enflame":
         ("causal", (True, True, True)),
         ("padded", (True, True, True)),
         ("wide", (True, True, True)),
+        ("aligned_causal", (True, True, True)),
+        ("long", (True, True, True)),
+        ("head64", (True, True, True)),
     ],
 )
 def test_vtc_mha(mode, needs):
@@ -1357,8 +1360,12 @@ def test_vtc_mha(mode, needs):
     m, n = (65, 65) if mode == "causal" else (33, 37)
     if mode == "gqa":
         m = 1
+    if mode in ("aligned_causal", "head64"):
+        m = n = 128
+    if mode == "long":
+        m, n = 47, 273
     hk = 1 if mode in ("causal", "gqa") else 2
-    d = 96 if mode == "padded" else 256 if mode == "wide" else 32
+    d = {"padded": 96, "wide": 256, "head64": 64}.get(mode, 32)
     dtype = torch.bfloat16 if mode == "causal" else torch.float16
 
     def point(m, h):
@@ -1373,7 +1380,7 @@ def test_vtc_mha(mode, needs):
     before = [a.clone() for a in (q, k, v, dy)]
     slopes = torch.tensor([0.05, -0.01], device=device) if mode == "alibi" else None
     p = 0.25 if mode == "dropout" else 0.0
-    causal = mode == "causal"
+    causal = mode in ("causal", "aligned_causal")
     left, right = (4, 5) if mode == "local" else (-1, -1)
     cap = 1.25 if mode == "cap" else 0.0
     scale = d**-0.5

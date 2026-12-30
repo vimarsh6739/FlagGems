@@ -1215,7 +1215,24 @@ def _dense_vjp(params, needs):
         return grads
     bm = 32 if d <= 64 else 16
     bn = 16
+    if (
+        runtime.device.vendor_name == "nvidia"
+        and d <= 64
+        and not params.is_dropout
+        and not params.is_local
+    ):
+        # Trade query rows for wider key tiles. Fewer online updates
+        # reduce the reverse history, especially for short sequences.
+        bm = 16
+        if d <= 32:
+            bn = min(128, max(16, triton.next_power_of_2(n)))
+        elif n >= 64:
+            bn = 32
     even = is_even_mn(m, n, bm, bn, params.window_size_left, params.window_size_right)
+    # The end of each causal query tile must also be key-tile aligned
+    # for the unmasked path. Round and mask uneven diagonals instead.
+    if params.is_causal and bm % bn:
+        even = False
     grid = (triton.cdiv(m, bm), params.b * params.h)
     vtc.autodiff(
         flash_fwd_kernel.jit_function,
