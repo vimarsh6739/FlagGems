@@ -1067,7 +1067,7 @@ def test_vtc_sparse_sum_emit():
 
 
 @pytest.mark.sparse_sum_backward
-@pytest.mark.parametrize("dims", [(0,), (1,), (0, 3)])
+@pytest.mark.parametrize("dims", [(0,), (1,), (0, 3), (1, 2)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.float16])
 def test_vtc_sparse_sum_project(dims, dtype):
     from flag_gems.ops._sparse_sum_backward import _sparse_sum_backward

@@ -171,7 +171,14 @@ def _ssum_scatter(
     for col in tl.static_range(1 if VALUES_ONLY else DENSE_NUM):
         j = tl.program_id(1) if VALUES_ONLY else col
         val = tl.load(val_ptr + offs * DENSE_NUM + j, mask=mask, other=0)
-        tl.atomic_add(acc_ptr + key * DENSE_NUM + j, val.to(acc_t), mask=mask)
+        # Every old value is discarded. The values-only pullback
+        # neither reads the accumulator nor publishes the presence flag.
+        tl.atomic_add(
+            acc_ptr + key * DENSE_NUM + j,
+            val.to(acc_t),
+            mask=mask,
+            sem="relaxed" if VALUES_ONLY else "acq_rel",
+        )
     if not VALUES_ONLY:
         tl.store(flag_ptr + key, 1, mask=mask)
 
@@ -802,18 +809,18 @@ def _scatter_vjp(idx, seed, strides, mask, dtype):
         reverse = vtc.autodiff(
             _ssum_scatter.jit_function, fast_math=True, zeroed_grad_args=("val_ptr",)
         )
-        # seed is the private shadow produced by the emit pullback.
-        reverse[(triton.cdiv(nnz, 1024), width)](
+        # The emit pullback already supplies the destination cotangent.
+        reverse[(triton.cdiv(nnz, 256), width)](
             vtc.Const(idx.contiguous()),
             vtc.Duplicated(torch.zeros_like(dx), dx),
-            vtc.Duplicated(torch.zeros_like(seed), seed),
+            vtc.DuplicatedNoNeed.from_seed(seed),
             None,
             nnz,
             vtc.Const(strides),
             DENSE_NUM=width,
             KEEP_MASK=mask,
             SPARSE_DIM=idx.shape[0],
-            BLOCK=1024,
+            BLOCK=256,
             VALUES_ONLY=True,
         )
     return dx
