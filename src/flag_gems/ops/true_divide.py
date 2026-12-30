@@ -36,6 +36,9 @@ _INT32_MAX = 2**31 - 1
 # which costs 2-3x on this streaming kernel.
 _FLAT_BLOCK = 16384
 _FLAT_CTAS = 48
+# Keep four elements per lane for the additional live reverse operands.
+_VJP_BLOCK = 256
+_VJP_WARPS = 2
 
 _FLOAT_DTYPES = {
     torch.float16,
@@ -427,10 +430,8 @@ def flat_vjp(grad, x, y, needs=(True, True)):
     _, parts, args, zeroed = _bind_inputs(x, y, grad, needs)
     n = x.numel()
     if n and zeroed:
-        block = _FLAT_BLOCK
-        while block > n:
-            block //= 2
-        grid = (min(triton.cdiv(n, block), _FLAT_CTAS),)
+        block = _VJP_BLOCK
+        grid = (min(triton.cdiv(n, block), _MAX_GRID),)
         with torch_device_fn.device(x.device):
             reverse = vtc.autodiff(
                 _div_flat_kernel, fast_math=True, zeroed_grad_args=zeroed
@@ -444,9 +445,9 @@ def flat_vjp(grad, x, y, needs=(True, True)):
                 B_SCALAR=False,
                 INT64=n > _INT32_MAX,
                 BLOCK=block,
-                NUM_CTAS=_FLAT_CTAS,
+                NUM_CTAS=grid[0],
                 STEPS=triton.cdiv(n, grid[0] * block),
-                num_warps=1,
+                num_warps=_VJP_WARPS,
             )
     return tuple(parts)
 
@@ -461,7 +462,7 @@ def general_vjp(grad, x, y, needs=(True, True)):
     if n and zeroed:
         a, b = (_padded(_broadcast_strides(t, shape)) for t in points)
         strides = _padded(tuple(grad.contiguous().stride()))
-        grid = (min(triton.cdiv(n, _BLOCK), _MAX_GRID),)
+        grid = (min(triton.cdiv(n, _VJP_BLOCK), _MAX_GRID),)
         with torch_device_fn.device(x.device):
             reverse = vtc.autodiff(
                 _div_general_kernel, fast_math=True, zeroed_grad_args=zeroed
@@ -475,11 +476,11 @@ def general_vjp(grad, x, y, needs=(True, True)):
                 *strides,
                 *_padded(shape, fill=1),
                 n,
-                BLOCK=_BLOCK,
+                BLOCK=_VJP_BLOCK,
                 NDIM=len(shape),
                 A_SCALAR=False,
                 B_SCALAR=False,
-                STEPS=triton.cdiv(n, grid[0] * _BLOCK),
-                num_warps=_NUM_WARPS,
+                STEPS=triton.cdiv(n, grid[0] * _VJP_BLOCK),
+                num_warps=_VJP_WARPS,
             )
     return tuple(t.to(grad.dtype) if t is not None else None for t in parts)

@@ -26,7 +26,8 @@ import flag_gems
 def _check(module, specialization, dtype, monkeypatch, broadcast=False):
     torch.manual_seed(17)
     m = import_module("flag_gems.ops." + module)
-    rows, cols = 67, 73
+    # 19 out-of-place or 39 in-place reverse tiles, respectively.
+    rows, cols = (65, 71) if module == "true_divide" else (67, 73)
 
     def rand(*shape):
         return torch.randn(*shape, device=flag_gems.device, dtype=dtype)
@@ -50,7 +51,9 @@ def _check(module, specialization, dtype, monkeypatch, broadcast=False):
         # generated reverse is fully masked for one program.
         flat = module == "true_divide" and specialization == "flat"
         monkeypatch.setattr(m, "_FLAT_BLOCK" if flat else "_BLOCK", 1024)
-        monkeypatch.setattr(m, "_FLAT_CTAS" if flat else "_MAX_GRID", 2)
+        if flat:
+            monkeypatch.setattr(m, "_FLAT_CTAS", 2)
+        monkeypatch.setattr(m, "_MAX_GRID", 2)
         if module == "true_divide_":
             monkeypatch.setattr(m, "_VJP_MAX_GRID", 2)
     fn = getattr(m, specialization + "_vjp")
