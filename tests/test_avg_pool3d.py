@@ -399,8 +399,9 @@ def test_avg_pool3d_backward_aliased_operands(caplog):
 
 @pytest.mark.avg_pool3d_backward
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-def test_avg_pool3d_overlapping_ceil_vtc(dtype):
-    x = torch.ones((1, 2, 4, 4, 4), device=flag_gems.device, dtype=dtype)
+@pytest.mark.parametrize("shape", [(1, 2, 4, 4, 4), (2, 3, 7, 11, 17)])
+def test_avg_pool3d_overlapping_ceil_vtc(dtype, shape):
+    x = torch.ones(shape, device=flag_gems.device, dtype=dtype)
     args = (3, 2, 0, True, True, None)
     y = flag_gems.avg_pool3d(x, *args)
     point = x.cpu().double().requires_grad_()

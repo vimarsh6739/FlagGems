@@ -17,9 +17,11 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import vtc
 
+from flag_gems.runtime import device
 from flag_gems.utils import libentry
-from flag_gems.utils.vtc_pool import PoolReverse
+from flag_gems.utils.vtc import tuned_vjp
 
 logger = logging.getLogger(__name__)
 
@@ -184,18 +186,28 @@ def avg_pool3d_forward_kernel(
     )
 
 
-avg_pool3d_backward_kernel = triton.autotune(
-    configs=[
-        triton.Config({"BLOCK_H": 16, "BLOCK_W": 16}, num_stages=4, num_warps=4),
-        triton.Config({"BLOCK_H": 32, "BLOCK_W": 16}, num_stages=3, num_warps=4),
-        triton.Config({"BLOCK_H": 16, "BLOCK_W": 32}, num_stages=3, num_warps=4),
-        triton.Config({"BLOCK_H": 32, "BLOCK_W": 32}, num_stages=2, num_warps=8),
-        triton.Config({"BLOCK_H": 64, "BLOCK_W": 32}, num_stages=2, num_warps=8),
-        triton.Config({"BLOCK_H": 32, "BLOCK_W": 64}, num_stages=2, num_warps=8),
-    ],
+_reverse_tiles = [
+    triton.Config({"BLOCK_H": 16, "BLOCK_W": 16}, num_stages=4, num_warps=4),
+    triton.Config({"BLOCK_H": 32, "BLOCK_W": 16}, num_stages=3, num_warps=4),
+    triton.Config({"BLOCK_H": 16, "BLOCK_W": 32}, num_stages=3, num_warps=4),
+    triton.Config({"BLOCK_H": 32, "BLOCK_W": 32}, num_stages=2, num_warps=8),
+    triton.Config({"BLOCK_H": 64, "BLOCK_W": 32}, num_stages=2, num_warps=8),
+    triton.Config({"BLOCK_H": 32, "BLOCK_W": 64}, num_stages=2, num_warps=8),
+]
+if device.vendor_name == "nvidia":
+    # The reverse scatters a stencil per output. Keep the larger blocks
+    # and also cover short rows with one or two warps.
+    _reverse_tiles.extend(
+        triton.Config({"BLOCK_H": h, "BLOCK_W": w}, num_warps=warps, num_stages=1)
+        for h, w, warps in ((4, 8, 1), (4, 16, 2), (8, 8, 2))
+    )
+avg_pool3d_backward_kernel = tuned_vjp(
+    avg_pool3d_forward_kernel.jit_function,
+    configs=_reverse_tiles,
     key=["in_h", "in_w", "kernel_d", "kernel_h", "kernel_w"],
-    reset_to_zero=["dx"],
-)(PoolReverse(avg_pool3d_forward_kernel))
+    zeroed_grad_args=("input_ptr",),
+    strong_zero=True,
+)
 
 
 def _parse_pool3d_params(kernel_size, stride, padding):
@@ -437,9 +449,8 @@ def avg_pool3d_backward(
     )
 
     avg_pool3d_backward_kernel[grid](
-        point,
-        grad_input,
-        grad_output.float(),
+        vtc.Duplicated(point, grad_input),
+        vtc.DuplicatedNoNeed.from_seed(grad_output.float()),
         point.stride(0),
         point.stride(1),
         point.stride(2),
