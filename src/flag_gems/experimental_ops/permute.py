@@ -123,8 +123,16 @@ def _materialize(x, dims, *, out=None, entry=permute_kernel):
     out_shape_t = torch.tensor(out_shape, dtype=torch.int64, device=device)
     out_postfix_t = torch.tensor(out_postfix, dtype=torch.int64, device=device)
 
-    BLOCK_SIZE = 1024
-    MAX_DIMS = max(1, min(16, ndim))  # noqa: F841 cap unrolling to 16
+    block = 1024
+    axes = 16
+    launch = {}
+    if entry is not permute_kernel:
+        # Each padded axis still costs a dynamic i64 division and remainder.
+        # The VJP already knows the rank, and needs fewer live indices.
+        axes = max(1, ndim)
+        if triton.cdiv(n_elements, 64) <= 2**31 - 1:
+            block = 32 if n_elements <= 8192 else 64
+            launch = dict(num_warps=1)
 
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     entry[grid](
@@ -135,8 +143,9 @@ def _materialize(x, dims, *, out=None, entry=permute_kernel):
         in_strides_perm_t,
         out_shape_t,
         out_postfix_t,
-        BLOCK_SIZE=BLOCK_SIZE,
-        MAX_DIMS=16,
+        BLOCK_SIZE=block,
+        MAX_DIMS=axes,
+        **launch,
     )
     return out
 

@@ -142,6 +142,22 @@ def test_vtc_unsqueeze_copy(dtype):
 
 
 @pytest.mark.permute_copy
+@pytest.mark.parametrize(
+    "shape, axes",
+    [((33,), (0,)), ((2, 7, 3, 5, 11, 4), (1, 4, -1, 3, 2, 0))],
+)
+def test_vtc_permute_uses_input_rank(shape, axes):
+    from flag_gems.experimental_ops.permute import permute, primal_vjp
+
+    _check(
+        lambda t: permute(t, axes),
+        lambda t: t.permute(axes),
+        lambda g, t: (primal_vjp(g, t, axes),),
+        _rand(torch.float32, *shape),
+    )
+
+
+@pytest.mark.permute_copy
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_vtc_permute(dtype):
     from flag_gems.experimental_ops.permute import permute, primal_vjp
