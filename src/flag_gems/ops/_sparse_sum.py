@@ -267,6 +267,7 @@ def _ssum_dense_sum(
     KEEP_MASK: tl.constexpr,
     BLOCK: tl.constexpr,
     WIDTH: tl.constexpr = 0,
+    PANELS: tl.constexpr = 1,
 ):
     # Sum the requested dense dims of one stored value block.  One program per
     # stored entry walks its flat dense block and folds every element into the
@@ -274,9 +275,12 @@ def _ssum_dense_sum(
     entry = ext.program_id(0)
     acc_t = out_ptr.dtype.element_ty
     base = entry.to(tl.int64) * out_num
-    # Expose the exact bound in reverse for scratch sizing.
-    for start in range(0, WIDTH if WIDTH else dense_num, BLOCK):
+    # Expand independent dense panels over grid.y in the derivative.
+    # Forward keeps its single program per sparse entry.
+    for start in range(0, WIDTH if WIDTH else dense_num, BLOCK * PANELS):
         offs = start + tl.arange(0, BLOCK)
+        if PANELS > 1:
+            offs += ext.program_id(1) * BLOCK
         mask = offs < dense_num
         val = tl.load(val_ptr + entry * dense_num + offs, mask=mask, other=0)
         pos = tl.zeros([BLOCK], dtype=tl.int64)
@@ -287,7 +291,13 @@ def _ssum_dense_sum(
                 out_stride = tl.load(out_stride_ptr + d).to(tl.int64)
                 coord = (offs.to(tl.int64) // in_stride) % size
                 pos += coord * out_stride
-        tl.atomic_add(out_ptr + base + pos, val.to(acc_t), mask=mask)
+        # No participant reads the old sum or synchronizes through it.
+        tl.atomic_add(
+            out_ptr + base + pos,
+            val.to(acc_t),
+            mask=mask,
+            sem="relaxed" if WIDTH else "acq_rel",
+        )
 
 
 @libentry()
@@ -700,11 +710,12 @@ def _dense_vjp(seed, shape, dtype, keep_dense, layout=None):
     reverse = vtc.autodiff(
         _ssum_dense_sum.jit_function, fast_math=True, zeroed_grad_args=("val_ptr",)
     )
-    # The accumulator starts at zero and is updated with atomic adds.
-    # It is not a write-only, disjoint output.
-    reverse[(shape[0],)](
+    # Each contributor consumes the destination seed. The primal
+    # accumulator itself is unused in this reverse launch.
+    panels = min(65535, triton.cdiv(count, 256))
+    reverse[(shape[0], panels)](
         vtc.Duplicated(point, dx),
-        vtc.Duplicated(torch.zeros_like(ds), ds.clone()),
+        vtc.DuplicatedNoNeed.from_seed(ds),
         count,
         out,
         vtc.Const(table),
@@ -714,6 +725,7 @@ def _dense_vjp(seed, shape, dtype, keep_dense, layout=None):
         KEEP_MASK=mask,
         BLOCK=256,
         WIDTH=count,
+        PANELS=panels,
     )
     return dx
 
