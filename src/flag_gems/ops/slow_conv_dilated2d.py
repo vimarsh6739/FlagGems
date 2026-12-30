@@ -670,6 +670,13 @@ def _launch(x, weight, bias, out, dims, needs=None):
     block_co, block_m, block_k, warps, ab_tiles = _tap_tile(
         is_fp32, c_out, hw_out * n, k_tot
     )
+    stages = 3
+    if needs is not None and any(needs[:2]):
+        # All tap adjoints can be live at once. Preserve K and the
+        # original tap layout while bounding each output tile.
+        block_m, warps, stages = 16, 8, 1
+        if triton.cdiv(c_out, 16) <= 65535:
+            block_co = 16
     grid = (triton.cdiv(hw_out, block_m), n, triton.cdiv(c_out, block_co))
     return conv_launch(
         _scd2d_fwd_kernel,
@@ -713,7 +720,7 @@ def _launch(x, weight, bias, out, dims, needs=None):
         BLOCK_M=block_m,
         BLOCK_K=block_k,
         num_warps=warps,
-        num_stages=3,
+        num_stages=stages,
     )
 
 
