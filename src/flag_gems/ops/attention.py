@@ -555,7 +555,7 @@ def _attention_vjp(
     batch, heads, m, dim = query.shape
     _, kvheads, n, _ = key.shape
     hd = triton.next_power_of_2(dim)
-    # Reuse both real outputs only with the matching forward launch.
+    # Reuse both real outputs only with the matching key reduction.
     # Larger tiles may need more shared memory than reverse can allocate.
     # A boolean load lowers through a cast, so VTC cannot verify
     # saved-output access. Masked rows also require strong zero
@@ -570,16 +570,14 @@ def _attention_vjp(
         and value.is_contiguous()
         and out.is_contiguous()
     )
-    opts = (
-        dict(schedule)
-        if saved
-        else dict(
-            BLOCK_M=32 if hd <= 64 else 16,
-            BLOCK_N=16,
-            PRE_LOAD_V=False,
-            num_warps=4,
-            num_stages=1,
-        )
+    # The normalizer and output are per query. Keep the selected key
+    # reduction tile and order, but process fewer independent query rows.
+    # One full key tile also preserves the causal diagonal partition.
+    opts = dict(schedule) if saved else dict(BLOCK_N=16, PRE_LOAD_V=False)
+    opts.update(
+        BLOCK_M=max(16, opts["BLOCK_N"]),
+        num_warps=8 if causal and opts["BLOCK_N"] == 32 else 4,
+        num_stages=1,
     )
 
     def contiguous(x):
