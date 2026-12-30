@@ -88,4 +88,5 @@ def inplace_vjp(grad, x):
         x,
         COMPUTE_IN_FP32=x.dtype in (torch.float16, torch.bfloat16),
         allow_double=True,
+        fp64_tile=(32, 1),
     )
