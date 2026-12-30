@@ -768,6 +768,9 @@ class _CudnnBatchNormVTC(_CudnnBatchNorm):
         m = n * s
         eps = ctx.epsilon
         double = x.dtype == torch.float64
+        # The reverse apply carries several channel gradients. A smaller
+        # tile limits register pressure and the number of rows it crosses.
+        apply_block = 256 if runtime_device.vendor_name == "nvidia" else _ELEMENT_BLOCK
         # Normalize the replay layout. Match the forward's accumulation
         # precision when the activation is narrower than the parameters.
         param_dtype = w.dtype
@@ -817,7 +820,7 @@ class _CudnnBatchNormVTC(_CudnnBatchNorm):
                     reverse = vtc.autodiff(
                         _bn_apply.jit_function, fast_math=True, zeroed_grad_args=names
                     )
-                    reverse[(triton.cdiv(size, _ELEMENT_BLOCK),)](
+                    reverse[(triton.cdiv(size, apply_block),)](
                         *active,
                         bind(mean),
                         bind(stat),
@@ -828,7 +831,7 @@ class _CudnnBatchNormVTC(_CudnnBatchNorm):
                         False,
                         False,
                         eps,
-                        _ELEMENT_BLOCK,
+                        apply_block,
                         double,
                     )
             elif m <= 2048:
@@ -889,7 +892,7 @@ class _CudnnBatchNormVTC(_CudnnBatchNorm):
                 apply = vtc.autodiff(
                     _bn_apply.jit_function, fast_math=True, zeroed_grad_args=apply_zeros
                 )
-                apply[(triton.cdiv(size, _ELEMENT_BLOCK),)](
+                apply[(triton.cdiv(size, apply_block),)](
                     *active,
                     bind(shift, ds),
                     bind(inv, di),
@@ -900,7 +903,7 @@ class _CudnnBatchNormVTC(_CudnnBatchNorm):
                     False,
                     True,
                     eps,
-                    _ELEMENT_BLOCK,
+                    apply_block,
                     double,
                 )
                 if needs[0]:
