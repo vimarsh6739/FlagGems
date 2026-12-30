@@ -47,7 +47,7 @@ def test_mv(N, K, dtype, column_major):
 # non-contiguous matrix strides without making the matrix contiguous first.
 @pytest.mark.mv_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-@pytest.mark.parametrize("N,K", [(7, 11), (33, 65)])
+@pytest.mark.parametrize("N,K", [(7, 11), (33, 65), (513, 1025)])
 @pytest.mark.parametrize("column_major", [False, True])
 def test_mv_backward(N, K, dtype, column_major):
     matrix = (

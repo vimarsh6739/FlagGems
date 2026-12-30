@@ -92,11 +92,6 @@ def mv(inp, vec):
     return out
 
 
-# The original fixed backward tiles are independent of the forward tuner.
-_MV_BACKWARD_BLOCK_M = 32
-_MV_BACKWARD_BLOCK_N = 32
-
-
 def mv_backward(grad_output, inp, vec, output_mask=(True, True)):
     logger.debug("GEMS MV BACKWARD")
     if inp.dim() != 2 or vec.dim() != 1 or grad_output.dim() != 1:
@@ -133,7 +128,10 @@ def mv_backward(grad_output, inp, vec, output_mask=(True, True)):
     reverse = vtc.autodiff(
         mv_kernel.jit_function, fast_math=True, zeroed_grad_args=active
     )
-    grid = (triton.cdiv(M, _MV_BACKWARD_BLOCK_N),)
+    # One output per program exposes the rows in parallel. The derivative
+    # of the linear contraction does not depend on its partial sums.
+    block = min(triton.next_power_of_2(N), 512)
+    grid = (M,)
     with torch_device_fn.device(inp.device):
         reverse[grid](
             vtc.Duplicated(matrix, dx) if need_inp else vtc.Const(matrix),
@@ -144,8 +142,10 @@ def mv_backward(grad_output, inp, vec, output_mask=(True, True)):
             *matrix.stride(),
             vector.stride(0),
             seed.stride(0),
-            BLOCK_M=_MV_BACKWARD_BLOCK_M,
-            BLOCK_N=_MV_BACKWARD_BLOCK_N,
+            BLOCK_M=block,
+            BLOCK_N=1,
+            num_warps=max(1, block // 128),
+            num_stages=1,
             OPMATH=tl.float64 if dtype == torch.float64 else tl.float32,
         )
     if need_inp:
