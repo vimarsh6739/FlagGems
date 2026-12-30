@@ -395,7 +395,9 @@ def inplace_vjp(grad, x, p, dim, maxnorm):
     arg = vtc.Duplicated(point, dx)
     with torch_device_fn.device(x.device):
         if q == 1:
-            bm = 256 if m <= 4096 else 512
+            # Each lane owns a full slice including four unrolled
+            # accumulators. Split independent slices across warps.
+            bm = 32
             reverse = vtc.autodiff(
                 _renorm_last_kernel, fast_math=True, strong_zero=True
             )
