@@ -17,42 +17,19 @@
 from functools import lru_cache
 
 import torch
-import triton
 import vtc
 
 from flag_gems.runtime import torch_device_fn
-
-
-class _NormalizationVJP:
-    def __init__(self, primal):
-        self.fn = primal
-        names = primal.arg_names
-        self.arg_names = [*names[:4], "dx", "dw", *names[4:]]
-        self.reverse = vtc.autodiff(
-            primal, fast_math=True, zeroed_grad_args=tuple(names[2:4])
-        )
-
-    def run(self, dy, stat, x, w, dx, dw, *args, grid, warmup, **meta):
-        return self.reverse.run(
-            vtc.DuplicatedNoNeed.from_seed(dy),
-            vtc.Const(stat),
-            vtc.Duplicated(x, dx),
-            vtc.Duplicated(w, dw),
-            *args,
-            grid=grid,
-            warmup=warmup,
-            **meta,
-        )
+from flag_gems.utils.vtc import tuned_vjp
 
 
 @lru_cache(None)
 def _tuner(primal):
+    fn = primal.jit_function
     tuner = primal.fn
-    return triton.autotune(
-        configs=tuner.configs,
-        key=tuner.keys,
-        reset_to_zero=["dx", "dw"],
-    )(_NormalizationVJP(primal.jit_function))
+    return tuned_vjp(
+        fn, tuner.configs, tuner.keys, zeroed_grad_args=tuple(fn.arg_names[2:4])
+    )
 
 
 def norm_vjp(primal, grid, dy, stat, x, w, *args):
@@ -75,6 +52,10 @@ def norm_vjp(primal, grid, dy, stat, x, w, *args):
     if x.numel() and w.numel():
         with torch_device_fn.device(x.device):
             _tuner(primal)[grid](
-                wide(dy), torch.empty_like(stat), x0, w0, dx, dw, *args
+                vtc.DuplicatedNoNeed.from_seed(wide(dy)),
+                vtc.Const(torch.empty_like(stat)),
+                vtc.Duplicated(x0, dx),
+                vtc.Duplicated(w0, dw),
+                *args,
             )
     return dx.to(x.dtype), dw.to(w.dtype)
