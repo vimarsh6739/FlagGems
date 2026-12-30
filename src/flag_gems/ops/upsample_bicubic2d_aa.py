@@ -47,6 +47,12 @@ def upsample_bicubic2d_aa_kernel(
     BLOCK_X: tl.constexpr,
     BLOCK_Y: tl.constexpr,
 ):
+    # The forward grid uses z = 1. A single-plane reverse tile can
+    # select its input and output plane through the third grid axis.
+    if N == 1 and C == 1:
+        plane = ext.program_id(axis=2).to(tl.int64)
+        ptr_i += plane * IH * IW
+        ptr_o += plane * OH * OW
     pid_x = ext.program_id(axis=0)
     pid_y = ext.program_id(axis=1)
     col_idx = pid_x * BLOCK_X + tl.arange(0, BLOCK_X)

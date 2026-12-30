@@ -17,26 +17,33 @@
 from functools import lru_cache
 
 import torch
+import triton
 import vtc
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils.vtc import tuned_vjp
 
 
 @lru_cache(None)
-def _tuned(tuner):
+def _tuned(tuner, extra_tiles):
     fn = tuner.fn
-    return tuned_vjp(fn, tuner.configs, tuner.keys, zeroed_grad_args=(fn.arg_names[1],))
+    configs = list(tuner.configs)
+    if device.vendor_name == "nvidia":
+        configs.extend(
+            triton.Config({"BLOCK_X": w, "BLOCK_Y": h}, num_warps=warps, num_stages=1)
+            for w, h, warps in extra_tiles
+        )
+    return tuned_vjp(fn, configs, tuner.keys, zeroed_grad_args=(fn.arg_names[1],))
 
 
-def resize_vjp(tuner, grid, seed, shape, *args):
+def resize_vjp(tuner, grid, seed, shape, *args, extra_tiles=()):
     # Pixel positions and weights are independent of the source values.
     # Match the FP32 accumulation used for the original weighted sums.
     point = seed.new_zeros(shape, dtype=torch.float32)
     dx = torch.zeros_like(point)
     if seed.numel() and dx.numel():
         with torch_device_fn.device(seed.device):
-            _tuned(tuner)[grid](
+            _tuned(tuner, extra_tiles)[grid](
                 vtc.DuplicatedNoNeed.from_seed(seed.contiguous().float()),
                 vtc.Duplicated(point, dx),
                 *args,

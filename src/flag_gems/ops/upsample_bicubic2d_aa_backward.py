@@ -59,24 +59,25 @@ def _upsample_bicubic2d_aa_backward(
             triton.cdiv(H_out, meta["BLOCK_Y"]),
         )
 
+    # Parallelize the input planes without changing spatial tap order.
+    # Keep the original loop nest for batches beyond the z grid limit.
+    split = NC <= 65535
     if sh < 1.0 and sw < 1.0:
         return resize_vjp(
             upsample_bicubic2d_aa_kernel,
-            grid,
+            (lambda meta: (*grid(meta), NC)) if split else grid,
             grad_output,
             shape,
-            N,
-            C,
+            1 if split else N,
+            1 if split else C,
             H_out,
             W_out,
             H_in,
             W_in,
             sh,
             sw,
+            extra_tiles=((8, 4, 1), (16, 8, 2), (32, 4, 1)),
         )
-    # Parallelize the input planes without changing spatial tap order.
-    # Keep the original loop nest for batches beyond the z grid limit.
-    split = NC <= 65535
     return resize_vjp(
         general_interpolate_bicubic2d_aa_kernel,
         (lambda meta: (*grid(meta), NC)) if split else grid,

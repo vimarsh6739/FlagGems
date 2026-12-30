@@ -198,7 +198,14 @@ def test_upsample_bicubic2d_aa_backward(
 
 
 @pytest.mark.parametrize(
-    "batch,size", [((2, 3), (13, 17)), ((2, 3), (5, 7)), ((1, 1), (5, 12))]
+    "batch,size",
+    [
+        ((2, 3), (13, 17)),
+        ((2, 3), (5, 7)),
+        ((1, 1), (5, 12)),
+        ((1, 1), (14, 18)),
+        ((3, 2), (16, 32)),
+    ],
 )
 @pytest.mark.parametrize("align", [False, True])
 def test_vtc_resample(batch, size, align):
