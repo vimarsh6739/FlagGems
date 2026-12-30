@@ -539,6 +539,8 @@ def test_vtc_row_loss(n):
     labels = torch.full_like(x, -1, dtype=torch.long)
     labels[:6, :4] = torch.tensor([0, 0, 2, 5], device=x.device)
     labels[1, 1] = -1
+    labels[2, :35] = torch.arange(35, device=x.device)
+    labels[3] = torch.arange(n, device=x.device) % (n - 1)
     out, mask = flag_gems.multilabel_margin_loss_forward(x, labels, 0)
     saved = mask.clone()
     r = x.detach().cpu().double().requires_grad_()

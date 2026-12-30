@@ -313,7 +313,10 @@ def _fused_row_loss_kernel(
                 class_has_non_target = tl.sum(non_target.to(tl.int32), axis=0) != 0
 
             if class_has_non_target:
-                for target_start in range(0, tl.minimum(n_classes, 256), BLOCK_T):
+                # Replay already recovered the sentinel. Every subsequent
+                # target tile is masked out, including duplicate labels.
+                limit = target_length if target_lengths_ptr is None else n_classes
+                for target_start in range(0, tl.minimum(limit, 256), BLOCK_T):
                     target_offsets = target_start + tl.arange(0, BLOCK_T)[:, None]
                     active_target = target_offsets < target_length
                     target_ids = tl.load(
@@ -906,6 +909,9 @@ def _fused_row_vjp(seed, x, target, membership):
     dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
     point = pack_operand(x, dtype)
     dx = torch.zeros_like(point)
+    # Cover a whole fused row in one class tile. A short target tile
+    # bounds the live pair mask and avoids padding sparse target lists.
+    whole_row = runtime_device.vendor_name == "nvidia" and dtype == torch.float32
     fn = _fused_row_loss_kernel.jit_function
     reverse = vtc.autodiff(fn, fast_math=True, zeroed_grad_args=("input_ptr",))
     reverse[(rows,)](
@@ -920,8 +926,8 @@ def _fused_row_vjp(seed, x, target, membership):
         ACC_FP64=dtype == torch.float64,
         ATOMIC_REDUCE=False,
         SKIP_EMPTY_CLASS_TILE=False,
-        BLOCK_C=_LOSS_CLASS_BLOCK,
-        BLOCK_T=_reverse_target_block(dtype),
+        BLOCK_C=_FUSED_CLASS_LIMIT if whole_row else _LOSS_CLASS_BLOCK,
+        BLOCK_T=_LOSS_TARGET_BLOCK if whole_row else _reverse_target_block(dtype),
         num_stages=1,
     )
     return pack_operand(dx, x.dtype)
