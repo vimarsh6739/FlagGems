@@ -627,7 +627,12 @@ def _launch(x, weight, bias, out, dims, needs=None):
     is_fp32 = x.dtype == torch.float32
     if k_h == 1 and k_w == 1 and s_h == 1 and s_w == 1 and p_h == 0 and p_w == 0:
         block_co = _pow2(c_out, _MIN_TILE, 128)
-        block_m = 128
+        block_m, stages = 128, 3
+        if needs is not None and any(needs[:2]):
+            # Limit the independent output dimensions of the two dots.
+            block_m, stages = 16, 1
+            if triton.cdiv(c_out, 16) <= 65535:
+                block_co = 16
         block_k = min(32, max(_MIN_TILE, triton.next_power_of_2(c_in)))
         grid = (triton.cdiv(hw_out, block_m), n, triton.cdiv(c_out, block_co))
         return conv_launch(
@@ -659,7 +664,7 @@ def _launch(x, weight, bias, out, dims, needs=None):
             BLOCK_M=block_m,
             BLOCK_K=block_k,
             num_warps=4,
-            num_stages=3,
+            num_stages=stages,
         )
 
     block_co, block_m, block_k, warps, ab_tiles = _tap_tile(
