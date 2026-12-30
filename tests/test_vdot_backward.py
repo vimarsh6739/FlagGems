@@ -341,7 +341,7 @@ def test_vtc_vdot(dtype, needs):
     )
     seed = torch.randn((), device=y.device, dtype=y.dtype)
     old = [v.clone() for v in (*xs, y, seed)]
-    for g in (seed, torch.zeros_like(seed), seed):
+    for g in (seed, torch.zeros_like(seed), -seed, seed):
         got = torch.autograd.grad(
             y, [x for x in xs if x.requires_grad], g, retain_graph=True
         )

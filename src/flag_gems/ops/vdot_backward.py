@@ -117,8 +117,9 @@ def _pullback(grad, a, b, needs):
     kernel = dot_kernel_fp32
     flags = ()
     if a.dtype == torch.float32:
-        # The atomic output is an accumulator. Its initial value is zero.
-        seed = vtc.Duplicated(torch.zeros_like(grad), grad.clone())
+        # This sum discards every old value. Relaxed atomic updates
+        # let VTC omit the accumulator and just read the scalar seed.
+        seed = vtc.DuplicatedNoNeed.from_seed(grad)
     else:
         from flag_gems.ops.vdot import dot_kernel, reduce_kernel
 
@@ -145,7 +146,8 @@ def _pullback(grad, a, b, needs):
         )
         seed = vtc.DuplicatedNoNeed.from_seed(dp)
     rev = vtc.autodiff(kernel.jit_function, fast_math=True, zeroed_grad_args=active)
-    rev[(blocks,)](*args, seed, size, *flags, *strides, BLOCK_SIZE=block)
+    meta = {"SEM": "relaxed"} if a.dtype == torch.float32 else {}
+    rev[(blocks,)](*args, seed, size, *flags, *strides, BLOCK_SIZE=block, **meta)
     return tuple(
         g.reshape(x.shape) if g is not None else None for g, x in zip(shadows, (a, b))
     )

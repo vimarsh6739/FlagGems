@@ -203,6 +203,7 @@ def dot_kernel_fp32(
     inp_stride: tl.constexpr,
     other_stride: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    SEM: tl.constexpr = "acq_rel",
 ):
     pid = tl.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -212,7 +213,7 @@ def dot_kernel_fp32(
     other = tl.load(other_ptr + other_stride * offset, mask=mask, other=0.0)
 
     out = tl.sum(inp * other)
-    tl.atomic_add(out_ptr, out)
+    tl.atomic_add(out_ptr, out, sem=SEM)
 
 
 class VdotFunction(torch.autograd.Function):
