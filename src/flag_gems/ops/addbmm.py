@@ -139,11 +139,23 @@ addbmm_inplace_kernel = libentry()(
 
 
 @lru_cache(None)
-def _backward_tuner(needs):
+def _backward_tuner(needs, compact):
     active = tuple(name for name, use in zip(_addbmm_kernel.arg_names, needs) if use)
+    configs = addbmm_kernel.fn.configs
+    if compact:
+        # The two reverse dots keep both operand tiles live. Give VTC a
+        # spill-free choice without changing the forward search space.
+        configs = list(configs) + [
+            triton.Config(
+                dict(BLOCK_SIZE_M=16, BLOCK_SIZE_N=16, BLOCK_SIZE_K=k),
+                num_warps=warps,
+                num_stages=1,
+            )
+            for k, warps in ((32, 1), (16, 4))
+        ]
     return tuned_vjp(
         _addbmm_kernel,
-        addbmm_kernel.fn.configs,
+        configs,
         ["B", "M", "N", "K"],
         zeroed_grad_args=active,
     )
@@ -195,7 +207,15 @@ def addbmm_backward(
                 if a.numel() and b.numel()
                 else vtc.Duplicated(torch.empty_like(seed), seed.clone())
             )
-            _backward_tuner(tuple(needs_input_grad))[grid](
+            compact = (
+                runtime.device.vendor_name == "nvidia"
+                and dtype == torch.float32
+                and B > 0
+                and K > 0
+                and triton.cdiv(N, 16) <= 65535
+                and triton.cdiv(M, 16) <= 2**31 - 1
+            )
+            _backward_tuner(tuple(needs_input_grad), compact)[grid](
                 *bindings,
                 out,
                 alpha,

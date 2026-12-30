@@ -76,6 +76,7 @@ ADDBMM_BACKWARD_SHAPES = [
     (2, 3, 5, 4),
     (3, 16, 24, 32),
     (4, 31, 17, 29),
+    (2, 33, 35, 37),  # Ragged M, N and a second 32-wide K tile.
 ]
 
 
