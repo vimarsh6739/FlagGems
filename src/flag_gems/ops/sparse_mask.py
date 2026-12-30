@@ -496,7 +496,8 @@ class _SparseMaskGather(torch.autograd.Function):
             sparse_strides = [grad_self.stride(k) for k in range(sparse_dim)]
             dense_strides = [grad_self.stride(sparse_dim + k) for k in range(dense_dim)]
             grad_values = grad_values.contiguous()
-            grid = (triton.cdiv(nnz, _BLOCK_I),)
+            rows_per_tile = 16
+            grid = (triton.cdiv(nnz, rows_per_tile),)
             # The gather is linear. The original input need not be
             # kept alive and the shadow has its own packed strides.
             reverse = vtc.autodiff(
@@ -513,10 +514,11 @@ class _SparseMaskGather(torch.autograd.Function):
                 *_axis_args(dense_sizes),
                 P=sparse_dim,
                 Q=dense_dim,
-                BLOCK_I=_BLOCK_I,
-                BLOCK_D=_BLOCK_D,
+                BLOCK_I=rows_per_tile,
+                BLOCK_D=min(triton.next_power_of_2(block), 32),
                 WIDTH=block,
-                num_warps=_NUM_WARPS,
+                num_warps=1,
+                num_stages=1,
             )
         return grad_self, None, None, None, None, None
 
