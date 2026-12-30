@@ -119,7 +119,10 @@ def _dot(seed, x, w, b, dx, dw, db, transpose):
     m, k = x.shape
     n = w.shape[0]
     fn = linear_kernel.jit_function
-    bm, bn, bk = 32, 32, 32
+    # Keep each original contraction slice, but limit the live output
+    # footprint of the active dots. Preserve the wide grid.y limit.
+    bm, bk = 16, 32
+    bn = 16 if triton.cdiv(n, 16) <= 65535 else 32
     grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
     out = (
         vtc.DuplicatedNoNeed.from_seed(seed)
@@ -149,6 +152,10 @@ def _dot(seed, x, w, b, dx, dw, db, transpose):
         BLOCK_SIZE_M=bm,
         BLOCK_SIZE_N=bn,
         BLOCK_SIZE_K=bk,
+        # The packed weight path has a longer contiguous K loop. Leave
+        # room for the pipeline by using two warps on the smaller tile.
+        num_warps=2 if transpose else 4,
+        num_stages=3 if transpose else 1,
     )
     if transpose and dw is not None:
         tile = 64
