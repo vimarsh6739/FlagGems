@@ -892,6 +892,14 @@ def _backward_row_class(tensor):
     return int(tensor.shape[0]), int(tensor.shape[1])
 
 
+def _reverse_target_block(dtype):
+    # Process a warp of targets when the entire target loop belongs to
+    # one program. Partial outputs tiled by target retain the forward ABI.
+    if runtime_device.vendor_name == "nvidia" and dtype == torch.float32:
+        return 32
+    return _BACKEND_LOSS_TARGET_BLOCK
+
+
 def _fused_row_vjp(seed, x, target, membership):
     rows, cols = _backward_row_class(x)
     assert 0 < cols <= _FUSED_CLASS_LIMIT
@@ -913,7 +921,8 @@ def _fused_row_vjp(seed, x, target, membership):
         ATOMIC_REDUCE=False,
         SKIP_EMPTY_CLASS_TILE=False,
         BLOCK_C=_LOSS_CLASS_BLOCK,
-        BLOCK_T=_BACKEND_LOSS_TARGET_BLOCK,
+        BLOCK_T=_reverse_target_block(dtype),
+        num_stages=1,
     )
     return pack_operand(dx, x.dtype)
 
@@ -973,6 +982,7 @@ def _partial_loss_vjp(seed, x, target, membership, dtype, by_class=False):
     options = {}
     if by_class:
         options["CLASS_CAP"] = triton.next_power_of_2(cols)
+        options["num_stages"] = 1
         fn = _class_tiled_loss_kernel.jit_function
         sizes = (cols, classes, total)
     point = pack_operand(x, dtype)
@@ -989,7 +999,9 @@ def _partial_loss_vjp(seed, x, target, membership, dtype, by_class=False):
         SINGLE_TILE=True,
         ACC_FP64=dtype == torch.float64,
         BLOCK_C=_LOSS_CLASS_BLOCK,
-        BLOCK_T=_BACKEND_LOSS_TARGET_BLOCK,
+        BLOCK_T=(
+            _reverse_target_block(dtype) if by_class else _BACKEND_LOSS_TARGET_BLOCK
+        ),
     )
     return pack_operand(dx, x.dtype)
 
