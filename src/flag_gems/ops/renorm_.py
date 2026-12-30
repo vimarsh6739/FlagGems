@@ -75,6 +75,7 @@ def _renorm_last_kernel(
     BM: tl.constexpr,
     U: tl.constexpr,
     AD: tl.constexpr = False,
+    OUT=None,
 ):
     """Q == 1: one lane per slice, the reduction walks the P axis.
 
@@ -153,6 +154,9 @@ def _renorm_last_kernel(
             acc += _renorm_term(x, P_MODE, p, AD)
     norm = _renorm_norm(acc, P_MODE, inv_p, AD)
     scale = tl.where(norm > maxnorm, maxnorm / norm, 1.0)
+    # In normal use the result overwrites the input. An omitted
+    # reverse output makes both reads of the original values immutable.
+    dst = mp if OUT is None else OUT + m.to(tl.int64) * sM
     dt = x_ptr.dtype.element_ty
     if U == 8:
         for pp in range(0, pu):
@@ -165,14 +169,14 @@ def _renorm_last_kernel(
             x5 = tl.load(mp + b + 5 * sP, mask=mask, other=0.0).to(tl.float32)
             x6 = tl.load(mp + b + 6 * sP, mask=mask, other=0.0).to(tl.float32)
             x7 = tl.load(mp + b + 7 * sP, mask=mask, other=0.0).to(tl.float32)
-            tl.store(mp + b, (x0 * scale).to(dt), mask=mask)
-            tl.store(mp + b + sP, (x1 * scale).to(dt), mask=mask)
-            tl.store(mp + b + 2 * sP, (x2 * scale).to(dt), mask=mask)
-            tl.store(mp + b + 3 * sP, (x3 * scale).to(dt), mask=mask)
-            tl.store(mp + b + 4 * sP, (x4 * scale).to(dt), mask=mask)
-            tl.store(mp + b + 5 * sP, (x5 * scale).to(dt), mask=mask)
-            tl.store(mp + b + 6 * sP, (x6 * scale).to(dt), mask=mask)
-            tl.store(mp + b + 7 * sP, (x7 * scale).to(dt), mask=mask)
+            tl.store(dst + b, (x0 * scale).to(dt), mask=mask)
+            tl.store(dst + b + sP, (x1 * scale).to(dt), mask=mask)
+            tl.store(dst + b + 2 * sP, (x2 * scale).to(dt), mask=mask)
+            tl.store(dst + b + 3 * sP, (x3 * scale).to(dt), mask=mask)
+            tl.store(dst + b + 4 * sP, (x4 * scale).to(dt), mask=mask)
+            tl.store(dst + b + 5 * sP, (x5 * scale).to(dt), mask=mask)
+            tl.store(dst + b + 6 * sP, (x6 * scale).to(dt), mask=mask)
+            tl.store(dst + b + 7 * sP, (x7 * scale).to(dt), mask=mask)
     else:
         for pp in range(0, pu):
             b = pp.to(tl.int64) * (4 * sP)
@@ -180,14 +184,14 @@ def _renorm_last_kernel(
             x1 = tl.load(mp + b + sP, mask=mask, other=0.0).to(tl.float32)
             x2 = tl.load(mp + b + 2 * sP, mask=mask, other=0.0).to(tl.float32)
             x3 = tl.load(mp + b + 3 * sP, mask=mask, other=0.0).to(tl.float32)
-            tl.store(mp + b, (x0 * scale).to(dt), mask=mask)
-            tl.store(mp + b + sP, (x1 * scale).to(dt), mask=mask)
-            tl.store(mp + b + 2 * sP, (x2 * scale).to(dt), mask=mask)
-            tl.store(mp + b + 3 * sP, (x3 * scale).to(dt), mask=mask)
+            tl.store(dst + b, (x0 * scale).to(dt), mask=mask)
+            tl.store(dst + b + sP, (x1 * scale).to(dt), mask=mask)
+            tl.store(dst + b + 2 * sP, (x2 * scale).to(dt), mask=mask)
+            tl.store(dst + b + 3 * sP, (x3 * scale).to(dt), mask=mask)
     for pp in range(pu * U, P):
         off = pp.to(tl.int64) * sP
         x = tl.load(mp + off, mask=mask, other=0.0).to(tl.float32)
-        tl.store(mp + off, (x * scale).to(dt), mask=mask)
+        tl.store(dst + off, (x * scale).to(dt), mask=mask)
 
 
 @triton.jit
@@ -368,7 +372,7 @@ def renorm_(x, p, dim, maxnorm):
 
 
 def inplace_vjp(grad, x, p, dim, maxnorm):
-    """Differentiate on private storage, with the complete incoming shadow."""
+    """Use an omitted result for contiguous slices and private storage otherwise."""
     if x.shape != grad.shape or x.dtype != grad.dtype or x.device != grad.device:
         raise ValueError("Expected a matching seed")
     if (
@@ -379,12 +383,9 @@ def inplace_vjp(grad, x, p, dim, maxnorm):
         raise ValueError("Expected a positive finite order and floating update")
     dim %= x.ndim
     # The kernel uses FP32 opmath for both the norm and scaling.
-    point = x.resolve_neg().to(
-        dtype=torch.float32, copy=True, memory_format=torch.contiguous_format
-    )
-    dx = grad.resolve_neg().to(
-        dtype=torch.float32, copy=True, memory_format=torch.contiguous_format
-    )
+    point = x.resolve_neg().float().contiguous()
+    seed = grad.resolve_neg().float().contiguous()
+    dx = torch.zeros_like(point)
     if not x.numel():
         return dx.to(x.dtype)
     m = x.shape[dim]
@@ -392,17 +393,19 @@ def inplace_vjp(grad, x, p, dim, maxnorm):
     planes = x.numel() // (q * m)
     mode = int(p) if p in (1.0, 2.0, 3.0) else 0
     args = (float(p), 1.0 / p, float(maxnorm))
-    arg = vtc.Duplicated(point, dx)
     with torch_device_fn.device(x.device):
         if q == 1:
             # Each lane owns a full slice including four unrolled
             # accumulators. Split independent slices across warps.
             bm = 32
             reverse = vtc.autodiff(
-                _renorm_last_kernel, fast_math=True, strong_zero=True
+                _renorm_last_kernel,
+                fast_math=True,
+                strong_zero=True,
+                zeroed_grad_args=("x_ptr",),
             )
             reverse[(triton.cdiv(m, bm),)](
-                arg,
+                vtc.Duplicated(point, dx),
                 m,
                 planes,
                 1,
@@ -410,6 +413,7 @@ def inplace_vjp(grad, x, p, dim, maxnorm):
                 *args,
                 P_MODE=mode,
                 AD=True,
+                OUT=vtc.DuplicatedNoNeed.from_seed(seed),
                 BM=bm,
                 U=4,
                 num_warps=1,
@@ -417,6 +421,8 @@ def inplace_vjp(grad, x, p, dim, maxnorm):
             )
 
         else:
+            dx = seed.clone()
+            arg = vtc.Duplicated(point.clone(), dx)
             bq = max(4, min(triton.next_power_of_2(q), 64))
             # A single slice keeps the original BQ reduction tree
             # while bounding the values live in both reverse loops.

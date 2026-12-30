@@ -24,7 +24,7 @@ import triton
 import flag_gems
 
 
-def _check(case, dtype, p):
+def _check(case, dtype, p, extra_shape=None):
     torch.manual_seed(439)
     row = case == "norms"
     inplace = case in ("last", "tile")
@@ -34,6 +34,8 @@ def _check(case, dtype, p):
         "scale": ((3, 41, 67), 1),
         "norms": ((37, 167), 0),
     }[case]
+    if extra_shape is not None:
+        shape = extra_shape
     m = import_module("flag_gems.ops.renorm" + ("_" if inplace else ""))
     x = torch.randn(*shape, dtype=dtype, device=flag_gems.device)
     x.select(dim, 0).zero_()
@@ -107,6 +109,8 @@ def test_vtc_renorm_scale(dtype, p):
 @pytest.mark.parametrize("p", [1.0, 2.0, 3.0, 3.5])
 def test_vtc_renorm_last(dtype, p):
     _check("last", dtype, p)
+    if dtype == torch.float32:
+        _check("last", dtype, p, (32, 512))
 
 
 @pytest.mark.renorm_
