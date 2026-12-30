@@ -17,10 +17,11 @@
 import torch
 import vtc
 
+from flag_gems.utils.reduction_helpers import accumulation_dtype
 from flag_gems.utils.vtc_conv import conv_operand, conv_results
 
 
-def deconv_launch(plan, fn, grid, *args, **opts):
+def deconv_launch(plan, fn, grid, *args, native_points=False, **opts):
     if plan is None:
         fn[grid](*args, **opts)
         return
@@ -28,7 +29,7 @@ def deconv_launch(plan, fn, grid, *args, **opts):
     # scalar arguments, grid and compiler settings during this backward.
     kernel = fn.jit_function
     end = kernel.arg_names.index("output_pointer") + 1
-    plan.append((kernel, grid, args[end:], opts))
+    plan.append((kernel, grid, args[end:], opts, native_points))
 
 
 def deconv_vjp(dispatch, seed, x, w, b, needs, *params):
@@ -36,7 +37,17 @@ def deconv_vjp(dispatch, seed, x, w, b, needs, *params):
     # Re-run just the host's path selection with the original types.
     # No additional forward launches or saved intermediates are needed.
     dispatch(x, w, b, *params, plan=plan)
-    points = [conv_operand(t, x.dtype) for t in (x, w, b)]
+    # Residue dot products can load the original low-precision operands.
+    # VTC infers FP32 updates from the shadow dtype. All launches sharing
+    # those buffers must agree on the layout and precision.
+    native = bool(plan) and all(step[-1] for step in plan)
+
+    def pack(t):
+        if native:
+            return None if t is None else t.resolve_neg().contiguous()
+        return conv_operand(t, x.dtype)
+
+    points = [pack(t) for t in (x, w, b)]
     addresses = set()
     for i, t in enumerate(points):
         if t is None:
@@ -44,10 +55,13 @@ def deconv_vjp(dispatch, seed, x, w, b, needs, *params):
         if t.untyped_storage().data_ptr() in addresses:
             points[i] = t.clone()
         addresses.add(points[i].untyped_storage().data_ptr())
-    g = conv_operand(seed, x.dtype)
+    g = pack(seed)
     if g.untyped_storage().data_ptr() in addresses:
         g = g.clone()
-    grad = tuple(torch.zeros_like(t) if a else None for t, a in zip(points, needs))
+    acc = accumulation_dtype(x.dtype)
+    grad = tuple(
+        torch.zeros_like(t, dtype=acc) if a else None for t, a in zip(points, needs)
+    )
     args = {
         name: (
             vtc.Duplicated(t, dt)
@@ -68,7 +82,7 @@ def deconv_vjp(dispatch, seed, x, w, b, needs, *params):
     if scatter:
         g = g.clone()
     fresh = True
-    for fn, grid, scalars, opts in reversed(plan):
+    for fn, grid, scalars, opts, _ in reversed(plan):
         names = fn.arg_names[: fn.arg_names.index("output_pointer")]
         active = tuple(n for n in names if isinstance(args[n], vtc.Duplicated))
         if not active or not g.numel():

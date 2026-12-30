@@ -1877,7 +1877,8 @@ def _conv_transpose2d_residue(
         # The original tile exceeds the shared-memory limit in reverse.
         # Use a small dot tile to avoid spilling across the static taps.
         block_nhw, block_co, warps = (256, 32, 4) if plan is None else (16, 16, 2)
-        block_ci = 16
+        native_points = plan is not None and runtime.device.vendor_name == "nvidia"
+        block_ci = 32 if native_points else 16
         co_blocks_per_group = triton.cdiv(output_channels_per_group, block_co)
         bias_pointer = bias if bias is not None else input
         for residue_h in range(stride_h):
@@ -1919,6 +1920,7 @@ def _conv_transpose2d_residue(
                     residue_h,
                     residue_w,
                     co_blocks_per_group,
+                    native_points=native_points,
                     BLOCK_NHW=block_nhw,
                     BLOCK_CI=block_ci,
                     BLOCK_CO=block_co,
