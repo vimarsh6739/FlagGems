@@ -30,6 +30,12 @@ def transpose_vjp(seed, x, w, b, needs, fn, tile, stride, pad, dilation, groups)
     if b is None:
         b = x.new_zeros(co)
     line = x.ndim == 3
+    if line and any(needs[:2]):
+        # One-dimensional tap loops benefit from distributing the
+        # remaining live dots across the warps of a small spatial tile.
+        tile = dict(tile, BLOCK_N_OW=16, num_warps=8, num_stages=1)
+        if triton.cdiv(co // groups, 16) <= 65535:
+            tile["BLOCK_OC"] = 16
     if not line and needs[0]:
         # Bound the input adjoint carried through the kernel-volume loop.
         # Keep the original grid for a weight-only or bias-only pullback.
