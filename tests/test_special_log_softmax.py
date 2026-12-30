@@ -53,6 +53,7 @@ def test_special_log_softmax_large_n(dtype):
         ((5, 1057), -1),
         ((2, 1031, 3), 1),
         ((1, 8192), 1),
+        ((2, 4099, 3), 1),
     ],
 )
 def test_vtc_special_log_softmax(shape, dim):
@@ -75,3 +76,19 @@ def test_vtc_special_log_softmax(shape, dim):
         torch.testing.assert_close(dx.cpu().double(), ref, atol=1e-5, rtol=1e-5)
         assert torch.equal(x, before)
         assert torch.equal(seed, old)
+
+
+@pytest.mark.special_log_softmax
+@pytest.mark.parametrize("seed", [3, 20])
+def test_vtc_special_log_softmax_peak(seed):
+    # Different column widths amplify cancellation on different inputs.
+    g = torch.Generator(device=flag_gems.device).manual_seed(seed)
+    opts = dict(generator=g, dtype=torch.float32, device=flag_gems.device)
+    x = torch.randn(2, 4099, 3, **opts).requires_grad_()
+    dy = torch.randn(2, 4099, 3, **opts)
+    point = x.detach().cpu().double().requires_grad_()
+    expected = torch.log_softmax(point, 1)
+    (ref,) = torch.autograd.grad(expected, point, dy.cpu().double())
+    y = flag_gems.special_log_softmax(x, dim=1)
+    (actual,) = torch.autograd.grad(y, x, dy)
+    torch.testing.assert_close(actual.cpu().double(), ref, atol=1e-5, rtol=1e-5)
