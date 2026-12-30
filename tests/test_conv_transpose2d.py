@@ -547,6 +547,10 @@ def test_conv_transpose2d_noncontiguous_tensors_match_pytorch(
             id="static",
         ),
         pytest.param(
+            *(64, 19, (5, 5), (2, 2), (2, 2), (1, 0), 1, (1, 1), True, torch.float16),
+            id="static_multi_channel_tile",
+        ),
+        pytest.param(
             *(6, 5, (2, 2), (4, 3), (1, 1), (1, 2), 2, (2, 1), False, torch.float32),
             id="scatter",
         ),

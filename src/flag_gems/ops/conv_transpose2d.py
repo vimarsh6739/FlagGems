@@ -1874,12 +1874,10 @@ def _conv_transpose2d_residue(
         and input_channels_per_group >= 64
         and output_channels_per_group <= 32
     ):
-        # The FP32 joint pullback of the 256-row tile needs 151552
-        # bytes of shared memory on sm_120. Partition the same compact
-        # output domain into smaller reverse tiles.
-        block_nhw = 256 if plan is None else 64
+        # The original tile exceeds the shared-memory limit in reverse.
+        # Use a small dot tile to avoid spilling across the static taps.
+        block_nhw, block_co, warps = (256, 32, 4) if plan is None else (16, 16, 2)
         block_ci = 16
-        block_co = 32
         co_blocks_per_group = triton.cdiv(output_channels_per_group, block_co)
         bias_pointer = bias if bias is not None else input
         for residue_h in range(stride_h):
@@ -1924,7 +1922,7 @@ def _conv_transpose2d_residue(
                     BLOCK_NHW=block_nhw,
                     BLOCK_CI=block_ci,
                     BLOCK_CO=block_co,
-                    num_warps=4,
+                    num_warps=warps,
                     num_stages=2,
                 )
         return output
